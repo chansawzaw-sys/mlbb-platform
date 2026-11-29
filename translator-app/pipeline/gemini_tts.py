@@ -64,7 +64,7 @@ _API_TMPL = ("https://generativelanguage.googleapis.com/"
              "v1beta/models/{model}:generateContent")
 _REQUEST_TIMEOUT = 120
 
-FAIL_MSG = ("အသံ ထုတ်တာ မရပါ — Gemini service ခဏ အလုပ်မလုပ်ပါ။ "
+FAIL_MSG = ("အသံ ထုတ်တာ မရပါ — အသံ service ခဏ အလုပ်မလုပ်ပါ။ "
             "ခဏနေမှ ပြန်စမ်းပါ (credit လုံးဝ မဖြတ်ပါ)")
 
 # Role keys shared with the picker's filter chips (app.py /
@@ -235,6 +235,47 @@ def credits_per_min():
         return DEFAULT_CREDITS_PER_MIN
 
 
+# ---------- Access gate (build 283) ----------
+# Launch cleanup: until the owner buys the Gemini prepay,
+# the Gemini voices join the ElevenLabs voices behind a
+# test-mode gate — the mirror of elevenlabs_tts's build-206
+# gate, driven by its own Admin-card setting:
+#
+#   GEMINI_ACCESS   "test" (default) | "all"
+#
+# Test mode = admins + the SAME test-user list as ElevenLabs
+# (ELEVENLABS_TEST_USERS, read through elevenlabs_tts so the
+# two gates can never drift apart). The owner flips
+# GEMINI_ACCESS to "all" from the Admin Gemini card when the
+# prepay lands — no deploy. EVERY surface (web picker, web
+# job creation, bot step, bot taps, bot pre-check) judges
+# through gemini_allowed(), exactly like the EL gate.
+
+ACCESS_MODES = _el.ACCESS_MODES
+DEFAULT_ACCESS = "test"
+
+
+def get_access_mode():
+    m = _env_raw("GEMINI_ACCESS").strip().lower()
+    return m if m in ACCESS_MODES else DEFAULT_ACCESS
+
+
+def gemini_allowed(user):
+    """THE gate. Mode "all" -> everyone. Test mode -> admins
+    and the shared test usernames only; anonymous / no
+    account -> False."""
+    if get_access_mode() == "all":
+        return True
+    if not user:
+        return False
+    if user.get("role") == "admin":
+        return True
+    uname = (user.get("username") or "").strip().lower()
+    if not uname:
+        return False
+    return uname in {u.lower() for u in _el.get_test_users()}
+
+
 def is_gm_voice(value):
     return bool(value) and str(value).startswith(GM_PREFIX)
 
@@ -247,13 +288,18 @@ def find_voice(name):
     return VOICES_BY_NAME.get(str(name or ""))
 
 
-def picker_entries():
+def picker_entries(user=None):
     """Picker entries for /api/voices and the bot voice step.
     EMPTY unless at least one Gemini key is configured — an
-    unconfigured install shows customers nothing new. Gemini
+    unconfigured install shows customers nothing new — AND
+    the given user passes the build-283 access gate (test
+    mode: admins + test usernames only, so a customer never
+    even sees the group until the owner opens it). Gemini
     voices bill the STANDARD rate, so entries carry no
     "premium" flag (every rate line in the app keys off it)."""
     if not gemini_pool.key_configured():
+        return []
+    if not gemini_allowed(user):
         return []
     rate = credits_per_min()
     return [{"id": GM_PREFIX + v["name"], "label": v["name"],
@@ -308,8 +354,8 @@ def _synth_pcm(voice_name, text):
     keys = gemini_pool.ordered_keys()
     if not keys:
         raise RuntimeError(
-            "Gemini key မထည့်ရသေးပါ — admin က key ထည့်ပြီးမှ "
-            "ဒီ အသံ သုံးလို့ရပါမယ် (credit လုံးဝ မဖြတ်ပါ)")
+            "ဒီ အသံ ကို အခု မရနိုင်သေးပါ "
+            "(credit လုံးဝ မဖြတ်ပါ)")
     model = get_model()
     url = _API_TMPL.format(model=model)
     body = {
@@ -434,12 +480,12 @@ def synthesize(workdir, voice_name, rate=0):
     entry = find_voice(voice_name)
     if entry is None:
         raise RuntimeError(
-            "ရွေးထားတဲ့ Gemini အသံ မရှိတော့ပါ — အသံ ပြန်ရွေးပေးပါ "
+            "ရွေးထားတဲ့ အသံ မရှိတော့ပါ — အသံ ပြန်ရွေးပေးပါ "
             "(credit လုံးဝ မဖြတ်ပါ)")
     if not gemini_pool.key_configured():
         raise RuntimeError(
-            "Gemini key မထည့်ရသေးပါ — admin က key ထည့်ပြီးမှ "
-            "ဒီ အသံ သုံးလို့ရပါမယ် (credit လုံးဝ မဖြတ်ပါ)")
+            "ဒီ အသံ ကို အခု မရနိုင်သေးပါ "
+            "(credit လုံးဝ မဖြတ်ပါ)")
     ensure_system_ca()
     workdir = Path(workdir)
     segs = load_segments(workdir / "segments_my.json")

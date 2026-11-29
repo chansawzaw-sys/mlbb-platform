@@ -26,6 +26,15 @@ wall, else None. Callers raise QuotaWallError with that
 message; pipeline.parts treats the class as never-retry (like
 the owner's own stop signals), and the app's _fail surfaces
 the message verbatim with the usual zero-charge refund.
+
+Build 283 (launch cleanup): the customer-facing messages no
+longer name the provider, the quota or the admin's billing —
+a paying customer learns only that the voice / translation
+service is briefly unavailable and that no credit was
+charged. The provider detail (which provider, which status)
+goes to the server log only, printed here at the moment a
+wall is classified, so the owner can still diagnose from
+the journal while customers see the generic wording.
 """
 import re
 
@@ -49,32 +58,49 @@ def _is_day_quota(body_text):
     return bool(_DAY_QUOTA_RE.search(str(body_text or "")))
 
 
+# Build 283: the generic customer wordings — no provider
+# name, no quota, no admin billing. The voice wording serves
+# the voice-stage walls (ElevenLabs, the Gemini voice 402);
+# the translation wording serves the translation-stage wall
+# (OpenAI); the Gemini daily wall keeps its own honest shape
+# (done for today — come back tomorrow or pick another
+# voice) without naming whose limit it is.
+_VOICE_WALL_MSG = ("🙏 တောင်းပန်ပါတယ် — အသံ ထုတ်တဲ့ service "
+                   "ခဏ မရ ဖြစ်နေပါတယ်။ ခဏနေမှ ပြန်စမ်းပါ "
+                   "(credit လုံးဝ မဖြတ်ပါ)")
+_TRANSLATE_WALL_MSG = ("🙏 တောင်းပန်ပါတယ် — ဘာသာပြန် service "
+                       "ခဏ မရ ဖြစ်နေပါတယ်။ ခဏနေမှ ပြန်စမ်းပါ "
+                       "(credit လုံးဝ မဖြတ်ပါ)")
+_DAY_WALL_MSG = ("🙏 တောင်းပန်ပါတယ် — ဒီနေ့ အတွက် သုံးခွင့် "
+                 "ပြည့်သွားပါပြီ။ မနက်ဖြန် ပြန်စမ်းပါ၊ "
+                 "ဒါမှမဟုတ် တခြား အသံ ရွေးပါ "
+                 "(credit လုံးဝ မဖြတ်ပါ)")
+
+
 def wall_message(provider, status, body_text):
     """The Burmese fast-fail message when (status, body) is a
-    hard quota/billing wall for `provider`, else None."""
+    hard quota/billing wall for `provider`, else None. The
+    message is generic (build 283); the provider detail is
+    printed to the server log at classification time."""
     body = str(body_text or "")
     low = body.lower()
+    msg = None
     if provider == "gemini":
         if status == 402:
-            return ("Gemini credit ကုန်သွားပါပြီ — admin က "
-                    "ကြိုတင်ငွေ (prepay) ပြန်ဖြည့်ပြီးမှ Gemini "
-                    "အသံ ပြန်သုံးလို့ရပါမယ် (credit လုံးဝ မဖြတ်ပါ)")
-        if status == 429 and _is_day_quota(body):
-            return ("Gemini ရဲ့ ဒီနေ့ free quota ကုန်သွားပါပြီ — "
-                    "နောက်နေ့မှ ပြန်စမ်းပါ၊ ဒါမှမဟုတ် တခြား အသံ "
-                    "ရွေးပါ (credit လုံးဝ မဖြတ်ပါ)")
-        return None
-    if provider == "elevenlabs":
+            msg = _VOICE_WALL_MSG
+        elif status == 429 and _is_day_quota(body):
+            msg = _DAY_WALL_MSG
+    elif provider == "elevenlabs":
         if status == 402 or "paid_plan_required" in low \
                 or "quota_exceeded" in low:
-            return ("ElevenLabs plan/quota ပြည့်သွားပါပြီ — admin က "
-                    "paid plan စစ်ပြီးမှ ဒီ အသံ ပြန်သုံးလို့ရပါမယ် "
-                    "(credit လုံးဝ မဖြတ်ပါ)")
-        return None
-    if provider == "openai":
+            msg = _VOICE_WALL_MSG
+    elif provider == "openai":
         if "insufficient_quota" in low:
-            return ("OpenAI credit ကုန်သွားပါပြီ — admin က credit "
-                    "ပြန်ဖြည့်ပြီးမှ ပြန်စမ်းပါ "
-                    "(credit လုံးဝ မဖြတ်ပါ)")
-        return None
-    return None
+            msg = _TRANSLATE_WALL_MSG
+    if msg is not None:
+        # Server log only: which provider walled, and why —
+        # the detail the customer message deliberately omits.
+        print(f"[quota] hard wall: provider={provider} "
+              f"status={status} body={body[:200]!r}",
+              flush=True)
+    return msg

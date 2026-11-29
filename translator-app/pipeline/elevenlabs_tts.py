@@ -90,7 +90,7 @@ SIMILARITY_BOOST = 0.75
 _REQUEST_TIMEOUT = 60
 _ATTEMPTS = 3
 
-FAIL_MSG = ("အသံ ထုတ်တာ မရပါ — ElevenLabs service ခဏ အလုပ်မလုပ်ပါ။ "
+FAIL_MSG = ("အသံ ထုတ်တာ မရပါ — အသံ service ခဏ အလုပ်မလုပ်ပါ။ "
             "ခဏနေမှ ပြန်စမ်းပါ (credit လုံးဝ မဖြတ်ပါ)")
 
 
@@ -422,8 +422,7 @@ def add_voice(name, sample_path):
     key = get_api_key()
     if not key:
         raise RuntimeError(
-            "ElevenLabs key မထည့်ရသေးပါ — admin က key ထည့်ပြီးမှ "
-            "clone လုပ်လို့ရပါမယ်")
+            "အသံ Clone ကို အခု မရနိုင်သေးပါ — နောက်မှ ပြန်စမ်းပါ")
     url = f"{API_BASE}/v1/voices/add"
     last = None
     for attempt in range(2):
@@ -454,7 +453,7 @@ def add_voice(name, sample_path):
         if attempt + 1 < 2:
             time.sleep(2)
     raise RuntimeError(
-        "Clone ဖန်တီးတာ မရပါ — ElevenLabs service ခဏ "
+        "Clone ဖန်တီးတာ မရပါ — အသံ service ခဏ "
         "အလုပ်မလုပ်ပါ။ ခဏနေမှ ပြန်စမ်းပါ"
         + (f" [{last}]" if last else ""))
 
@@ -469,20 +468,19 @@ def delete_voice(voice_id):
     key = get_api_key()
     if not key:
         raise RuntimeError(
-            "ElevenLabs key မရှိတော့ပါ — admin က key ပြန်ထည့်ပြီးမှ "
-            "ဖျက်လို့ရပါမယ်")
+            "Clone ဖျက်လို့ မရသေးပါ — နောက်မှ ပြန်စမ်းပါ")
     url = f"{API_BASE}/v1/voices/{voice_id}"
     try:
         r = requests.delete(url, headers={"xi-api-key": key},
                             timeout=_REQUEST_TIMEOUT)
     except Exception as e:
         raise RuntimeError(
-            "Clone ဖျက်တာ မရပါ — ElevenLabs service ခဏ "
+            "Clone ဖျက်တာ မရပါ — အသံ service ခဏ "
             f"အလုပ်မလုပ်ပါ။ ခဏနေမှ ပြန်စမ်းပါ [{str(e)[:120]}]")
     if r.status_code in (200, 204, 404):
         return
     raise RuntimeError(
-        "Clone ဖျက်တာ မရပါ — ElevenLabs service ခဏ "
+        "Clone ဖျက်တာ မရပါ — အသံ service ခဏ "
         f"အလုပ်မလုပ်ပါ။ ခဏနေမှ ပြန်စမ်းပါ [HTTP {r.status_code}]")
 
 
@@ -547,14 +545,14 @@ def synthesize(workdir, voice_id, voice_name=None):
     key = get_api_key()
     if not key:
         raise RuntimeError(
-            "ElevenLabs key မထည့်ရသေးပါ — admin က key ထည့်ပြီးမှ "
-            "ဒီ အသံ သုံးလို့ရပါမယ် (credit လုံးဝ မဖြတ်ပါ)")
+            "ဒီ အသံ ကို အခု မရနိုင်သေးပါ "
+            "(credit လုံးဝ မဖြတ်ပါ)")
     entry = find_voice(voice_id)
     if entry is None and voice_name:
         entry = {"id": str(voice_id), "name": str(voice_name)}
     if entry is None:
         raise RuntimeError(
-            "ရွေးထားတဲ့ ElevenLabs အသံ မရှိတော့ပါ — အသံ ပြန်ရွေးပေးပါ "
+            "ရွေးထားတဲ့ အသံ မရှိတော့ပါ — အသံ ပြန်ရွေးပေးပါ "
             "(credit လုံးဝ မဖြတ်ပါ)")
     ensure_system_ca()
     workdir = Path(workdir)

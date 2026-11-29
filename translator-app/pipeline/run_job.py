@@ -281,31 +281,26 @@ def run_phase1(workdir, url, source_path=None, progress=None, style="subs",
         # in as a fake 'translation' (owner got a finished video
         # subtitled in Chinese). Fail LOUDLY instead: the job
         # errors, no credit is charged, the customer retries later.
-        # D1: append the compact provider breakdown from the job's
-        # translate_report.json so the failure says WHICH route
-        # failed and why, not just that translation failed.
+        # D1 used to append the compact provider breakdown from
+        # the job's translate_report.json ("[openai 12ok/3x;
+        # gemini: HTTP 429 …]"). Build 283 (launch cleanup):
+        # that breakdown names the providers, so it no longer
+        # rides the customer-visible error — it stays in
+        # translate_report.json on disk, where the owner reads
+        # it. The one customer-safe detail kept is build 282's
+        # repetition-loop note (plain Burmese, no provider, no
+        # brackets): when loops are what the guard tripped on,
+        # the message says so.
         _detail = ""
         try:
             import json as _json
             _rep = _json.loads((workdir / "translate_report.json")
                                .read_text(encoding="utf-8"))
-            _parts = []
-            for _sec in ("rescue", "fill", "fill2"):
-                for _name, _r in (_rep.get(_sec) or {}).items():
-                    _ok = _r.get("ok", 0)
-                    _bad = _r.get("fail", _r.get("bad", 0))
-                    _err = (_r.get("err") or _r.get("last") or "")[:48]
-                    if _ok or _bad:
-                        _parts.append(f"{_name} {_ok}ok/{_bad}x")
-                    if _err:
-                        _parts.append(f"{_name}: {_err}")
-            # Build 282: when repetition loops are what the
-            # guard tripped on, say so in the message — the
-            # evidence is the walk reports' "looped_segments"
-            # counts and the flow records' "loop_fallback"
-            # marks (top level for a single-chunk job, inside
-            # each chunk entry's walk otherwise). Inserted
-            # first so the _parts[:6] slice cannot cut it.
+            # Build 282: the evidence is the walk reports'
+            # "looped_segments" counts and the flow records'
+            # "loop_fallback" marks (top level for a
+            # single-chunk job, inside each chunk entry's walk
+            # otherwise).
             _looped = bool(_rep.get("looped_segments"))
             for _e in (_rep.get("chunks") or []):
                 _w = _e.get("walk") or {}
@@ -315,11 +310,8 @@ def run_phase1(workdir, url, source_path=None, progress=None, style="subs",
                     _looped = True
                     break
             if _looped:
-                _parts.insert(
-                    0, "ဘာသာပြန် စာသား ထပ်ခါထပ်ခါ ပြန်ပတ်နေသည် "
-                       "(repetition loop)")
-            if _parts:
-                _detail = " [" + "; ".join(_parts[:6]) + "]"
+                _detail = (" — ဘာသာပြန် စာသား ထပ်ခါထပ်ခါ "
+                           "ပြန်ပတ်နေသည် (repetition loop)")
         except Exception:
             pass
         raise RuntimeError(

@@ -60,7 +60,7 @@ app = Flask(__name__, static_folder=None)
 # same string — proof193 asserts they are equal — and the page
 # polls /api/version so a device still showing an older shell
 # reloads itself once instead of sitting on a stale build.
-BUILD_TAG = "build 282"
+BUILD_TAG = "build 283"
 JOBS = {}  # id -> dict (also persisted to jobs/<id>/job.json)
 
 STEP_LABELS = {
@@ -2264,10 +2264,15 @@ _TG_SUB_COLORS = ("white", "yellow", "blue", "green", "red", "black")
 # bot judges a chat by its LINKED account; the fixed Telegram
 # admin chat counts as an admin principal even when unlinked
 # (its jobs already bypass the account checks below).
-_EL_GATE_MSG = ("🙏 တောင်းပန်ပါတယ် — ဒီ 🌟 Premium အသံ က အခု "
-                "စမ်းသပ်ဆဲ ဖြစ်လို့ သတ်မှတ်ထားတဲ့ account တွေ ပဲ "
-                "သုံးလို့ရပါသေးတယ်။ မကြာခင် အားလုံး အတွက် "
-                "ဖွင့်ပေးပါမယ်")
+# Build 283 (launch cleanup): the gate message is NEUTRAL —
+# it no longer announces a test programme or selected
+# accounts; a customer simply learns the voice is not
+# available yet and to pick another. One wording for every
+# gate (ElevenLabs registry + clones, Gemini) on every
+# surface, so the surfaces can never drift.
+_VOICE_GATE_MSG = ("🙏 ဒီ အသံ ကို အခု မရနိုင်သေးပါ — "
+                   "တခြား အသံ ရွေးပေးပါ")
+_EL_GATE_MSG = _VOICE_GATE_MSG
 
 
 def _tg_el_subject(chat_id):
@@ -2307,22 +2312,26 @@ def _tg_voice_categories(chat_id):
     - gm: Gemini voices (build 229), empty unless a key is
       configured, two per row, callback "gm:<Name>"; the rate
       suffix only shows when the Gemini rate differs from the
-      standard rate.
+      standard rate. Build 283: picker_entries also applies
+      the Gemini access gate to the chat's linked account —
+      in test mode a customer chat never sees these at all.
     - el: ElevenLabs premium voices (build 205), one per row,
       callback "e:<voice_id>"; picker_entries is empty unless
       a key + registry exist AND the chat's linked account
       passes the build-206 access gate (in test mode a
       customer chat never sees these at all). Build 207: the
       button shows "Name · Tag" when the voice carries a tag.
-    - clone: the chat's OWN clones (build 212) — ownership is
-      the permission, so they show even in test mode; same
+    - clone: the chat's OWN clones (build 212); same
       "e:<voice_id>" callback as a registry pick. Needs the
-      EL key, exactly as before."""
+      EL key, exactly as before. Build 283: clones sit under
+      the SAME ElevenLabs gate as the registry (they speak
+      through the same blocked API) — the category shows
+      only when the chat's account passes the gate."""
     cats = []
     cats.append(("std", "🎙 Standard အသံများ", 2,
                  [("🎙 " + s["label"], "v:" + s["key"])
                   for s in tts.VOICE_STYLES]))
-    gm_entries = gemini_tts.picker_entries()
+    gm_entries = gemini_tts.picker_entries(_tg_el_subject(chat_id))
     if gm_entries:
         gm_rate = gemini_tts.credits_per_min()
         btns = []
@@ -2344,7 +2353,9 @@ def _tg_voice_categories(chat_id):
     if el_btns:
         cats.append(("el", "🌟 Premium အသံများ", 1, el_btns))
     acct = accounts.user_for_tg(chat_id)
-    if acct and elevenlabs_tts.key_configured():
+    if acct and elevenlabs_tts.key_configured() \
+            and elevenlabs_tts.elevenlabs_allowed(
+                _tg_el_subject(chat_id)):
         rate = elevenlabs_tts.credits_per_min()
         cbtns = [(f"🎙 {c['name']} ({rate} credits/မိနစ်)",
                   "e:" + c["voice_id"])
@@ -2498,21 +2509,26 @@ def _tg_start_flow_job(chat_id, flow):
     ratio = flow.get("ratio") or "orig"
     acct = accounts.user_for_tg(chat_id)
     if elevenlabs_tts.is_el_voice(flow.get("voice_style")):
-        # Build 212: the account's OWN clone is exempt from the
-        # gate (ownership is the permission, as on the web
-        # surfaces); every other premium pick keeps the rule.
-        _vid = elevenlabs_tts.voice_id_of(flow["voice_style"])
-        _clone = accounts.clone_by_voice(_vid) if acct else None
-        _own_clone = bool(_clone and acct
-                          and _clone["user_id"] == acct["id"])
-        if not _own_clone \
-                and not elevenlabs_tts.elevenlabs_allowed(
-                    _tg_el_subject(chat_id)):
-            # Build 206: the credit pre-check below must agree
-            # with the gate — a premium pick this chat may not
-            # use (mode flipped mid-flow, crafted callback) is
-            # refused HERE, before any quote math, and no job
-            # is created.
+        # Build 206: the credit pre-check below must agree
+        # with the gate — a premium pick this chat may not
+        # use (mode flipped mid-flow, crafted callback) is
+        # refused HERE, before any quote math, and no job
+        # is created. Build 283: the account's OWN clone is
+        # NO LONGER exempt (build 212's ownership rule is
+        # superseded for clones) — clones speak through the
+        # same gated API, so every "el:" pick, registry or
+        # clone, judges through the one gate.
+        if not elevenlabs_tts.elevenlabs_allowed(
+                _tg_el_subject(chat_id)):
+            _TG_FLOW.pop(chat_id, None)
+            tg.send_message(chat_id, _EL_GATE_MSG)
+            return
+    if gemini_tts.is_gm_voice(flow.get("voice_style")):
+        # Build 283: the Gemini gate, judged exactly like the
+        # ElevenLabs one above — a "gm:" pick this chat may
+        # not use is refused before any quote math.
+        if not gemini_tts.gemini_allowed(
+                _tg_el_subject(chat_id)):
             _TG_FLOW.pop(chat_id, None)
             tg.send_message(chat_id, _EL_GATE_MSG)
             return
@@ -2908,12 +2924,20 @@ def _on_tg_callback(cq):
         entry = elevenlabs_tts.find_voice(data[2:])
         if not entry:
             # Build 212: not a registry voice — it may be the
-            # chat's OWN clone (same ownership rule as the web
-            # surfaces). Someone else's clone is a stale tap:
-            # ignored, exactly like a removed registry voice.
+            # chat's OWN clone. Someone else's clone is a stale
+            # tap: ignored, exactly like a removed registry
+            # voice. Build 283: an own clone ALSO needs the
+            # ElevenLabs gate now (clones sit under the same
+            # gate as the registry) — a non-gate chat tapping a
+            # stale clone button gets the gate note, exactly
+            # like the registry path below.
             acct = accounts.user_for_tg(chat_id)
             clone = accounts.clone_by_voice(data[2:]) if acct else None
             if not clone or clone["user_id"] != acct["id"]:
+                return
+            if not elevenlabs_tts.elevenlabs_allowed(
+                    _tg_el_subject(chat_id)):
+                tg.send_message(chat_id, _EL_GATE_MSG)
                 return
             flow["voice_style"] = "el:" + clone["voice_id"]
             _tg_speed_step(chat_id, flow)
@@ -2936,6 +2960,15 @@ def _on_tg_callback(cq):
         # substituted with another voice (the EL rule).
         entry = gemini_tts.find_voice(data[3:])
         if not entry:
+            return
+        # Build 283: the Gemini access gate judges the tap
+        # too (the buttons may predate a mode flip, or the
+        # callback may be replayed by a chat that never saw
+        # them) — refuse with the gate note; the flow stays
+        # on the voice step.
+        if not gemini_tts.gemini_allowed(
+                _tg_el_subject(chat_id)):
+            tg.send_message(chat_id, _EL_GATE_MSG)
             return
         flow["voice_style"] = "gm:" + entry["name"]
         _tg_speed_step(chat_id, flow)
@@ -3520,10 +3553,15 @@ def _mine_entries(user):
     (a clone cannot speak without the key, exactly like the
     registry group above). Rows come from the accounts clone
     store; ownership was recorded at creation, so this is a
-    pure read of the caller's own rows."""
+    pure read of the caller's own rows. Build 283: clones
+    sit under the ElevenLabs access gate too — a caller
+    outside the gate gets an empty "mine" (the rows stay in
+    the store, untouched, for when the gate opens)."""
     if not user or not user.get("id"):
         return []
     if not elevenlabs_tts.key_configured():
+        return []
+    if not elevenlabs_tts.elevenlabs_allowed(user):
         return []
     rate = elevenlabs_tts.credits_per_min()
     return [{"id": "el:" + c["voice_id"], "label": c["name"],
@@ -3567,7 +3605,11 @@ def voices():
     # Build 229: Gemini voices join whenever a Gemini key is
     # configured (their picker_entries() is empty otherwise) —
     # standard-rate entries with role tags, in the same list.
-    out += gemini_tts.picker_entries()
+    # Build 283: picker_entries() also applies the Gemini
+    # access gate to the CALLER, exactly like the ElevenLabs
+    # gate above — in test mode only admins + test accounts
+    # receive the Gemini entries.
+    out += gemini_tts.picker_entries(_current_user())
     # Build 208: the payload is an object. "voices" is the
     # catalogue above (built-ins + gate-filtered registry
     # voices — the picker's Ready-made tab). "mine" is the
@@ -3734,9 +3776,18 @@ def voice_preview_file(name):
     if not path.exists() and name.startswith("std-"):
         _ensure_std_preview(name[4:-4])
     elif not path.exists() and name.startswith("el-"):
-        _ensure_el_preview(name[3:-4])
+        # Build 283: lazy generation spends the owner's API
+        # quota, so only a caller inside the gate may TRIGGER
+        # a fresh synthesis — a clip that already exists still
+        # serves to anyone, exactly as before.
+        if not ACCOUNTS_ENFORCED \
+                or elevenlabs_tts.elevenlabs_allowed(
+                    _current_user()):
+            _ensure_el_preview(name[3:-4])
     elif not path.exists() and name.startswith("gm-"):
-        _ensure_gm_preview(name[3:-4])
+        if not ACCOUNTS_ENFORCED \
+                or gemini_tts.gemini_allowed(_current_user()):
+            _ensure_gm_preview(name[3:-4])
     if not path.exists():
         return jsonify({"error": "မရှိပါ"}), 404
     return send_file(path, mimetype="audio/mpeg")
@@ -3814,7 +3865,14 @@ def clones_list():
     user = _current_user()
     clones = [_clone_view(c) for c in accounts.clones_for(user["id"])] \
         if user and user.get("id") else []
+    # Build 283: "allowed" is the caller's ElevenLabs-gate
+    # verdict — the clone view and the sidebar item key off
+    # it now that clones sit under the gate (the rows
+    # themselves are still returned to their owner; nothing
+    # is deleted or hidden from the owner's own records).
     return jsonify({"configured": elevenlabs_tts.key_configured(),
+                    "allowed":
+                        elevenlabs_tts.elevenlabs_allowed(user),
                     "cap": MAX_USER_CLONES, "clones": clones})
 
 
@@ -3823,10 +3881,16 @@ def clones_create():
     user = _current_user()
     if not user or not user.get("id"):
         return jsonify({"error": "အရင် login ဝင်ပါ"}), 401
+    # Build 283: clones sit under the ElevenLabs access gate
+    # — a caller outside it cannot create one (the feature
+    # speaks through the same gated API as the registry
+    # voices). Refused before any upload work happens.
+    if not elevenlabs_tts.elevenlabs_allowed(user):
+        return jsonify({"error": _VOICE_GATE_MSG}), 403
     if not elevenlabs_tts.key_configured():
         return jsonify({"error":
-                        "ElevenLabs မချိတ်ရသေးပါ — admin က key "
-                        "ထည့်ပြီးမှ clone လုပ်လို့ရပါမယ်"}), 400
+                        "အသံ Clone ကို အခု မရနိုင်သေးပါ — "
+                        "နောက်မှ ပြန်စမ်းပါ"}), 400
     name = (request.form.get("name") or "").strip()
     if not name or len(name) > 60 or "\n" in name \
             or any(ch in name for ch in '<>&"'):
@@ -4499,11 +4563,13 @@ def gemini_key_status():
         return jsonify({"error": "admin ပဲ ရပါတယ်"}), 403
     # Build 229: the status reports COUNTS only (pool size,
     # disabled keys, the voice rate) — key values are never
-    # returned, exactly as before.
+    # returned, exactly as before. Build 283: the status also
+    # carries the Gemini access mode (the gate setting).
     return jsonify({
         "configured": gemini_pool.key_configured(),
         "count": gemini_pool.key_count(),
         "disabled": gemini_pool.disabled_count(),
+        "access": gemini_tts.get_access_mode(),
         "credits_per_min": gemini_tts.credits_per_min()})
 
 
@@ -4549,7 +4615,9 @@ def gemini_save():
     """Gemini voice settings (build 229) — partial saves in
     the elevenlabs_save pattern: each PRESENT field is
     validated then written. Today: the per-minute credit
-    rate for Gemini voices (GEMINI_CREDITS_PER_MIN)."""
+    rate for Gemini voices (GEMINI_CREDITS_PER_MIN) and,
+    since build 283, the access mode (GEMINI_ACCESS — the
+    Gemini voice gate, mirroring ELEVENLABS_ACCESS)."""
     if not _require_admin():
         return jsonify({"error": "admin ပဲ ရပါတယ်"}), 403
     data = request.get_json(force=True) or {}
@@ -4562,11 +4630,16 @@ def gemini_save():
         if not 1 <= rate <= 100:
             return jsonify({"error": "credit နှုန်း 1–100 အတွင်း ဖြစ်ရပါမယ်"}), 400
         writes["GEMINI_CREDITS_PER_MIN"] = str(rate)
+    if "access" in data:
+        if data["access"] not in gemini_tts.ACCESS_MODES:
+            return jsonify({"error": "သုံးခွင့် ပုံစံ မမှန်ပါ"}), 400
+        writes["GEMINI_ACCESS"] = data["access"]
     if not writes:
         return jsonify({"error": "သိမ်းစရာ ဆက်တင် မပါပါ"}), 400
     for k, v in writes.items():
         _env_write(k, v)
     return jsonify({"ok": True,
+                    "access": gemini_tts.get_access_mode(),
                     "credits_per_min": gemini_tts.credits_per_min()})
 
 
@@ -6525,6 +6598,17 @@ def auth_me():
     except Exception:
         fonts = {}
     i18n = {"probe": _translate_probe_maybe()}
+    # Build 283 (launch cleanup): the stack-state fields —
+    # last_provider (which engine translated last) and the
+    # legacy-chain *_configured flags — are ADMIN-ONLY data.
+    # They used to ship to every caller of this endpoint and
+    # a customer reading the raw JSON could reconstruct the
+    # provider stack; now they are simply omitted for
+    # non-admin callers (the only consumer is the admin
+    # engine board). gemini_configured / openai_configured
+    # stay for everyone, as before.
+    _me = _current_user()
+    _me_admin = bool(_me and _me.get("role") == "admin")
     try:
         from pipeline import gemini_translate as _gt
         i18n["gemini_configured"] = bool(_gt.key_configured())
@@ -6535,27 +6619,28 @@ def auth_me():
         i18n["openai_configured"] = bool(_oa.key_configured())
     except Exception:
         i18n["openai_configured"] = None
-    try:
-        from pipeline import openrouter_translate as _or
-        i18n["openrouter_configured"] = bool(_or.key_configured())
-    except Exception:
-        i18n["openrouter_configured"] = None
-    try:
-        from pipeline import xkiro_translate as _xk
-        i18n["xkiro_configured"] = bool(_xk.key_configured())
-    except Exception:
-        i18n["xkiro_configured"] = None
-    try:
-        from pipeline import apps_script_translate as _as
-        i18n["apps_script_configured"] = bool(_as.configured())
-    except Exception:
-        i18n["apps_script_configured"] = None
-    try:
-        i18n["last_provider"] = (
-            (ROOT / ".translate_good").read_text(
-                encoding="utf-8").strip() or None)
-    except Exception:
-        i18n["last_provider"] = None
+    if _me_admin:
+        try:
+            from pipeline import openrouter_translate as _or
+            i18n["openrouter_configured"] = bool(_or.key_configured())
+        except Exception:
+            i18n["openrouter_configured"] = None
+        try:
+            from pipeline import xkiro_translate as _xk
+            i18n["xkiro_configured"] = bool(_xk.key_configured())
+        except Exception:
+            i18n["xkiro_configured"] = None
+        try:
+            from pipeline import apps_script_translate as _as
+            i18n["apps_script_configured"] = bool(_as.configured())
+        except Exception:
+            i18n["apps_script_configured"] = None
+        try:
+            i18n["last_provider"] = (
+                (ROOT / ".translate_good").read_text(
+                    encoding="utf-8").strip() or None)
+        except Exception:
+            i18n["last_provider"] = None
     return jsonify({"user": _current_user(),
                     "admin_claim_open": claim_open,
                     "enforced": ACCOUNTS_ENFORCED,
@@ -6774,6 +6859,59 @@ def admin_golden_check_capture():
     if not golden_check.start("capture"):
         return jsonify({"error": "စစ်ဆေးမှု လုပ်နေဆဲ ဖြစ်ပါတယ်"}), 409
     return jsonify({"ok": True, "started": True})
+
+
+@app.get("/api/plans")
+def plans():
+    """The customer Plans display (build 283) — the price
+    card the top-up area renders. EVERY figure is read from
+    the live sources the charge paths themselves use, so the
+    card can never drift from what a job actually costs:
+    packages from the PACKAGES table, per-minute rates from
+    the same _*_credits_per_min() helpers as the quotes, and
+    the kyat-per-credit ratio derived from the base package
+    (5,000 kyat -> 1,000 credits = 5 kyat per credit).
+
+    Premium rows follow the ACCESS MODES, not the caller:
+    the Gemini rows ride along only while GEMINI_ACCESS is
+    "all", the ElevenLabs rows only while ELEVENLABS_ACCESS
+    is "all" — so the day the owner flips a gate open after
+    buying the plan, its prices appear on the card on their
+    own, and while a gate is in test mode no customer is
+    shown a price for a voice they cannot pick."""
+    if ACCOUNTS_ENFORCED and not _current_user():
+        return jsonify({"error": "အရင် login ဝင်ပါ"}), 401
+    _base_kyat, (_base_cr, _base_bonus) = \
+        sorted(PACKAGES.items())[0]
+    rates = [
+        {"key": "captions",
+         "credits": _captions_credits_per_min()},
+        {"key": "dub",
+         "credits": _standard_credits_per_min()},
+        {"key": "commentary",
+         "credits": _commentary_credits_per_min()},
+        {"key": "download",
+         "credits": _download_credits_per_min()},
+    ]
+    if gemini_tts.get_access_mode() == "all":
+        rates.append({"key": "gemini",
+                      "credits": gemini_tts.credits_per_min()})
+        rates.append({"key": "commentary_gemini",
+                      "credits":
+                          _commentary_gemini_credits_per_min()})
+    if elevenlabs_tts.get_access_mode() == "all":
+        rates.append({"key": "elevenlabs",
+                      "credits":
+                          elevenlabs_tts.credits_per_min()})
+        rates.append({"key": "commentary_elevenlabs",
+                      "credits":
+                          _commentary_elevenlabs_credits_per_min()})
+    return jsonify({
+        "kyat_per_credit": _base_kyat // _base_cr,
+        "packages": [{"kyat": k, "credits": v[0],
+                      "bonus": v[1]}
+                     for k, v in sorted(PACKAGES.items())],
+        "rates": rates})
 
 
 @app.post("/api/topup")
@@ -7198,9 +7336,13 @@ def _resolve_el_entry(user, voice_id):
     - A REGISTRY voice resolves for everyone, but the build-206
       gate may still block the caller (gate_blocked=True) —
       exactly the pre-212 rule.
-    - A voice that is the CALLER'S OWN clone (build 212)
-      resolves with gate_blocked=False: ownership is the
-      permission, the test-mode gate is about the catalogue.
+    - A voice that is the CALLER'S OWN clone resolves too, but
+      build 283 puts clones under the SAME gate: gate_blocked
+      is the caller's gate verdict, no longer always False
+      (build 212's ownership-is-the-permission rule is
+      superseded — a clone speaks through the same gated API
+      as the catalogue, and until the owner opens the gate a
+      clone pick is refused like any other premium pick).
     - Anything else — a removed registry voice, or a clone
       belonging to someone else — resolves to (None, False);
       callers answer with the removed-voice message, so a
@@ -7215,8 +7357,27 @@ def _resolve_el_entry(user, voice_id):
         clone = accounts.clone_by_voice(voice_id)
         if clone and clone["user_id"] == user["id"]:
             return {"id": str(voice_id), "name": clone["name"],
-                    "clone": True}, False
+                    "clone": True}, \
+                not elevenlabs_tts.elevenlabs_allowed(user)
     return None, False
+
+
+def _resolve_gm_entry(user, voice_name):
+    """Resolve a Gemini "gm:" pick for THIS caller ->
+    (entry, gate_blocked) — the build-283 mirror of
+    _resolve_el_entry, so every job surface (dub / studio /
+    recap / story / commentary) judges a Gemini pick the
+    same way: an unknown name resolves to (None, False) and
+    the caller answers with the removed-voice message; a
+    known name resolves, with gate_blocked carrying the
+    caller's Gemini-gate verdict (user=None — an internal
+    call — is never blocked, the _resolve_el_entry rule)."""
+    entry = gemini_tts.find_voice(voice_name)
+    if entry is None:
+        return None, False
+    blocked = user is not None \
+        and not gemini_tts.gemini_allowed(user)
+    return entry, blocked
 
 
 # ---------- chunked upload (build 242) ----------
@@ -7795,10 +7956,12 @@ def _new_job(data, user=None):
         # for) THIS voice. Build 212: resolution goes through
         # _resolve_el_entry — registry voices keep the build-206
         # gate; the caller's OWN clone resolves on ownership.
+        # Build 283: clones sit under the same gate now (see
+        # _resolve_el_entry).
         el_entry, el_blocked = _resolve_el_entry(
             user, elevenlabs_tts.voice_id_of(str(style_in).strip()))
         if el_entry is None:
-            return None, ("ရွေးထားတဲ့ ElevenLabs အသံ မရှိတော့ပါ — "
+            return None, ("ရွေးထားတဲ့ အသံ မရှိတော့ပါ — "
                           "အသံ ပြန်ရွေးပေးပါ")
         if el_blocked:
             # Build 206: THE enforcement — hiding the picker
@@ -7806,10 +7969,9 @@ def _new_job(data, user=None):
             # account outside the gate (test mode: not an
             # admin, not a listed test username) refuses the
             # job here, on both surfaces, before any quote.
-            return None, ("ဒီ Premium အသံ က အခု စမ်းသပ်ဆဲ "
-                          "ဖြစ်လို့ သတ်မှတ်ထားတဲ့ account တွေ ပဲ "
-                          "သုံးလို့ရပါသေးတယ် — မကြာခင် အားလုံး "
-                          "အတွက် ဖွင့်ပေးပါမယ်")
+            # Build 283: the refusal wording is the neutral
+            # gate message (no test-programme announcement).
+            return None, _VOICE_GATE_MSG
         voice = "el:" + el_entry["id"]
         voice_style = voice
         voice_rate, voice_pitch = 0, 0
@@ -7818,12 +7980,16 @@ def _new_job(data, user=None):
         # resolve against the 30-voice table — an unknown
         # name refuses the job HERE, and it NEVER falls back
         # to an edge-tts style: the customer picked THIS
-        # voice. No access gate (a standard-rate group).
-        gm_entry = gemini_tts.find_voice(
-            gemini_tts.voice_name_of(str(style_in).strip()))
+        # voice. Build 283: the Gemini access gate applies
+        # here too (test mode: admins + test accounts only),
+        # judged through _resolve_gm_entry.
+        gm_entry, gm_blocked = _resolve_gm_entry(
+            user, gemini_tts.voice_name_of(str(style_in).strip()))
         if gm_entry is None:
-            return None, ("ရွေးထားတဲ့ Gemini အသံ မရှိတော့ပါ — "
+            return None, ("ရွေးထားတဲ့ အသံ မရှိတော့ပါ — "
                           "အသံ ပြန်ရွေးပေးပါ")
+        if gm_blocked:
+            return None, _VOICE_GATE_MSG
         voice = "gm:" + gm_entry["name"]
         voice_style = voice
         voice_rate, voice_pitch = 0, 0
@@ -8295,10 +8461,16 @@ def job_segments(jid):
         return jsonify({"error": "အပိုင်းတွေ မရသေးပါ"}), 409
     from pipeline.common import load_segments
     segs = load_segments(seg_path)
+    # Build 283 (launch cleanup): the per-segment "provider"
+    # field no longer ships — it named which engine translated
+    # each line, and the review screen rendered it under every
+    # segment. The stored segments keep the field on disk
+    # (translate_report / api_stats still use it); only this
+    # customer payload drops it.
     return jsonify({"status": job["status"], "segments": [
         {"idx": i, "start": s.get("start"), "end": s.get("end"),
          "text": s.get("text"), "text_my": s.get("text_my"),
-         "provider": s.get("provider"), "edited": bool(s.get("edited"))}
+         "edited": bool(s.get("edited"))}
         for i, s in enumerate(segs)]})
 
 
@@ -8709,14 +8881,10 @@ def create_tts():
             user, elevenlabs_tts.voice_id_of(str(voice_in).strip()))
         if el_entry is None:
             return jsonify({"error":
-                            "ရွေးထားတဲ့ ElevenLabs အသံ မရှိတော့ပါ — "
+                            "ရွေးထားတဲ့ အသံ မရှိတော့ပါ — "
                             "အသံ ပြန်ရွေးပေးပါ"}), 400
         if el_blocked:
-            return jsonify({"error":
-                            "ဒီ Premium အသံ က အခု စမ်းသပ်ဆဲ "
-                            "ဖြစ်လို့ သတ်မှတ်ထားတဲ့ account တွေ ပဲ "
-                            "သုံးလို့ရပါသေးတယ် — မကြာခင် အားလုံး "
-                            "အတွက် ဖွင့်ပေးပါမယ်"}), 403
+            return jsonify({"error": _VOICE_GATE_MSG}), 403
         voice = "el:" + el_entry["id"]
         voice_style = voice
         voice_label = el_entry["name"]
@@ -8724,12 +8892,15 @@ def create_tts():
     elif voice_in and gemini_tts.is_gm_voice(str(voice_in).strip()):
         # Build 229: a Gemini pick — the GEMINI_CREDITS_PER_MIN
         # rate (default 1), read live like the premium rate.
-        gm_entry = gemini_tts.find_voice(
-            gemini_tts.voice_name_of(str(voice_in).strip()))
+        # Build 283: the Gemini access gate applies too.
+        gm_entry, gm_blocked = _resolve_gm_entry(
+            user, gemini_tts.voice_name_of(str(voice_in).strip()))
         if gm_entry is None:
             return jsonify({"error":
-                            "ရွေးထားတဲ့ Gemini အသံ မရှိတော့ပါ — "
+                            "ရွေးထားတဲ့ အသံ မရှိတော့ပါ — "
                             "အသံ ပြန်ရွေးပေးပါ"}), 400
+        if gm_blocked:
+            return jsonify({"error": _VOICE_GATE_MSG}), 403
         voice = "gm:" + gm_entry["name"]
         voice_style = voice
         voice_label = gm_entry["name"]
@@ -9045,28 +9216,27 @@ def create_recap():
             user, elevenlabs_tts.voice_id_of(str(voice_in).strip()))
         if el_entry is None:
             return jsonify({"error":
-                            "ရွေးထားတဲ့ ElevenLabs အသံ မရှိတော့ပါ — "
+                            "ရွေးထားတဲ့ အသံ မရှိတော့ပါ — "
                             "အသံ ပြန်ရွေးပေးပါ"}), 400
         if el_blocked:
-            return jsonify({"error":
-                            "ဒီ Premium အသံ က အခု စမ်းသပ်ဆဲ "
-                            "ဖြစ်လို့ သတ်မှတ်ထားတဲ့ account တွေ ပဲ "
-                            "သုံးလို့ရပါသေးတယ် — မကြာခင် အားလုံး "
-                            "အတွက် ဖွင့်ပေးပါမယ်"}), 403
+            return jsonify({"error": _VOICE_GATE_MSG}), 403
         voice = "el:" + el_entry["id"]
         voice_style = voice
         voice_label = el_entry["name"]
         voice_rate, voice_pitch = 0, 0
     elif voice_in and gemini_tts.is_gm_voice(str(voice_in).strip()):
         # Build 229: a Gemini pick ("gm:<Name>") — resolves
-        # against the 30-voice table; no gate (a standard-rate
-        # group, open once a key is configured).
-        gm_entry = gemini_tts.find_voice(
-            gemini_tts.voice_name_of(str(voice_in).strip()))
+        # against the 30-voice table. Build 283: the Gemini
+        # access gate applies here too (test mode: admins +
+        # test accounts only).
+        gm_entry, gm_blocked = _resolve_gm_entry(
+            user, gemini_tts.voice_name_of(str(voice_in).strip()))
         if gm_entry is None:
             return jsonify({"error":
-                            "ရွေးထားတဲ့ Gemini အသံ မရှိတော့ပါ — "
+                            "ရွေးထားတဲ့ အသံ မရှိတော့ပါ — "
                             "အသံ ပြန်ရွေးပေးပါ"}), 400
+        if gm_blocked:
+            return jsonify({"error": _VOICE_GATE_MSG}), 403
         voice = "gm:" + gm_entry["name"]
         voice_style = voice
         voice_label = gm_entry["name"]
@@ -9470,14 +9640,10 @@ def create_story():
             user, elevenlabs_tts.voice_id_of(str(voice_in).strip()))
         if el_entry is None:
             return jsonify({"error":
-                            "ရွေးထားတဲ့ ElevenLabs အသံ မရှိတော့ပါ — "
+                            "ရွေးထားတဲ့ အသံ မရှိတော့ပါ — "
                             "အသံ ပြန်ရွေးပေးပါ"}), 400
         if el_blocked:
-            return jsonify({"error":
-                            "ဒီ Premium အသံ က အခု စမ်းသပ်ဆဲ "
-                            "ဖြစ်လို့ သတ်မှတ်ထားတဲ့ account တွေ ပဲ "
-                            "သုံးလို့ရပါသေးတယ် — မကြာခင် အားလုံး "
-                            "အတွက် ဖွင့်ပေးပါမယ်"}), 403
+            return jsonify({"error": _VOICE_GATE_MSG}), 403
         voice = "el:" + el_entry["id"]
         voice_style = voice
         voice_label = el_entry["name"]
@@ -9493,13 +9659,16 @@ def create_story():
         # Build 229: a Gemini pick — and the speed slider
         # applies to it exactly like the EL branch above
         # (build 228): stored as voice_rate, applied by the
-        # renderer as an atempo pass.
-        gm_entry = gemini_tts.find_voice(
-            gemini_tts.voice_name_of(str(voice_in).strip()))
+        # renderer as an atempo pass. Build 283: the Gemini
+        # access gate applies too.
+        gm_entry, gm_blocked = _resolve_gm_entry(
+            user, gemini_tts.voice_name_of(str(voice_in).strip()))
         if gm_entry is None:
             return jsonify({"error":
-                            "ရွေးထားတဲ့ Gemini အသံ မရှိတော့ပါ — "
+                            "ရွေးထားတဲ့ အသံ မရှိတော့ပါ — "
                             "အသံ ပြန်ရွေးပေးပါ"}), 400
+        if gm_blocked:
+            return jsonify({"error": _VOICE_GATE_MSG}), 403
         voice = "gm:" + gm_entry["name"]
         voice_style = voice
         voice_label = gm_entry["name"]
@@ -9864,28 +10033,27 @@ def create_commentary():
             user, elevenlabs_tts.voice_id_of(str(voice_in).strip()))
         if el_entry is None:
             return jsonify({"error":
-                            "ရွေးထားတဲ့ ElevenLabs အသံ မရှိတော့ပါ — "
+                            "ရွေးထားတဲ့ အသံ မရှိတော့ပါ — "
                             "အသံ ပြန်ရွေးပေးပါ"}), 400
         if el_blocked:
-            return jsonify({"error":
-                            "ဒီ Premium အသံ က အခု စမ်းသပ်ဆဲ "
-                            "ဖြစ်လို့ သတ်မှတ်ထားတဲ့ account တွေ ပဲ "
-                            "သုံးလို့ရပါသေးတယ် — မကြာခင် အားလုံး "
-                            "အတွက် ဖွင့်ပေးပါမယ်"}), 403
+            return jsonify({"error": _VOICE_GATE_MSG}), 403
         voice = "el:" + el_entry["id"]
         voice_style = voice
         voice_label = el_entry["name"]
         voice_rate, voice_pitch = 0, 0
     elif voice_in and gemini_tts.is_gm_voice(str(voice_in).strip()):
         # Build 229: a Gemini pick ("gm:<Name>") — resolves
-        # against the 30-voice table; no gate (a standard-rate
-        # group, open once a key is configured).
-        gm_entry = gemini_tts.find_voice(
-            gemini_tts.voice_name_of(str(voice_in).strip()))
+        # against the 30-voice table. Build 283: the Gemini
+        # access gate applies here too (test mode: admins +
+        # test accounts only).
+        gm_entry, gm_blocked = _resolve_gm_entry(
+            user, gemini_tts.voice_name_of(str(voice_in).strip()))
         if gm_entry is None:
             return jsonify({"error":
-                            "ရွေးထားတဲ့ Gemini အသံ မရှိတော့ပါ — "
+                            "ရွေးထားတဲ့ အသံ မရှိတော့ပါ — "
                             "အသံ ပြန်ရွေးပေးပါ"}), 400
+        if gm_blocked:
+            return jsonify({"error": _VOICE_GATE_MSG}), 403
         voice = "gm:" + gm_entry["name"]
         voice_style = voice
         voice_label = gm_entry["name"]
