@@ -186,6 +186,16 @@ shipping source-language subtitles):
      only, so it never rewrote a Latin name — it only ever
      harmonised Burmese forms the model itself produced.
 
+  Build 280 (owner decision 2026-11-29): the shared
+     prompts now carry the owner's UNIVERSAL translation
+     prompt — the full professional rule set he supplied
+     verbatim (pipeline/gemini_translate.py) — superseding
+     build 278's single stripped rule. Nothing else in
+     this module changes: the chunking (the builds 248/265
+     constants and behaviour), the carry-over context, the
+     consistency pass and the build-278 guard are exactly
+     as they were.
+
 CLI: python -m pipeline.translate_segments <workdir>
 Reads segments_en.json, writes segments_my.json + subs_my.srt.
 Build 271: the SRT is written through pipeline.cue_timing —
@@ -893,9 +903,11 @@ def _walk_batch_gemini(segs, style, admin=False, context=None):
     segments, selected by TRANSLATE_MODEL=gemini — the
     mirror of _walk_batch_openai on the dormant Gemini
     machinery: the same _gemini_attempt the legacy walk
-    uses (build-278 single-rule prompts via
-    gemini_translate._build_prompt, tunnel routing, the
-    build-229 key pool), then the shared rescue tail, whose
+    uses (the shared prompts via
+    gemini_translate._build_prompt — build 280: the
+    owner's universal translation prompt — tunnel routing,
+    the build-229 key pool), then the shared rescue tail,
+    whose
     rescue is Gemini-only under this choice too. NO silent
     fallback, ever: no other engine is substituted, and
     when no Gemini key is configured the walk raises the
@@ -1451,9 +1463,11 @@ def _glossary_consistency_pass(pairs):
     name the model left in Latin letters is never a
     candidate and is never rewritten by this pass; it only
     harmonises Burmese forms the model itself produced.
-    That does not contradict the single-rule prompt (which
-    no longer asks for any particular name form), so the
-    pass is unchanged."""
+    That does not contradict the translation prompt:
+    build 280's universal prompt asks for consistent
+    names, and this pass only ever harmonises forms the
+    model itself produced — it never imposes a form the
+    model did not choose — so the pass is unchanged."""
     glossary_found = {}
     for c, _o in pairs:
         _glossary_add(glossary_found, c.get("text"))
