@@ -60,7 +60,7 @@ app = Flask(__name__, static_folder=None)
 # same string — proof193 asserts they are equal — and the page
 # polls /api/version so a device still showing an older shell
 # reloads itself once instead of sitting on a stale build.
-BUILD_TAG = "build 283"
+BUILD_TAG = "build 284"
 JOBS = {}  # id -> dict (also persisted to jobs/<id>/job.json)
 
 STEP_LABELS = {
@@ -1556,6 +1556,58 @@ def _pay_info():
     return ""
 
 
+_PLAN_PREMIUM_LABELS = {
+    "gemini": "✨ Premium အသံ",
+    "commentary_gemini": "🎙️ Commentary (Premium အသံ)",
+    "elevenlabs": "🌟 Premium အသံ",
+    "commentary_elevenlabs": "🎙️ Commentary (Premium+ အသံ)",
+}
+
+
+def _plans_message():
+    """Bot Plans message (build 284): the SAME figures as
+    GET /api/plans, via _plans_data() — PACKAGES + the live
+    rate helpers + the floored minute equivalents — laid out
+    as a Telegram-friendly plain-text list (Telegram cannot
+    render the web plan cards, and a markdown table renders
+    badly there): one block per package, ✓ lines for what
+    the credits buy, the two standing promises (no expiry,
+    charge-on-success only), blocks separated by a divider.
+    Premium-voice rates ride along only while the matching
+    access gate is "all" — inherited from _plans_data()'s
+    rates list, the same rule as the web page, so the bot
+    never quotes a price for a voice the customer cannot
+    pick."""
+    d = _plans_data()
+    lines = ["📦 Plans — ဈေးနှုန်းများ",
+             f"📌 1 credit = {d['kyat_per_credit']} ကျပ် · "
+             "ဝယ်ထားတဲ့ credit က သက်တမ်း မကုန်, "
+             "ကြိုက်တဲ့ အချိန် သုံးနိုင်ပါတယ်"]
+    for p in d["packages"]:
+        m = p["minutes"]
+        lines.append("━━━━━━")
+        head = (f"💰 {p['kyat']:,} ကျပ် → "
+                f"{p['credits']:,} credits")
+        if p["bonus"]:
+            head += f" (🎁 bonus +{p['bonus']:,})"
+        lines.append(head)
+        lines.append(f"✓ 🎙️ Dub ≈ {m['dub']:,} မိနစ်")
+        lines.append(f"✓ 💬 စာတန်း ≈ {m['captions']:,} မိနစ်")
+        lines.append(f"✓ 🎙️ Commentary ≈ {m['commentary']:,} မိနစ်")
+        lines.append(f"✓ 📥 Download ≈ {m['download']:,} မိနစ်")
+        lines.append("✓ ♾️ credit သက်တမ်း မကုန်")
+        lines.append("✓ ✅ မအောင်မြင်ရင် credit မဖြတ်")
+    premium = [r for r in d["rates"]
+               if r["key"] in _PLAN_PREMIUM_LABELS]
+    if premium:
+        lines.append("━━━━━━")
+        for r in premium:
+            lines.append(
+                f"{_PLAN_PREMIUM_LABELS[r['key']]}: "
+                f"{r['credits']} credits/မိနစ်")
+    return "\n".join(lines)
+
+
 def _bot_open():
     """Owner switch: when BOT_OPEN=1 in .env, customers whose
     Telegram chat is linked to a web account may submit bot jobs
@@ -2110,6 +2162,11 @@ def _tg_menu_step(msg, chat_id, text):
             return True
         _TG_FLOW[chat_id] = {"step": "topup_amount", "ts": time.time()}
         _tg_flow_save()
+        # Build 284: the Plans message goes FIRST — the
+        # customer sees what each package buys (the same live
+        # figures as the web Plans page) before the payment
+        # number and the QR below ask for money.
+        tg.send_message(chat_id, _plans_message())
         info = _pay_info()
         # Build 231: package buttons ride on the prompt — a
         # tap fills the amount with the package's TOTAL
@@ -6861,37 +6918,38 @@ def admin_golden_check_capture():
     return jsonify({"ok": True, "started": True})
 
 
-@app.get("/api/plans")
-def plans():
-    """The customer Plans display (build 283) — the price
-    card the top-up area renders. EVERY figure is read from
-    the live sources the charge paths themselves use, so the
-    card can never drift from what a job actually costs:
-    packages from the PACKAGES table, per-minute rates from
-    the same _*_credits_per_min() helpers as the quotes, and
-    the kyat-per-credit ratio derived from the base package
-    (5,000 kyat -> 1,000 credits = 5 kyat per credit).
+def _plans_data():
+    """The Plans figures (build 283; factored out in build
+    284 so the web Plans page and the Telegram bot message
+    share ONE source of truth). EVERY figure is read from
+    the live sources the charge paths themselves use, so a
+    plan display can never drift from what a job actually
+    costs: packages from the PACKAGES table, per-minute
+    rates from the same _*_credits_per_min() helpers as the
+    quotes, the kyat-per-credit ratio derived from the base
+    package (5,000 kyat -> 1,000 credits = 5 kyat per
+    credit), and — build 284 — each package's minute
+    equivalents, floored from those same rates at request
+    time (credits // rate, whole minutes only).
 
     Premium rows follow the ACCESS MODES, not the caller:
     the Gemini rows ride along only while GEMINI_ACCESS is
     "all", the ElevenLabs rows only while ELEVENLABS_ACCESS
     is "all" — so the day the owner flips a gate open after
-    buying the plan, its prices appear on the card on their
-    own, and while a gate is in test mode no customer is
-    shown a price for a voice they cannot pick."""
-    if ACCOUNTS_ENFORCED and not _current_user():
-        return jsonify({"error": "အရင် login ဝင်ပါ"}), 401
+    buying the plan, its prices appear on their own, and
+    while a gate is in test mode no customer is shown a
+    price for a voice they cannot pick."""
     _base_kyat, (_base_cr, _base_bonus) = \
         sorted(PACKAGES.items())[0]
+    dub = _standard_credits_per_min()
+    captions = _captions_credits_per_min()
+    commentary = _commentary_credits_per_min()
+    download = _download_credits_per_min()
     rates = [
-        {"key": "captions",
-         "credits": _captions_credits_per_min()},
-        {"key": "dub",
-         "credits": _standard_credits_per_min()},
-        {"key": "commentary",
-         "credits": _commentary_credits_per_min()},
-        {"key": "download",
-         "credits": _download_credits_per_min()},
+        {"key": "captions", "credits": captions},
+        {"key": "dub", "credits": dub},
+        {"key": "commentary", "credits": commentary},
+        {"key": "download", "credits": download},
     ]
     if gemini_tts.get_access_mode() == "all":
         rates.append({"key": "gemini",
@@ -6906,12 +6964,27 @@ def plans():
         rates.append({"key": "commentary_elevenlabs",
                       "credits":
                           _commentary_elevenlabs_credits_per_min()})
-    return jsonify({
+    return {
         "kyat_per_credit": _base_kyat // _base_cr,
-        "packages": [{"kyat": k, "credits": v[0],
-                      "bonus": v[1]}
+        "packages": [{"kyat": k, "credits": v[0], "bonus": v[1],
+                      "minutes": {"dub": v[0] // dub,
+                                  "captions": v[0] // captions,
+                                  "commentary": v[0] // commentary,
+                                  "download": v[0] // download}}
                      for k, v in sorted(PACKAGES.items())],
-        "rates": rates})
+        "rates": rates}
+
+
+@app.get("/api/plans")
+def plans():
+    """The customer Plans display — the data behind the
+    top-up area's Plans page (build 283; Burma Voice plan-
+    page design since build 284). All figures come from
+    _plans_data(), the same live sources the charge paths
+    use; see its docstring."""
+    if ACCOUNTS_ENFORCED and not _current_user():
+        return jsonify({"error": "အရင် login ဝင်ပါ"}), 401
+    return jsonify(_plans_data())
 
 
 @app.post("/api/topup")

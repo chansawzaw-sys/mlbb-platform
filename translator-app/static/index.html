@@ -223,14 +223,30 @@
   .clone-del { width: auto; margin: 0; padding: 8px 11px; border-radius: 999px;
     flex: 0 0 auto; background: transparent; color: var(--err);
     border: 1px solid var(--no-bg); font-size: 14px; }
-  /* ---------- Plans card (build 283) ---------- */
+  /* ---------- Plans page (build 284) ---------- */
   .planGrid { display: grid; grid-template-columns: 1fr 1fr;
-    gap: 8px; margin-top: 6px; }
-  .planCard { background: var(--field); border: 1px solid var(--border);
-    border-radius: 12px; padding: 10px 12px; }
-  .planCard .pk { font-size: 17px; font-weight: 700; color: var(--text); }
-  .planCard .pc { color: var(--muted); font-size: 13px; margin-top: 2px; }
+    gap: 12px; margin-top: 10px; }
+  @media (max-width: 600px) {
+    .planGrid { grid-template-columns: 1fr; } }
+  .planCard { position: relative; background: var(--field);
+    border: 1px solid var(--border); border-radius: 14px;
+    padding: 14px; display: flex; flex-direction: column; }
+  .planCard.pop { border: 2px solid #2b5cff;
+    box-shadow: 0 0 0 3px rgba(43,92,255,.18); }
+  .planBadge { position: absolute; top: -11px; right: 12px;
+    background: #2b5cff; color: #fff; font-size: 12px;
+    font-weight: 700; padding: 3px 10px; border-radius: 999px; }
+  .planCard .pk { font-size: 24px; font-weight: 800; color: var(--text); }
+  .planCard .pc { color: var(--muted); font-size: 14px; margin-top: 2px; }
   .planCard .pb { font-size: 12.5px; font-weight: 700; margin-top: 2px; }
+  .planList { list-style: none; margin: 10px 0 12px; padding: 0;
+    flex: 1; }
+  .planList li { padding: 6px 0; font-size: 14px;
+    border-bottom: 1px solid var(--hairline); }
+  .planList li:last-child { border-bottom: 0; }
+  .planBuy { width: 100%; margin: 0; padding: 12px; cursor: pointer;
+    border-radius: 10px; border: 0; background: #2b5cff;
+    color: #fff; font-size: 15px; font-weight: 700; }
   .planRate { display: flex; justify-content: space-between; gap: 8px;
     padding: 7px 0; border-bottom: 1px solid var(--hairline);
     font-size: 14px; }
@@ -460,10 +476,10 @@
           <img id="payQr" alt="" style="display:none">
         </div>
         <div id="plansBlock" style="margin-top:10px">
-          <h4 style="margin:6px 0"><span>💎 Plans — ဈေးနှုန်းများ</span></h4>
-          <div id="plansPkgs" class="planGrid"></div>
-          <p class="hint" id="plansNote"></p>
-          <div id="plansRates"></div>
+          <h4 style="margin:6px 0"><span>📦 Plan ရွေးပါ</span></h4>
+          <p class="hint" id="plansNote" style="margin:2px 0 4px"></p>
+          <div id="plansGrid" class="planGrid"></div>
+          <div id="plansPremium" style="margin-top:6px"></div>
         </div>
         <div class="chips" id="pkgChips" style="margin-top:8px">
           <button type="button" class="chip pkgChip" data-pkg="5000">5,000 ကျပ် · 1,000 cr</button>
@@ -7023,14 +7039,19 @@ $("payToggle").onclick = () => {
   p.style.display = open ? "" : "none";
   if (open) { loadPayQr(); loadMyTopups(); loadPlans(); }
 };
-/* ---------------- Plans card (build 283) ----------------
-   The Burma-Voice-style price card in the top-up area:
-   package cards + the per-minute rate rows. EVERY figure
-   comes from GET /api/plans (the server's live pricing
-   sources — PACKAGES + the rate helpers), so the card can
-   never drift from what a job actually charges. Premium
-   rows arrive in the payload only while the corresponding
-   access gate is open ("all"). */
+/* ---------------- Plans page (build 284) ----------------
+   Burma Voice's plan-page design, the owner's own model:
+   one card per package — price big, credits under it, a
+   checklist of what those credits buy (the minute
+   equivalents are floored server-side from the SAME live
+   rates the charge paths use, via GET /api/plans), the
+   two standing promises (no expiry, charge-on-success
+   only), the 25,000 card highlighted as the popular pick,
+   and a buy button that selects the package in this same
+   pay block. NO subscription wording anywhere: credits
+   never expire. Premium rate rows arrive in the payload
+   only while the corresponding access gate is open
+   ("all") and render under the cards. */
 const PLAN_RATE_LABELS = {
   captions: "💬 စာတန်းသာ",
   dub: "🎙️ အသံသွင်း Dub (ပုံမှန် အသံ)",
@@ -7041,6 +7062,13 @@ const PLAN_RATE_LABELS = {
   elevenlabs: "🌟 Premium အသံ",
   commentary_elevenlabs: "🎙️ Commentary (Premium+ အသံ)",
 };
+const PLAN_MINUTE_LABELS = {
+  dub: "🎙️ Dub",
+  captions: "💬 စာတန်း",
+  commentary: "🎙️ Commentary",
+  download: "📥 Download",
+};
+const PLAN_BASE_KEYS = ["captions", "dub", "commentary", "download"];
 async function loadPlans() {
   const box = $("plansBlock");
   if (!box) return;
@@ -7053,19 +7081,35 @@ async function loadPlans() {
     box.style.display = "";
     const kpc = d.kyat_per_credit || 5;
     const fmt = n => Number(n).toLocaleString("en-US");
-    $("plansPkgs").innerHTML = d.packages.map(p =>
-      `<div class="planCard"><div class="pk">${fmt(p.kyat)} ကျပ်</div>`
-      + `<div class="pc">${fmt(p.credits)} credits</div>`
-      + (p.bonus
-          ? `<div class="pb">🎁 bonus +${fmt(p.bonus)} credits</div>`
-          : "")
-      + `</div>`).join("");
     $("plansNote").textContent =
-      "📌 1 credit = " + kpc + T(" ကျပ် · credit က သက်တမ်း လုံးဝ မကုန်ပါ — ဝယ်ထားသမျှ အမြဲ သုံးလို့ရပါတယ်");
-    $("plansRates").innerHTML = d.rates.map(r =>
-      `<div class="planRate"><span>${T(PLAN_RATE_LABELS[r.key] || r.key)}</span>`
-      + `<span class="pr">${r.credits} credits (${fmt(r.credits * kpc)} ကျပ်) / ${T("မိနစ်")}</span></div>`
-    ).join("");
+      "📌 1 credit = " + kpc + T(" ကျပ် · ဝယ်ထားတဲ့ credit က သက်တမ်း မကုန် — ကြိုက်တဲ့ အချိန် သုံးနိုင်ပါတယ်");
+    $("plansGrid").innerHTML = d.packages.map(p => {
+      const mins = p.minutes || {};
+      const rows = ["dub", "captions", "commentary", "download"]
+        .map(k => `<li>✓ ${T(PLAN_MINUTE_LABELS[k])} ≈ ${fmt(mins[k] || 0)} ${T("မိနစ်")}</li>`)
+        .join("");
+      return `<div class="planCard${p.kyat === 25000 ? " pop" : ""}">`
+        + (p.kyat === 25000
+            ? `<div class="planBadge">⭐ လူကြိုက်အများဆုံး</div>` : "")
+        + `<div class="pk">${fmt(p.kyat)} ကျပ်</div>`
+        + `<div class="pc">${fmt(p.credits)} credits</div>`
+        + (p.bonus
+            ? `<div class="pb">🎁 bonus +${fmt(p.bonus)} credits</div>`
+            : "")
+        + `<ul class="planList">${rows}`
+        + `<li>✓ ♾️ credit သက်တမ်း မကုန်</li>`
+        + `<li>✓ ✅ မအောင်မြင်ရင် credit မဖြတ်</li></ul>`
+        + `<button type="button" class="planBuy" data-pkg="${p.kyat}">ဝယ်ယူမယ်</button>`
+        + `</div>`;
+    }).join("");
+    const premium = d.rates.filter(r => !PLAN_BASE_KEYS.includes(r.key));
+    $("plansPremium").innerHTML = premium.length
+      ? `<h4 style="margin:10px 0 2px"><span>✨ Premium နှုန်းများ</span></h4>`
+        + premium.map(r =>
+          `<div class="planRate"><span>${T(PLAN_RATE_LABELS[r.key] || r.key)}</span>`
+          + `<span class="pr">${r.credits} credits (${fmt(r.credits * kpc)} ကျပ်) / ${T("မိနစ်")}</span></div>`
+        ).join("")
+      : "";
   } catch (e) { box.style.display = "none"; }
 }
 async function loadMe() {
@@ -7177,6 +7221,27 @@ async function loadMyTopups() {
 }
 let selectedPkg = null;
 const PKG_TOTALS = {5000: 1000, 10000: 2100, 25000: 5500, 50000: 11500};
+function buyPlan(pkg) {
+  /* Build 284: a Plans card's buy button — makes the SAME
+     selection a pkgChip tap makes (package preselected, the
+     amount filled with the package's total credits), then
+     brings the pay block's amount field into view so the QR
+     + screenshot upload are the obvious next step. The
+     plans live inside the pay block, but if it is somehow
+     closed, open it first. No new payment machinery: the
+     topupSend path below is untouched. */
+  if ($("payBlock").style.display === "none") $("payToggle").click();
+  selectedPkg = pkg;
+  document.querySelectorAll(".pkgChip").forEach(c =>
+    c.classList.toggle("on", Number(c.dataset.pkg) === pkg));
+  $("topupAmount").value = String(PKG_TOTALS[pkg]);
+  $("topupAmount").scrollIntoView({behavior: "smooth",
+                                   block: "center"});
+}
+$("plansGrid").addEventListener("click", e => {
+  const b = e.target.closest(".planBuy");
+  if (b) buyPlan(Number(b.dataset.pkg));
+});
 document.querySelectorAll(".pkgChip").forEach(ch => {
   ch.addEventListener("click", () => {
     const pkg = Number(ch.dataset.pkg);
@@ -7625,6 +7690,6 @@ if ("serviceWorker" in navigator) {
   }
 })();
 </script>
-<p class="hint" id="buildTag" data-build="build 283" style="display:none"></p>
+<p class="hint" id="buildTag" data-build="build 284" style="display:none"></p>
 </body>
 </html>
