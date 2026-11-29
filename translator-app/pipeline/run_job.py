@@ -299,6 +299,25 @@ def run_phase1(workdir, url, source_path=None, progress=None, style="subs",
                         _parts.append(f"{_name} {_ok}ok/{_bad}x")
                     if _err:
                         _parts.append(f"{_name}: {_err}")
+            # Build 282: when repetition loops are what the
+            # guard tripped on, say so in the message — the
+            # evidence is the walk reports' "looped_segments"
+            # counts and the flow records' "loop_fallback"
+            # marks (top level for a single-chunk job, inside
+            # each chunk entry's walk otherwise). Inserted
+            # first so the _parts[:6] slice cannot cut it.
+            _looped = bool(_rep.get("looped_segments"))
+            for _e in (_rep.get("chunks") or []):
+                _w = _e.get("walk") or {}
+                if _w.get("looped_segments") \
+                        or (_w.get("flow") or {}).get(
+                            "loop_fallback"):
+                    _looped = True
+                    break
+            if _looped:
+                _parts.insert(
+                    0, "ဘာသာပြန် စာသား ထပ်ခါထပ်ခါ ပြန်ပတ်နေသည် "
+                       "(repetition loop)")
             if _parts:
                 _detail = " [" + "; ".join(_parts[:6]) + "]"
         except Exception:

@@ -221,6 +221,27 @@ shipping source-language subtitles):
      and the rescue run on the final segments as before.
      See the build-281 section at _flow_block.
 
+  Build 282 (owner-reported live failure 2026-11-29): a
+     story-video translation shipped with severe repetition
+     loops — one Burmese phrase repeated consecutively
+     dozens of times. The build-278 guard only catches
+     untranslated / source-echo / CJK output, so a Burmese
+     loop sailed through it, and build 281's align coverage
+     check passes too when the FLOW text itself is the
+     looped one (the pieces DO concatenate to it). Build
+     282 adds a deterministic repetition-loop detector
+     (_seg_looped, below): the flow step checks its own
+     output (one retry, then the block falls back, marked
+     "loop_fallback" in its flow record), and every final
+     segment is checked before the guard — a looped segment
+     counts exactly like an untranslated one in
+     _seg_untranslated, so the existing rescue retries it
+     per-segment and the existing majority guard fails the
+     job loudly at zero charge when loops dominate. The
+     detector's constants are tuned conservatively: a
+     faithful refrain the source itself repeats is never
+     flagged (see _seg_looped).
+
 CLI: python -m pipeline.translate_segments <workdir>
 Reads segments_en.json, writes segments_my.json + subs_my.srt.
 Build 271: the SRT is written through pipeline.cue_timing —
@@ -555,9 +576,17 @@ class _Rescue:
                 if out:
                     # The engine ECHOED the source — that
                     # is not a translation; count the
-                    # failure and move on.
-                    last_err = RuntimeError(
-                        f"{name} echoed source")
+                    # failure and move on. Build 282: a
+                    # repetition-loop reply lands here too
+                    # (_seg_untranslated counts it); note it
+                    # distinctly so the report says garbled,
+                    # not echoed.
+                    if _seg_looped(text, out):
+                        last_err = RuntimeError(
+                            f"{name} looped reply")
+                    else:
+                        last_err = RuntimeError(
+                            f"{name} echoed source")
                 else:
                     last_err = RuntimeError("empty reply")
                 self.fails[name] = self.fails.get(name, 0) + 1
@@ -718,11 +747,24 @@ def _fill_missing(out, report=None, style="subs", admin=False,
     which made every fill pass blind to exactly the segments a
     throttled job produces most. A fresh rescue has fresh fail
     counters, and by fill time (let alone the second wind's) the
-    engine may well have recovered."""
+    engine may well have recovered.
+
+    Build 282: LOOPED segments (repetition loops, _seg_looped)
+    are rescued through the same echoed branch —
+    _seg_untranslated counts them — and the pass records how
+    many it saw in the report's "looped_segments"."""
     rescue = None
+    looped = 0
     for seg in out:
         if not (seg.get("text") or "").strip():
             continue
+        if _seg_looped(seg.get("text"), seg.get("text_my")):
+            # Build 282: a looped segment joins the rescue
+            # set below via _seg_untranslated (which counts
+            # it exactly like an echo); counted here so the
+            # walk report records how many segments arrived
+            # looped, rescued or not.
+            looped += 1
         empty = not (seg.get("text_my") or "").strip()
         echoed = not empty and _seg_untranslated(seg) \
             and not (seg.get("provider") or "").startswith("fallback-source")
@@ -740,6 +782,8 @@ def _fill_missing(out, report=None, style="subs", admin=False,
                 seg["text_my"], seg["provider"] = new_my, new_prov
     if report is not None and rescue is not None:
         report["fill"] = rescue.report
+    if report is not None and looped:
+        report["looped_segments"] = looped
     return out
 
 
@@ -785,6 +829,106 @@ def _cjk_dominated(text):
     return cjk * 2 >= len(letters)
 
 
+# --- Build 282: repetition-loop detection -------------------
+# Owner-reported live failure (2026-11-29): a story video
+# shipped with one Burmese phrase repeated consecutively
+# dozens of times (a ×40 run was pasted into chat). Neither
+# the build-278 guard (untranslated / echo / CJK only) nor
+# build 281's align coverage (the pieces concatenate to a
+# looped flow text just as faithfully) can see that shape.
+# The detector below is purely structural: it tokenises on
+# whitespace and finds the longest back-to-back repetition
+# run — for unit widths 1..6 tokens, the most times any one
+# unit repeats consecutively. Source and target are
+# different languages, so the comparison is structural too:
+# the source's own maximum run is the baseline for what
+# THIS text legitimately repeats (a chant, a chorus, a
+# name called again and again).
+#
+# Constants, tuned conservatively — a false positive on a
+# faithful refrain costs a good segment a rescue round-trip
+# or worse, while a mild loop is a quality blemish, not a
+# shipping disaster:
+#   _LOOP_RUN_MIN = 4 — below four back-to-back repeats
+#     nothing is ever flagged: refrains, hooks and
+#     emphasis live at 2-3.
+#   _LOOP_RUN_MARGIN = 3 — the target's run must exceed
+#     the source's own run by 3 before the comparative
+#     rule fires, so a target that merely mirrors (or
+#     mildly inflates) the source's repetition is safe.
+#   _LOOP_RUN_HARD = 8 — at eight or more back-to-back
+#     repeats the text is garbled whatever the source did;
+#     no faithful narration repeats one phrase eight times
+#     in a row. This rule fires regardless of the source.
+#   Coverage rule — a run of >= _LOOP_RUN_MIN that covers
+#     more than _LOOP_COVER_SHARE of a LONG target (>=
+#     _LOOP_COVER_MIN_TOKENS tokens) while exceeding the
+#     source's run at all is a loop that ate the segment:
+#     the ×40 failure was one phrase standing in for whole
+#     sentences. The length floor keeps short segments —
+#     where a 4-run is most of the line by arithmetic —
+#     to the comparative and hard rules alone.
+_LOOP_RUN_MIN = 4
+_LOOP_RUN_HARD = 8
+_LOOP_RUN_MARGIN = 3
+_LOOP_COVER_SHARE = 0.60
+_LOOP_COVER_MIN_TOKENS = 24
+_LOOP_MAX_UNIT = 6
+
+
+def _loop_profile(text):
+    """(run, unit_tokens, total_tokens) for one text: the
+    longest back-to-back repetition run over unit widths
+    1.._LOOP_MAX_UNIT (run = how many times the unit
+    repeats consecutively), the token width of the unit
+    that achieved it, and the text's whitespace-token
+    count. (0, 0, n) when nothing repeats at all."""
+    toks = (text or "").split()
+    n = len(toks)
+    best_k = 0
+    best_w = 0
+    for w in range(1, _LOOP_MAX_UNIT + 1):
+        if w > n:
+            break
+        i = 0
+        while i + w <= n:
+            unit = toks[i:i + w]
+            k = 1
+            j = i + w
+            while j + w <= n and toks[j:j + w] == unit:
+                k += 1
+                j += w
+            if k > best_k:
+                best_k = k
+                best_w = w
+            i = j if k > 1 else i + 1
+    return best_k, best_w, n
+
+
+def _seg_looped(src_text, my_text):
+    """True when `my_text` is a repetition loop relative to
+    its source (build 282): the hard rule (a run of
+    _LOOP_RUN_HARD+), the comparative rule (a run of
+    _LOOP_RUN_MIN+ exceeding the source's own maximum run
+    by _LOOP_RUN_MARGIN), or the coverage rule (such a run
+    covering more than _LOOP_COVER_SHARE of a long target
+    while exceeding the source's run at all). Deterministic
+    and offline — it runs on the flow step's whole-block
+    text and on every final segment alike."""
+    tk, tw, tn = _loop_profile(my_text)
+    if tk < _LOOP_RUN_MIN:
+        return False
+    if tk >= _LOOP_RUN_HARD:
+        return True
+    sk, _sw, _sn = _loop_profile(src_text)
+    if tk >= sk + _LOOP_RUN_MARGIN:
+        return True
+    if tn >= _LOOP_COVER_MIN_TOKENS and tk > sk \
+            and tk * tw > _LOOP_COVER_SHARE * tn:
+        return True
+    return False
+
+
 def _seg_untranslated(seg):
     """True when a segment effectively stayed in the source
     language: the chain's last-resort fallback fired, or the
@@ -804,7 +948,12 @@ def _seg_untranslated(seg):
     that echoes the source or stays in the source's script;
     every other behaviour (the fallback-source label, the
     Myanmar-source exemption, pure numbers staying unchanged)
-    is as before."""
+    is as before.
+
+    Build 282: a reply that IS Burmese but is a repetition
+    loop (_seg_looped) also counts — garbled output is not
+    a translation, and before this build it passed every
+    check above precisely because it was Burmese."""
     src = (seg.get("text") or "").strip()
     my = (seg.get("text_my") or "").strip()
     if not src or not my:
@@ -812,6 +961,15 @@ def _seg_untranslated(seg):
     if any("\u1000" <= ch <= "\u109f" for ch in src):
         return False  # source already Myanmar: identical is fine
     if (seg.get("provider") or "").startswith("fallback-source"):
+        return True
+    if _seg_looped(src, my):
+        # Build 282: a repetition loop is garbled output,
+        # not a translation — it counts exactly like an
+        # echo here, so the rescue retries the segment and
+        # the majority guard fails the job when loops
+        # dominate. Checked before the Burmese-present pass
+        # below: a looped reply IS Burmese, which is exactly
+        # why it used to sail through.
         return True
     if any("\u1000" <= ch <= "\u109f" for ch in my):
         return False  # Burmese present: translated — its
@@ -1188,7 +1346,9 @@ def _flow_block(chunk, style, admin=False, context=None,
     for translate_report.json either way ({"ok": bool, step
     times, align verdicts, the fill report}). A quota wall
     from either step propagates — never a fallback trigger
-    (build 275)."""
+    (build 275). Build 282: the flow text passes the
+    repetition-loop detector before align (one retry, then
+    a fallback marked "loop_fallback" in frep)."""
     frep = {"ok": False}
     live = [s for s in chunk if (s.get("text") or "").strip()]
     t0 = time.time()
@@ -1208,6 +1368,42 @@ def _flow_block(chunk, style, admin=False, context=None,
         frep["secs"] = round(time.time() - t0, 3)
         return None, frep
     frep["flow_chars"] = len(flow_my)
+    # Build 282: the loop detector runs on the flow text
+    # itself, BEFORE align — a looped flow text would pass
+    # the coverage check below (the pieces concatenate to
+    # it faithfully), so this is the only gate that can see
+    # it. One retry (a loop is a sampling degeneration; a
+    # fresh roll usually lands clean), then the block falls
+    # back to the per-segment walk like any other flow
+    # failure, marked as a loop fallback in this record.
+    # The report's top-level "flow" aggregate keeps its
+    # build-281 shape exactly ({blocks, flow, fallback}) —
+    # loop fallbacks are a subset of "fallback" there and
+    # are distinguished here, per block.
+    joined_src = " ".join((s.get("text") or "").strip()
+                          for s in live)
+    if _seg_looped(joined_src, flow_my):
+        frep["flow_looped"] = 1
+        t2 = time.time()
+        try:
+            retry_my = (_flow_engine_text(
+                _build_flow_prompt(chunk, prev_pairs))
+                or "").strip()
+        except quota.QuotaWallError:
+            raise
+        except Exception as e:
+            frep["flow_loop_retry_err"] = str(e)[:120]
+            retry_my = ""
+        frep["flow_retry_s"] = round(time.time() - t2, 3)
+        if retry_my and not _seg_looped(joined_src, retry_my):
+            flow_my = retry_my
+            frep["flow_chars"] = len(flow_my)
+        else:
+            if retry_my:
+                frep["flow_looped"] = 2
+            frep["loop_fallback"] = True
+            frep["secs"] = round(time.time() - t0, 3)
+            return None, frep
     prompt = _build_align_prompt(live, flow_my)
     by_idx = None
     t1 = time.time()
