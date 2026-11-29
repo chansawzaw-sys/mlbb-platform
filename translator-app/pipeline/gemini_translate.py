@@ -22,6 +22,13 @@ Model order: see _models() — the configured model and the static
 Flash primary first, then preferred names from the key's LIVE
 catalogue, retired names last (build 197).
 
+Build 281: two sibling entry points join translate_all —
+translate_text (the flow step's plain-text translation over
+the same pool walk) and align_json (the align step's JSON
+distribution, validated by _validated_align_result, which
+allows empty pieces where _validated_result does not). See
+pipeline/translate_segments.py's build-281 section.
+
 CLI test (mocked in verification; live needs a real key + network):
   python -m pipeline.gemini_translate   # prints whether a key is configured
 """
@@ -295,6 +302,19 @@ def _prompt_for(style):
     return PROMPT_DUB if style == "dub" else PROMPT_SUBS
 
 
+def universal_text():
+    """Build 281: the owner's universal translation prompt
+    alone — PROMPT_SUBS up to the plumbing line, verbatim —
+    for the flow step's plain-text requests (no target
+    line, no JSON scaffolding; the caller adds what it
+    needs). PROMPT_SUBS and PROMPT_DUB share this head
+    byte for byte (build 280), so one source serves both
+    styles."""
+    head, sep, _ = PROMPT_SUBS.partition(
+        "\n\nTarget language: Myanmar (Burmese).\n\n")
+    return head if sep else PROMPT_SUBS
+
+
 def _build_prompt(style, segments, context=None):
     """The full request prompt for one batch (build 248).
 
@@ -504,6 +524,31 @@ def _validated_result(text_out, segments, name):
     return result
 
 
+def _validated_align_result(text_out, segments, name):
+    """Build 281: the ALIGN step's reply parser — the same
+    exact-id-set contract as _validated_result, but a piece
+    MAY be an empty string (the finished translation can
+    genuinely have nothing for a segment; how many empties
+    are acceptable is the caller's policy, enforced in
+    translate_segments). A missing id, a missing "my" or a
+    non-string piece still raises, so a bad-shape reply
+    costs the attempt exactly like a translation reply."""
+    arr = _extract_json_array(text_out)
+    result = {}
+    for item in arr:
+        if not isinstance(item, dict) or "id" not in item \
+                or "my" not in item:
+            raise ValueError(f"{name} align item missing id/my")
+        if not isinstance(item["my"], str):
+            raise ValueError(f"{name} align piece not a string")
+        result[int(item["id"])] = item["my"].strip()
+    if set(result) != set(range(len(segments))):
+        raise ValueError(
+            f"{name} align id set mismatch: got "
+            f"{sorted(result)}, want 0..{len(segments) - 1}")
+    return result
+
+
 def _walk(key, body, validate):
     """ONE key's full model/version/auth walk (the builds
     163/197 semantics, shared by translate_all and
@@ -690,6 +735,48 @@ def generate_text(prompt):
         return text_out
 
     return _run_pool(body, _validate, "generation ")
+
+
+def translate_text(prompt):
+    """Build 281: PLAIN-TEXT translation — the flow step's
+    entry point. ONE generateContent call with the caller's
+    fully-built prompt (the universal prompt + target line +
+    the block's joined source text) over the SAME pool walk
+    as translate_all, but prose out: no JSON mime type, the
+    only validation is a non-empty reply. Returns the raw
+    text. Raises on ANY problem (including the build-279
+    quota walls out of _run_pool) so the caller can fall
+    back to the per-segment path."""
+    body = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"temperature": 0.3},
+    }
+
+    def _validate(text_out):
+        if not (text_out or "").strip():
+            raise ValueError("empty translation")
+        return text_out
+
+    return _run_pool(body, _validate, "text translation ")
+
+
+def align_json(segments, prompt):
+    """Build 281: the ALIGN step on this builder — ONE
+    generateContent call with the caller's align prompt
+    (numbered source segments + the finished translation),
+    JSON out, validated by _validated_align_result (exact
+    id set; pieces may be empty). Returns {index: piece}.
+    Raises on ANY problem so the caller can retry or fall
+    back."""
+    body = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"responseMimeType": "application/json",
+                             "temperature": 0.3},
+    }
+    return _run_pool(
+        body,
+        lambda t: _validated_align_result(t, segments, "Gemini"),
+        "alignment ")
 
 
 

@@ -25,6 +25,16 @@ rules as Luna), and "gemini" steers the walk AWAY from this
 module entirely: translate_segments routes chunks + rescue
 through pipeline.gemini_translate instead (this module's
 walk is simply never called under that choice).
+
+Build 281: two sibling entry points join translate_all —
+translate_text (the flow step's plain-text translation over
+the TRANSLATION walk, unlike generate_text's default walk)
+and align_json (the align step's JSON distribution over the
+DEFAULT walk only, validated leniently — pieces may be
+empty). Both share translate_all's/generate_text's loops,
+extracted as _walk_json/_walk_text with their pre-281
+behaviour preserved verbatim. See
+pipeline/translate_segments.py's build-281 section.
 """
 import json
 import os
@@ -35,7 +45,8 @@ from pathlib import Path
 from . import quota, tunnel
 from .common import PROJECT_ROOT
 from .gemini_translate import (_build_prompt, _extract_json_array,
-                               _prompt_for, _validated_result)
+                               _prompt_for, _validated_align_result,
+                               _validated_result)
 
 _API_URL = "https://api.openai.com/v1/chat/completions"
 
@@ -176,14 +187,17 @@ def _note_error(msg):
         pass
 
 
-def translate_all(segments, style="subs", context=None):
-    """segments: list of dicts with 'text'. Returns {index: burmese}.
-
-    context (build 248): optional chunk carry-over block,
-    threaded into the shared prompt builder; None keeps the
-    pre-248 prompt byte for byte.
-
-    Raises on ANY problem so the caller can fall back."""
+def _walk_json(prompt, segments, models, validator):
+    """ONE prompt over a model walk, JSON-array replies
+    validated by `validator(text_out, segments, "OpenAI")`
+    inside the walk (build 163 semantics, shared since build
+    281 by translate_all and align_json — the loop below is
+    translate_all's pre-281 body verbatim, parameterised):
+    a bad-shape reply costs that model only; a 400 naming an
+    unsupported parameter earns a GPT-6 head ONE stripped
+    retry; a quota wall raises at once (build 275); 401/403
+    stop the walk. Raises RuntimeError when no model
+    produces a valid reply."""
     import requests
 
     key = get_api_key()
@@ -195,7 +209,6 @@ def translate_all(segments, style="subs", context=None):
     # None — requests' default — whenever the tunnel is down).
     # Build 196: kwargs from the one shared helper, like every
     # Gemini/OpenAI call site.
-    prompt = _build_prompt(style, segments, context)
     body = {"messages": [{"role": "user", "content": prompt}]}
     attempts = []
     last_body = ""
@@ -207,7 +220,7 @@ def translate_all(segments, style="subs", context=None):
                 headers={"Authorization": f"Bearer {key}",
                          "Content-Type": "application/json"}))
 
-    for mdl in translate_models():
+    for mdl in models:
         payload = {**body, "model": mdl}
         try:
             resp = _call(payload)
@@ -238,7 +251,7 @@ def translate_all(segments, style="subs", context=None):
             try:
                 text_out = resp.json()["choices"][0][
                     "message"]["content"]
-                return _validated_result(text_out, segments, "OpenAI")
+                return validator(text_out, segments, "OpenAI")
             except Exception as e:
                 attempts.append(f"{mdl}=badformat:{e}"[:70])
                 continue
@@ -262,12 +275,41 @@ def translate_all(segments, style="subs", context=None):
     raise RuntimeError(msg)
 
 
-def generate_text(prompt):
-    """Free-form text generation (build 211, for the Recap
-    script): ONE chat request with the caller's prompt over the
-    SAME model walk + tunnel kwargs as translate_all. Returns
-    the model's raw text (prose — no JSON validation). Raises
-    on ANY problem so the caller can fall back."""
+def translate_all(segments, style="subs", context=None):
+    """segments: list of dicts with 'text'. Returns {index: burmese}.
+
+    context (build 248): optional chunk carry-over block,
+    threaded into the shared prompt builder; None keeps the
+    pre-248 prompt byte for byte.
+
+    Raises on ANY problem so the caller can fall back."""
+    prompt = _build_prompt(style, segments, context)
+    return _walk_json(prompt, segments, translate_models(),
+                      _validated_result)
+
+
+def align_json(segments, prompt):
+    """Build 281: the ALIGN step's entry — the caller's align
+    prompt (numbered source segments + the finished flowing
+    translation) over the DEFAULT model walk (_models():
+    gpt-4o-mini first — NEVER Luna/Sol, whatever the Admin
+    translation choice; alignment is a mechanical
+    distribution, paid for at mini rates), replies validated
+    by _validated_align_result (exact id set; pieces may be
+    empty). Returns {index: piece}. Raises on ANY problem so
+    the caller can retry or fall back."""
+    return _walk_json(prompt, segments, _models(),
+                      _validated_align_result)
+
+
+def _walk_text(prompt, models, what):
+    """ONE prompt over a model walk, plain-prose replies
+    (generate_text's pre-281 loop verbatim, parameterised in
+    build 281): a 200 with an empty body is a bad-format
+    reply and costs that model only; a quota wall raises at
+    once (build 275); 401/403 stop the walk. Returns the
+    model's raw text. Raises RuntimeError when no model
+    answers."""
     import requests
 
     key = get_api_key()
@@ -276,7 +318,7 @@ def generate_text(prompt):
     body = {"messages": [{"role": "user", "content": prompt}]}
     attempts = []
     last_body = ""
-    for mdl in _models():
+    for mdl in models:
         try:
             resp = requests.post(
                 _API_URL, **tunnel.request_kwargs(
@@ -305,10 +347,36 @@ def generate_text(prompt):
         last_body = resp.text[:200]
         if resp.status_code in (401, 403):
             break  # bad key / no access — other models won't help
-    msg = ("OpenAI generation failed: " + "; ".join(attempts)
+    msg = (f"OpenAI {what} failed: " + "; ".join(attempts)
            + f" | last: {last_body}")
     _note_error(msg)
     raise RuntimeError(msg)
+
+
+def generate_text(prompt):
+    """Free-form text generation (build 211, for the Recap
+    script): ONE chat request with the caller's prompt over the
+    SAME model walk + tunnel kwargs as translate_all. Returns
+    the model's raw text (prose — no JSON validation). Raises
+    on ANY problem so the caller can fall back. Build 281:
+    the loop lives in _walk_text now; this entry keeps the
+    DEFAULT walk (_models()) exactly — script generation
+    does NOT follow the translation-model choice."""
+    return _walk_text(prompt, _models(), "generation")
+
+
+def translate_text(prompt):
+    """Build 281: PLAIN-TEXT translation — the flow step's
+    entry point. ONE chat request with the caller's
+    fully-built prompt (the universal prompt + target line +
+    the block's joined source text) over the TRANSLATION
+    model walk (translate_models() — Luna/Sol head it when
+    chosen; generate_text deliberately keeps _models()
+    instead). Returns the model's reply, stripped. Raises
+    on ANY problem so the caller can fall back to the
+    per-segment path."""
+    return _walk_text(prompt, translate_models(),
+                      "translation").strip()
 
 
 if __name__ == "__main__":

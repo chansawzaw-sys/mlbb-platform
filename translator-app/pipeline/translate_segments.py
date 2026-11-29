@@ -196,6 +196,31 @@ shipping source-language subtitles):
      consistency pass and the build-278 guard are exactly
      as they were.
 
+  Build 281 (owner-approved 2026-11-29): flow-then-align.
+     Chat translates whole flowing text; the per-segment
+     JSON path cannot — the model fills one slot per timed
+     cue and may not write across cue boundaries. Each
+     chunk block (same _split_chunks boundaries) now tries
+     TWO steps first: FLOW translates the block's joined
+     source as one plain-text document on the selected
+     engine (universal prompt + target line + the previous
+     block's tail as a story preamble), then ALIGN
+     distributes the finished translation back onto the
+     numbered segments with one cheap call (OpenAI's
+     default mini walk when an OpenAI key exists, else the
+     selected engine), validated by exact ids, an
+     empty-piece cap and a >=0.90 whitespace-stripped
+     coverage ratio against the flow text, with one retry.
+     Any failure falls back per block to the build-280
+     per-segment walk below, unchanged; quota walls
+     propagate instead of falling back (build 275). Blocks
+     under _FLOW_MIN_SEGS non-empty segments and the
+     legacy chain keep the old path exactly. The chunk
+     entries record "via" per block and the report a
+     "flow" aggregate; the guard, the consistency pass
+     and the rescue run on the final segments as before.
+     See the build-281 section at _flow_block.
+
 CLI: python -m pipeline.translate_segments <workdir>
 Reads segments_en.json, writes segments_my.json + subs_my.srt.
 Build 271: the SRT is written through pipeline.cue_timing —
@@ -943,6 +968,288 @@ def _walk_batch(segs, style, admin=False, context=None):
                               context=context)
 
 
+# --- Build 281: flow-then-align translation ------------------
+# The owner's standing complaint: chat translates better
+# than the app. The structural reason is the per-segment
+# JSON path itself — the model must fill one slot per timed
+# cue, so it cannot write flowing Burmese across cue
+# boundaries. Build 281 gives each chunk block TWO steps
+# first, with the build-280 path kept whole as the fallback:
+#
+#   FLOW — the block's source segments joined into plain
+#     text and translated as ONE flowing document on the
+#     Admin-selected engine (the universal prompt + target
+#     line + "return only the translated text"), with the
+#     previous block's tail (source + its translation) as a
+#     story preamble. This is the quality step: it is what
+#     chat does.
+#   ALIGN — the finished translation is distributed back
+#     onto the block's numbered segments by ONE cheap call
+#     (OpenAI's default mini walk whenever an OpenAI key is
+#     configured — never Luna/Sol; the selected engine's
+#     JSON path when there is no OpenAI key), instructed to
+#     distribute ONLY the translation's wording, in order,
+#     never to re-translate. The reply is validated hard:
+#     exact id set (the builders enforce it), at most
+#     _FLOW_EMPTY_SHARE empty pieces, and COVERAGE — the
+#     pieces concatenated must BE the flow translation
+#     (whitespace-stripped difflib ratio >=
+#     _FLOW_COVERAGE_MIN). One retry, then the block falls
+#     back.
+#
+# A block whose flow or align step fails (after the align
+# retry) is translated by the EXISTING per-segment walk,
+# exactly as build 280 did it — same prompts, same rescue,
+# same guard afterwards. A quota wall from either step is
+# NOT a fallback trigger: walls propagate and fail the job
+# fast (build 275), exactly as the walks treat them today.
+#
+# Two deliberate scope limits:
+#   * Blocks with fewer than _FLOW_MIN_SEGS non-empty
+#     segments keep the per-segment path exactly — the
+#     build-248 precedent (a job fitting one chunk kept the
+#     pre-248 behaviour byte for byte): at that size the
+#     batch prompt already presents the whole block at
+#     once, the coherence gain is nil, and flow+align
+#     would only add two calls.
+#   * The legacy chain gate keeps the pre-281 walk exactly
+#     (build 264 froze it); flow runs under the OpenAI and
+#     Gemini dispatches only.
+#
+# Bookkeeping: every chunk entry in translate_report.json
+# gains "via": "flow" | "segments" and, for flow-attempted
+# blocks, a "flow" record (step times, the align verdicts,
+# the fill report); the top-level report gains a "flow"
+# aggregate {blocks, flow, fallback}. Segment provider
+# labels stay the serving engine's name ("openai" /
+# "gemini") — the align step never translates, so it never
+# takes the label. The build-278 guard, the consistency
+# pass and the rescue all run on the final segments
+# exactly as before.
+_FLOW_MIN_SEGS = 8
+_FLOW_EMPTY_SHARE = 0.20
+_FLOW_COVERAGE_MIN = 0.90
+
+
+def _prev_pairs(segs_with_my, n=2):
+    """The last n (source, translation) pairs of a segment
+    list, non-empty sources only — the flow preamble's raw
+    material. None when there is nothing to carry."""
+    pairs = [((s.get("text") or "").strip(),
+              (s.get("text_my") or "").strip())
+             for s in segs_with_my
+             if (s.get("text") or "").strip()]
+    return pairs[-n:] if pairs else None
+
+
+def _build_flow_prompt(chunk, prev_pairs):
+    """The flow step's ONE plain-text request: the owner's
+    universal prompt verbatim (gemini_translate's constant
+    head — no JSON scaffolding), the target-language line,
+    the output line, the previous part's tail as a labelled
+    preamble (when there is one), and the block's source
+    text joined with single spaces. NO segment array, NO
+    ids — the model sees a document, not slots."""
+    from .gemini_translate import universal_text
+    joined = " ".join((s.get("text") or "").strip()
+                      for s in chunk
+                      if (s.get("text") or "").strip())
+    parts = [universal_text(),
+             "Target language: Myanmar (Burmese).",
+             "Return only the translated text, nothing else."]
+    if prev_pairs:
+        parts.append(
+            "Previous part (source): "
+            + " ".join(src for src, _my in prev_pairs)
+            + "\nPrevious part (translation): "
+            + " ".join(my for _src, my in prev_pairs)
+            + "\n(Background only, for story flow: do not "
+              "translate that part again and do not include "
+              "any of it in your output.)")
+    parts.append("Text:\n" + joined)
+    return "\n\n".join(parts)
+
+
+def _flow_engine_text(prompt):
+    """The flow step's plain-text call on the Admin-selected
+    engine: Gemini (build 279's choice machinery — no key
+    raises the same no-key wall the batch walk raises) or
+    the OpenAI translation walk (current/Luna/Sol head it).
+    Raises on ANY failure; a quota wall propagates as
+    itself."""
+    if _model_choice() == "gemini":
+        from . import gemini_translate
+        if not gemini_translate.key_configured():
+            raise quota.QuotaWallError(_GEMINI_NO_KEY_MSG)
+        return gemini_translate.translate_text(prompt)
+    from . import openai_translate
+    return openai_translate.translate_text(prompt)
+
+
+_ALIGN_INSTRUCTION = (
+    "You are aligning an existing translation to subtitle "
+    "segments. Do NOT re-translate.\n\n"
+    "Below is a finished Myanmar (Burmese) translation of "
+    "the numbered source segments that follow it. Distribute "
+    "ONLY the wording of that translation into the numbered "
+    "segments, in order: the first segment takes the first "
+    "part of the translation, the next segment the next "
+    "part, and so on. Do not re-translate, do not add words "
+    "that are not in the translation, and do not omit any "
+    "part of it. A segment's piece may be empty only when "
+    "the translation genuinely has nothing for it.")
+
+
+def _build_align_prompt(live, flow_my):
+    """The align step's ONE request: the instruction, the
+    finished translation, then the block's numbered source
+    segments in the builders' usual JSON shape (local ids —
+    positions within the block's non-empty segments)."""
+    payload_in = [{"id": i, "text": (s.get("text") or "").strip()}
+                  for i, s in enumerate(live)]
+    return (_ALIGN_INSTRUCTION
+            + "\n\nTranslation:\n" + flow_my
+            + "\n\nInput is a JSON array of {\"id\": <int>, "
+              "\"text\": \"<source segment>\"}.\n"
+              "Output MUST be only a JSON array of "
+              "{\"id\": <same int>, \"my\": \"<the part of the "
+              "translation belonging to this segment>\"} with "
+              "exactly the same ids, in the same order. No "
+              "markdown fences, no commentary.\n\nSegments:\n"
+            + json.dumps(payload_in, ensure_ascii=False))
+
+
+def _align_engine_json(live, prompt):
+    """The align step's JSON call. Engine: OpenAI's DEFAULT
+    mini walk (align_json — gpt-4o-mini first, never
+    Luna/Sol) whenever an OpenAI key is configured; with no
+    OpenAI key, the selected engine's own JSON path (the
+    Gemini builder under the gemini choice — no key there
+    raises the no-key wall; an OpenAI-family choice without
+    a key raises align_json's no-key error, which the
+    caller treats as an align failure)."""
+    from . import openai_translate
+    if openai_translate.key_configured():
+        return openai_translate.align_json(live, prompt)
+    if _model_choice() == "gemini":
+        from . import gemini_translate
+        if not gemini_translate.key_configured():
+            raise quota.QuotaWallError(_GEMINI_NO_KEY_MSG)
+        return gemini_translate.align_json(live, prompt)
+    return openai_translate.align_json(live, prompt)
+
+
+def _cov_norm(text):
+    """Coverage comparison form: ALL whitespace removed —
+    an alignment split point legitimately eats the space
+    between two pieces, so spacing can never be the
+    difference between a faithful distribution and a
+    rewrite."""
+    return re.sub(r"\s+", "", text or "")
+
+
+def _alignment_problem(live, by_idx, flow_my):
+    """None when an alignment is acceptable, else a short
+    reason. `live` is the block's non-empty segments and
+    by_idx their local-index pieces (the builders already
+    enforced the exact id set; it is re-checked here so
+    this policy stands alone). Coverage is a difflib
+    SequenceMatcher ratio over the whitespace-stripped
+    concatenation of the pieces versus the flow
+    translation: a faithful distribution reproduces the
+    translation (ratio ~1.0); a re-translation, a summary
+    or a dropped tail cannot reach the threshold."""
+    import difflib
+    n = len(live)
+    if set(by_idx) != set(range(n)):
+        return "id set mismatch"
+    empties = sum(1 for i in range(n)
+                  if not (by_idx.get(i) or "").strip())
+    if n and empties / n > _FLOW_EMPTY_SHARE:
+        return f"empty pieces {empties}/{n} over the cap"
+    joined = _cov_norm("".join(by_idx.get(i, "")
+                               for i in range(n)))
+    want = _cov_norm(flow_my)
+    if not want:
+        return "empty flow text"
+    ratio = difflib.SequenceMatcher(None, joined, want).ratio()
+    if ratio < _FLOW_COVERAGE_MIN:
+        return f"coverage {ratio:.2f} under {_FLOW_COVERAGE_MIN}"
+    return None
+
+
+def _flow_block(chunk, style, admin=False, context=None,
+                prev_pairs=None):
+    """ONE block through flow-then-align (build 281).
+    Returns (out, frep): out is the block's translated
+    segment list (input order, input dicts' fields carried)
+    on success, or None when the block must fall back to
+    the per-segment walk. frep is the block's flow record
+    for translate_report.json either way ({"ok": bool, step
+    times, align verdicts, the fill report}). A quota wall
+    from either step propagates — never a fallback trigger
+    (build 275)."""
+    frep = {"ok": False}
+    live = [s for s in chunk if (s.get("text") or "").strip()]
+    t0 = time.time()
+    try:
+        flow_my = _flow_engine_text(
+            _build_flow_prompt(chunk, prev_pairs))
+    except quota.QuotaWallError:
+        raise
+    except Exception as e:
+        frep["flow_err"] = str(e)[:120]
+        frep["secs"] = round(time.time() - t0, 3)
+        return None, frep
+    frep["flow_s"] = round(time.time() - t0, 3)
+    flow_my = (flow_my or "").strip()
+    if not flow_my:
+        frep["flow_err"] = "empty flow reply"
+        frep["secs"] = round(time.time() - t0, 3)
+        return None, frep
+    frep["flow_chars"] = len(flow_my)
+    prompt = _build_align_prompt(live, flow_my)
+    by_idx = None
+    t1 = time.time()
+    for attempt in (1, 2):
+        try:
+            got = _align_engine_json(live, prompt)
+        except quota.QuotaWallError:
+            raise
+        except Exception as e:
+            frep[f"align_err_{attempt}"] = str(e)[:120]
+            continue
+        problem = _alignment_problem(live, got, flow_my)
+        if problem is None:
+            by_idx = got
+            break
+        frep[f"align_bad_{attempt}"] = problem
+    frep["align_s"] = round(time.time() - t1, 3)
+    frep["secs"] = round(time.time() - t0, 3)
+    if by_idx is None:
+        return None, frep
+    label = "gemini" if _model_choice() == "gemini" \
+        else "openai"
+    out = []
+    li = 0
+    for seg in chunk:
+        if not (seg.get("text") or "").strip():
+            out.append({**seg, "text_my": "",
+                        "provider": "empty"})
+        else:
+            out.append({**seg, "text_my": by_idx[li],
+                        "provider": label})
+            li += 1
+    # No silent gaps, exactly as the batch attempts do
+    # (build 248's _fill_missing contract): an empty or
+    # echoed piece is retried per-segment before the block
+    # is accepted.
+    out = _fill_missing(out, frep, style=style, admin=admin,
+                        context=context)
+    frep["ok"] = True
+    return out, frep
+
+
 def _walk_batch_legacy(segs, style, admin=False, context=None):
     """The pre-248 walk, unchanged, over ONE batch of segments
     (build 248: one chunk — for a single-chunk job this is the
@@ -1325,7 +1632,8 @@ def _merge_counts(dst, src):
             d["last"] = r["last"]
 
 
-def _run_one_chunk(chunk, style, admin=False, context=None):
+def _run_one_chunk(chunk, style, admin=False, context=None,
+                   prev_pairs=None):
     """ONE chunk's walk + integrity rebuild (build 248,
     extracted verbatim in build 265 so the serial loop and
     the parallel workers share it): returns (out, crep)
@@ -1334,9 +1642,31 @@ def _run_one_chunk(chunk, style, admin=False, context=None):
     ever breaks exact count/order against its input, the
     chunk is rebuilt per-segment through the rescue (exact
     by construction) instead of accepting a shifted list,
-    and the rebuild is recorded as crep["chunk_rescue"]."""
-    out, crep = _walk_batch(chunk, style, admin=admin,
-                            context=context)
+    and the rebuild is recorded as crep["chunk_rescue"].
+    Build 281: before the walk, a block at or over
+    _FLOW_MIN_SEGS non-empty segments tries flow-then-align
+    first (see the build-281 section above); its record
+    rides in crep["flow"] either way, and a failed attempt
+    leaves the walk below exactly as build 280 ran it.
+    `prev_pairs` is the previous block's (source,
+    translation) tail for the flow preamble — computed by
+    the caller from already-completed output, the same
+    material the carry-over context comes from."""
+    out = None
+    crep = {}
+    frep = None
+    if _CHAIN != "legacy" \
+            and sum(1 for s in chunk
+                    if (s.get("text") or "").strip()) \
+            >= _FLOW_MIN_SEGS:
+        out, frep = _flow_block(chunk, style, admin=admin,
+                                context=context,
+                                prev_pairs=prev_pairs)
+    if out is None:
+        out, crep = _walk_batch(chunk, style, admin=admin,
+                                context=context)
+    if frep is not None:
+        crep["flow"] = frep
     if len(out) != len(chunk) or any(
             (o.get("text") or "") != (c.get("text") or "")
             or o.get("start") != c.get("start")
@@ -1380,6 +1710,10 @@ def _chunk_entry(ci, offset, chunk, out, crep, context,
         "context": bool(context),
         "winner": winner,
         "providers": providers,
+        # Build 281: which path produced this block — the
+        # flow-then-align steps or the per-segment walk.
+        "via": "flow" if (crep.get("flow") or {}).get("ok")
+               else "segments",
         "walk": crep,
     }
     if extra:
@@ -1536,11 +1870,12 @@ def _run_chunks_parallel(chunks, style, admin=False):
     done = set()
     results = {}
 
-    def run_chunk(ci, context):
+    def run_chunk(ci, context, prev_pairs=None):
         t0 = time.time()
         try:
             out, crep = _run_one_chunk(
-                chunks[ci], style, admin=admin, context=context)
+                chunks[ci], style, admin=admin, context=context,
+                prev_pairs=prev_pairs)
         except quota.QuotaWallError:
             # Build 275: the never-raise contract below exists
             # so one chunk's ordinary failure cannot sink the
@@ -1592,7 +1927,21 @@ def _run_chunks_parallel(chunks, style, admin=False):
             context = _parallel_context(ci, chunks, preds, snap)
         except Exception:
             context = None
-        out, crep, secs = run_chunk(ci, context)
+        # Build 281: the flow preamble's previous-part tail
+        # comes from the same completed-predecessor snapshot
+        # as the context — chunk 0 always completes before
+        # any worker starts, so a later chunk's immediate
+        # predecessor output is what it usually reads.
+        prev_pairs = None
+        try:
+            done_out = []
+            for i in preds:
+                done_out.extend(snap[i][0])
+            prev_pairs = _prev_pairs(done_out)
+        except Exception:
+            prev_pairs = None
+        out, crep, secs = run_chunk(ci, context,
+                                    prev_pairs=prev_pairs)
         with lock:
             results[ci] = (out, crep, {"secs": secs,
                                        "ctx_from": preds,
@@ -1608,6 +1957,18 @@ def _run_chunks_parallel(chunks, style, admin=False):
         pairs.extend(zip(chunk, results[ci][0]))
     pins, replaced = _glossary_consistency_pass(pairs)
     return results, {"pins": pins, "replaced": replaced}
+
+
+def _flow_totals(chunk_entries):
+    """Build 281: the report's flow aggregate — how many of
+    the job's blocks the flow-then-align path carried
+    versus how many fell back to the per-segment walk (or
+    never qualified for flow). Read from the chunk entries'
+    "via" so serial, parallel and single-chunk jobs all
+    report the same shape."""
+    flow = sum(1 for e in chunk_entries if e.get("via") == "flow")
+    return {"blocks": len(chunk_entries), "flow": flow,
+            "fallback": len(chunk_entries) - flow}
 
 
 def translate_segments(workdir, style="subs", admin=False):
@@ -1644,6 +2005,7 @@ def translate_segments(workdir, style="subs", admin=False):
             offset += len(chunk)
         report["chunked"] = True
         report["chunks"] = chunk_entries
+        report["flow"] = _flow_totals(chunk_entries)
         _write_report(workdir, report)
         save_segments(out_all, workdir / "segments_my.json")
         cue_timing.write_subs_srt(workdir, out_all,
@@ -1651,8 +2013,9 @@ def translate_segments(workdir, style="subs", admin=False):
         return out_all
     for ci, chunk in enumerate(chunks):
         context = None if ci == 0 else _chunk_context(out_all)
-        out, crep = _run_one_chunk(chunk, style, admin=admin,
-                                   context=context)
+        out, crep = _run_one_chunk(
+            chunk, style, admin=admin, context=context,
+            prev_pairs=None if ci == 0 else _prev_pairs(out_all))
         chunk_entries.append(_chunk_entry(
             ci, offset, chunk, out, crep, context))
         if single:
@@ -1669,6 +2032,7 @@ def translate_segments(workdir, style="subs", admin=False):
     if not single:
         report["chunked"] = True
     report["chunks"] = chunk_entries
+    report["flow"] = _flow_totals(chunk_entries)
     _write_report(workdir, report)
     save_segments(out_all, workdir / "segments_my.json")
     cue_timing.write_subs_srt(workdir, out_all,
