@@ -73,7 +73,7 @@ app = Flask(__name__, static_folder=None)
 # and other navy-surface controls with dark text on navy;
 # corrective rules inside the same skin block restore light
 # text on dark surfaces (dark text only on gold now).
-BUILD_TAG = "build 290"
+BUILD_TAG = "build 291"
 JOBS = {}  # id -> dict (also persisted to jobs/<id>/job.json)
 
 STEP_LABELS = {
@@ -1770,13 +1770,16 @@ def _max_video_minutes():
     """Admin setting MAX_VIDEO_MINUTES: the longest video a
     NON-ADMIN account may submit, in started minutes (the
     house ceil convention, same as billing), default 25
-    (build 247). Read live like DOWNLOAD_CREDITS_PER_MIN, so
-    an admin edit moves enforcement immediately. Admin
-    accounts are exempt at every enforcement point: the
-    web pre-checks, _accept_upload, the bot submit, and
-    the _quote_for_job backstop."""
+    (build 247). Build 291: valid range 1–120 — a stored
+    value outside it is clamped here, and the Admin save
+    route refuses it outright (old value kept). Read live
+    like DOWNLOAD_CREDITS_PER_MIN, so an admin edit moves
+    enforcement immediately, no restart. Admin accounts
+    are exempt at every enforcement point: the web
+    pre-checks, _accept_upload, the bot submit, and the
+    _quote_for_job backstop."""
     try:
-        return max(1, min(100000, int(
+        return max(1, min(120, int(
             _env_value("MAX_VIDEO_MINUTES") or 25)))
     except (TypeError, ValueError):
         return 25
@@ -5439,9 +5442,9 @@ def elevenlabs_save():
         except (TypeError, ValueError):
             return jsonify({"error":
                             "video အရှည် ကန့်သတ် မမှန်ပါ"}), 400
-        if not 1 <= maxmin <= 10000:
+        if not 1 <= maxmin <= 120:
             return jsonify({"error":
-                            "video အရှည် ကန့်သတ် 1–10000 "
+                            "video အရှည် ကန့်သတ် 1–120 "
                             "အတွင်း ဖြစ်ရပါမယ်"}), 400
         writes["MAX_VIDEO_MINUTES"] = str(maxmin)
     if "test_users" in data:
