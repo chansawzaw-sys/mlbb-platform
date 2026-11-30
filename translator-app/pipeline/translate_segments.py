@@ -1174,6 +1174,28 @@ def _walk_batch(segs, style, admin=False, context=None):
 #     (build 264 froze it); flow runs under the OpenAI and
 #     Gemini dispatches only.
 #
+# Build 290 (the c04cce38f7f4 fix): build 281 aligned a
+# whole chunk in ONE call, and at 120 segments that call
+# cannot fill its slots — the flow path never shipped on
+# a real video. A chunk is now partitioned into
+# sub-blocks of at most _FLOW_ALIGN_MAX non-empty
+# segments; each sub-block runs the two steps on its own
+# (flow with the previous sub-block's tail as preamble,
+# then align), so the validation above stays exact and
+# local. A sub-block whose align fails both attempts is
+# SPLIT in half and each half gets one align retry
+# against the same flow text (portion-anchored prompts);
+# the combined pieces must pass the same validation
+# before the sub-block — and only that sub-block — falls
+# back to the per-segment walk. If EVERY sub-block
+# fails, _flow_block returns None exactly as build 281
+# did and the whole chunk walks. The chunk's flow record
+# gains "subs" (one diagnostics record per sub-block:
+# the flow text itself, align verdicts with numeric
+# empty counts, the split outcome, which path carried
+# it) and "flow_texts", so the next failure is
+# diagnosable from translate_report.json alone.
+#
 # Bookkeeping: every chunk entry in translate_report.json
 # gains "via": "flow" | "segments" and, for flow-attempted
 # blocks, a "flow" record (step times, the align verdicts,
@@ -1187,6 +1209,25 @@ def _walk_batch(segs, style, admin=False, context=None):
 _FLOW_MIN_SEGS = 8
 _FLOW_EMPTY_SHARE = 0.20
 _FLOW_COVERAGE_MIN = 0.90
+# Build 290: no align call may carry more than this many
+# non-empty segments. The live failure that forced it
+# (job c04cce38f7f4): a ~5-minute video formed ONE flow
+# block of 120 segments — the flow translation finished
+# in 10.6 s, but the single 120-segment align returned
+# 85, then 82, EMPTY pieces against the 20% cap, and the
+# whole block fell back to the per-segment walk (report:
+# blocks 2, flow 0, fallback 2). At 120 slots the align
+# model simply does not fill them; at ~24 it does (every
+# proof since build 281 aligns blocks of 8–10 cleanly).
+# _flow_block therefore partitions a chunk into
+# sub-blocks of at most _FLOW_ALIGN_MAX live segments,
+# each with its OWN flow translation (carry-over preamble
+# from the previous sub-block — the build-248 pattern one
+# level down) and its own align, so every validation
+# stays local and exact; a sub-block whose align still
+# fails is split in half for one align retry per half
+# before only that sub-block falls back. See _flow_block.
+_FLOW_ALIGN_MAX = 24
 
 
 def _prev_pairs(segs_with_my, n=2):
@@ -1258,14 +1299,34 @@ _ALIGN_INSTRUCTION = (
     "the translation genuinely has nothing for it.")
 
 
-def _build_align_prompt(live, flow_my):
+def _build_align_prompt(live, flow_my, portion=None):
     """The align step's ONE request: the instruction, the
     finished translation, then the block's numbered source
     segments in the builders' usual JSON shape (local ids —
-    positions within the block's non-empty segments)."""
+    positions within the block's non-empty segments).
+    Build 290: `portion` ("first" / "second") marks a
+    split-retry call carrying one half of a sub-block
+    against the sub-block's whole flow text — the note
+    anchors the half to its portion of the translation.
+    With portion=None the prompt is byte-identical to
+    build 281's."""
     payload_in = [{"id": i, "text": (s.get("text") or "").strip()}
                   for i, s in enumerate(live)]
-    return (_ALIGN_INSTRUCTION
+    head = _ALIGN_INSTRUCTION
+    if portion == "first":
+        head += ("\n\nNote: these segments are the FIRST "
+                 "half of a larger block. Their pieces are "
+                 "the FIRST portion of the translation "
+                 "above, in order — do not use wording from "
+                 "later in the translation.")
+    elif portion == "second":
+        head += ("\n\nNote: these segments are the SECOND "
+                 "half of a larger block. Their pieces are "
+                 "the REMAINING portion of the translation "
+                 "above, in order — the earlier portion "
+                 "belongs to the block's first segments and "
+                 "must not be repeated here.")
+    return (head
             + "\n\nTranslation:\n" + flow_my
             + "\n\nInput is a JSON array of {\"id\": <int>, "
               "\"text\": \"<source segment>\"}.\n"
@@ -1336,99 +1397,222 @@ def _alignment_problem(live, by_idx, flow_my):
     return None
 
 
-def _flow_block(chunk, style, admin=False, context=None,
-                prev_pairs=None):
-    """ONE block through flow-then-align (build 281).
-    Returns (out, frep): out is the block's translated
-    segment list (input order, input dicts' fields carried)
-    on success, or None when the block must fall back to
-    the per-segment walk. frep is the block's flow record
-    for translate_report.json either way ({"ok": bool, step
-    times, align verdicts, the fill report}). A quota wall
-    from either step propagates — never a fallback trigger
-    (build 275). Build 282: the flow text passes the
-    repetition-loop detector before align (one retry, then
-    a fallback marked "loop_fallback" in frep)."""
-    frep = {"ok": False}
-    live = [s for s in chunk if (s.get("text") or "").strip()]
-    t0 = time.time()
-    try:
-        flow_my = _flow_engine_text(
-            _build_flow_prompt(chunk, prev_pairs))
-    except quota.QuotaWallError:
-        raise
-    except Exception as e:
-        frep["flow_err"] = str(e)[:120]
-        frep["secs"] = round(time.time() - t0, 3)
-        return None, frep
-    frep["flow_s"] = round(time.time() - t0, 3)
-    flow_my = (flow_my or "").strip()
-    if not flow_my:
-        frep["flow_err"] = "empty flow reply"
-        frep["secs"] = round(time.time() - t0, 3)
-        return None, frep
-    frep["flow_chars"] = len(flow_my)
-    # Build 282: the loop detector runs on the flow text
-    # itself, BEFORE align — a looped flow text would pass
-    # the coverage check below (the pieces concatenate to
-    # it faithfully), so this is the only gate that can see
-    # it. One retry (a loop is a sampling degeneration; a
-    # fresh roll usually lands clean), then the block falls
-    # back to the per-segment walk like any other flow
-    # failure, marked as a loop fallback in this record.
-    # The report's top-level "flow" aggregate keeps its
-    # build-281 shape exactly ({blocks, flow, fallback}) —
-    # loop fallbacks are a subset of "fallback" there and
-    # are distinguished here, per block.
-    joined_src = " ".join((s.get("text") or "").strip()
-                          for s in live)
-    if _seg_looped(joined_src, flow_my):
-        frep["flow_looped"] = 1
-        t2 = time.time()
+def _note_empty_count(srep, key, problem):
+    """Record the numeric empty-piece count of an
+    empty-cap verdict ("empty pieces 85/120 over the
+    cap") under `key` in a diagnostics record, so a
+    report reader need not parse the sentence
+    (build 290)."""
+    if problem and problem.startswith("empty pieces "):
         try:
-            retry_my = (_flow_engine_text(
-                _build_flow_prompt(chunk, prev_pairs))
-                or "").strip()
-        except quota.QuotaWallError:
-            raise
-        except Exception as e:
-            frep["flow_loop_retry_err"] = str(e)[:120]
-            retry_my = ""
-        frep["flow_retry_s"] = round(time.time() - t2, 3)
-        if retry_my and not _seg_looped(joined_src, retry_my):
-            flow_my = retry_my
-            frep["flow_chars"] = len(flow_my)
-        else:
-            if retry_my:
-                frep["flow_looped"] = 2
-            frep["loop_fallback"] = True
-            frep["secs"] = round(time.time() - t0, 3)
-            return None, frep
+            srep[key] = int(problem.split()[2].split("/")[0])
+        except (IndexError, ValueError):
+            pass
+
+
+def _flow_sub_blocks(chunk):
+    """Build 290: partition a chunk into sub-blocks of at
+    most _FLOW_ALIGN_MAX non-empty segments each, in
+    input order; empty segments ride with the sub-block
+    they fall in. A chunk that fits returns [chunk]
+    itself, so a small block keeps build 281's exact
+    one-flow/one-align shape."""
+    subs = []
+    cur = []
+    live = 0
+    for seg in chunk:
+        if (seg.get("text") or "").strip():
+            if live >= _FLOW_ALIGN_MAX:
+                subs.append(cur)
+                cur = []
+                live = 0
+            live += 1
+        cur.append(seg)
+    if cur:
+        subs.append(cur)
+    return subs
+
+
+def _align_attempts(live, flow_my, srep):
+    """The align step's two validated attempts against
+    ONE flow text (build 281's loop; verdicts recorded
+    into srep under the build-281 key names, plus the
+    numeric empty counts). Returns the accepted
+    {local index: piece} or None. A quota wall
+    propagates — never a fallback trigger."""
     prompt = _build_align_prompt(live, flow_my)
-    by_idx = None
-    t1 = time.time()
     for attempt in (1, 2):
         try:
             got = _align_engine_json(live, prompt)
         except quota.QuotaWallError:
             raise
         except Exception as e:
-            frep[f"align_err_{attempt}"] = str(e)[:120]
+            srep[f"align_err_{attempt}"] = str(e)[:120]
             continue
         problem = _alignment_problem(live, got, flow_my)
         if problem is None:
-            by_idx = got
-            break
-        frep[f"align_bad_{attempt}"] = problem
-    frep["align_s"] = round(time.time() - t1, 3)
-    frep["secs"] = round(time.time() - t0, 3)
+            return got
+        srep[f"align_bad_{attempt}"] = problem
+        _note_empty_count(srep, f"align_empty_{attempt}",
+                          problem)
+    return None
+
+
+def _split_sub(sub):
+    """Split a sub-block into two halves by its non-empty
+    segments: the first half ends with the live segment
+    at the midpoint; empty segments stay with the half
+    they fall in. Returns (first, second) segment lists
+    whose live sets partition the sub-block's."""
+    live_idx = [i for i, s in enumerate(sub)
+                if (s.get("text") or "").strip()]
+    cut = live_idx[len(live_idx) // 2 - 1]
+    return sub[:cut + 1], sub[cut + 1:]
+
+
+def _align_split(sub, flow_my, srep):
+    """Build 290 split-and-retry: ONE align call per half
+    of a sub-block whose full align failed validation
+    twice, against the SAME flow text, portion-anchored
+    (the first half takes the translation's first
+    portion, the second the remainder). The combined
+    pieces are validated with the unchanged rules over
+    the whole sub-block (exact ids, empty cap, coverage
+    against the sub-block's flow text). Returns the
+    combined {live position: piece} or None; the
+    per-half outcomes ride in srep["split"]. A quota
+    wall propagates."""
+    halves = []
+    combined = {}
+    offset = 0
+    complete = True
+    for hi, half in enumerate(_split_sub(sub)):
+        live = [s for s in half
+                if (s.get("text") or "").strip()]
+        hrep = {"n": len(live), "ok": False}
+        if live:
+            prompt = _build_align_prompt(
+                live, flow_my,
+                portion="first" if hi == 0 else "second")
+            try:
+                got = _align_engine_json(live, prompt)
+            except quota.QuotaWallError:
+                raise
+            except Exception as e:
+                hrep["err"] = str(e)[:120]
+                complete = False
+            else:
+                for li, piece in got.items():
+                    combined[offset + li] = piece
+                hrep["ok"] = True
+        else:
+            hrep["ok"] = True
+        halves.append(hrep)
+        offset += len(live)
+    srep["split"] = halves
+    if not complete:
+        return None
+    live_all = [s for s in sub
+                if (s.get("text") or "").strip()]
+    problem = _alignment_problem(live_all, combined,
+                                 flow_my)
+    if problem is not None:
+        srep["split_bad"] = problem
+        _note_empty_count(srep, "split_empty", problem)
+        return None
+    return combined
+
+
+def _flow_sub_block(sub, style, admin=False, context=None,
+                    prev_pairs=None):
+    """ONE sub-block (at most _FLOW_ALIGN_MAX non-empty
+    segments) through flow-then-align: build 281's two
+    steps at build 290's size, plus the split-and-retry.
+    Returns (out, srep): out is the sub-block's
+    translated segment list (input order, input fields
+    carried) on success, or None when this sub-block
+    alone must fall back to the per-segment walk. srep
+    is the sub-block's diagnostics record for
+    translate_report.json: {"n", "ok", "via":
+    "flow" | "split" | "walk" | None, the step times,
+    the flow text itself, the align verdicts with
+    empty counts, the split outcome}. A quota wall
+    from any step propagates (build 275). Build 282:
+    the flow text passes the repetition-loop detector
+    before align (one retry, then this sub-block
+    falls back, marked "loop_fallback")."""
+    live = [s for s in sub if (s.get("text") or "").strip()]
+    srep = {"n": len(live), "ok": False, "via": None}
+    t0 = time.time()
+    try:
+        flow_my = _flow_engine_text(
+            _build_flow_prompt(sub, prev_pairs))
+    except quota.QuotaWallError:
+        raise
+    except Exception as e:
+        srep["flow_err"] = str(e)[:120]
+        srep["secs"] = round(time.time() - t0, 3)
+        return None, srep
+    srep["flow_s"] = round(time.time() - t0, 3)
+    flow_my = (flow_my or "").strip()
+    if not flow_my:
+        srep["flow_err"] = "empty flow reply"
+        srep["secs"] = round(time.time() - t0, 3)
+        return None, srep
+    srep["flow_chars"] = len(flow_my)
+    srep["flow_text"] = flow_my
+    # Build 282: the loop detector runs on the flow text
+    # itself, BEFORE align — a looped flow text would
+    # pass the coverage check below (the pieces
+    # concatenate to it faithfully), so this is the
+    # only gate that can see it. One retry (a loop is a
+    # sampling degeneration; a fresh roll usually lands
+    # clean), then the sub-block falls back to the
+    # per-segment walk like any other flow failure,
+    # marked as a loop fallback in this record.
+    joined_src = " ".join((s.get("text") or "").strip()
+                          for s in live)
+    if _seg_looped(joined_src, flow_my):
+        srep["flow_looped"] = 1
+        t2 = time.time()
+        try:
+            retry_my = (_flow_engine_text(
+                _build_flow_prompt(sub, prev_pairs))
+                or "").strip()
+        except quota.QuotaWallError:
+            raise
+        except Exception as e:
+            srep["flow_loop_retry_err"] = str(e)[:120]
+            retry_my = ""
+        srep["flow_retry_s"] = round(time.time() - t2, 3)
+        if retry_my and not _seg_looped(joined_src,
+                                        retry_my):
+            flow_my = retry_my
+            srep["flow_chars"] = len(flow_my)
+            srep["flow_text"] = flow_my
+        else:
+            if retry_my:
+                srep["flow_looped"] = 2
+            srep["loop_fallback"] = True
+            srep["secs"] = round(time.time() - t0, 3)
+            return None, srep
+    t1 = time.time()
+    by_idx = _align_attempts(live, flow_my, srep)
     if by_idx is None:
-        return None, frep
+        by_idx = _align_split(sub, flow_my, srep)
+        if by_idx is not None:
+            srep["via"] = "split"
+    srep["align_s"] = round(time.time() - t1, 3)
+    srep["secs"] = round(time.time() - t0, 3)
+    if by_idx is None:
+        return None, srep
+    if srep["via"] is None:
+        srep["via"] = "flow"
     label = "gemini" if _model_choice() == "gemini" \
         else "openai"
     out = []
     li = 0
-    for seg in chunk:
+    for seg in sub:
         if not (seg.get("text") or "").strip():
             out.append({**seg, "text_my": "",
                         "provider": "empty"})
@@ -1436,14 +1620,112 @@ def _flow_block(chunk, style, admin=False, context=None,
             out.append({**seg, "text_my": by_idx[li],
                         "provider": label})
             li += 1
+    srep["ok"] = True
+    return out, srep
+
+
+def _flow_totals_record(frep, results, t0):
+    """Fold the sub-block records into the chunk flow
+    record's build-281-shaped totals (build 290): step
+    times and flow_chars summed, the flow texts
+    collected in order, build 282's loop markers
+    mirrored (the highest loop count, the summed retry
+    time, any loop fallback), and the per-path
+    sub-block counts."""
+    sreps = [r for _s, _o, r in results]
+    frep["flow_texts"] = [r["flow_text"] for r in sreps
+                          if r.get("flow_text")]
+    if any("flow_s" in r for r in sreps):
+        frep["flow_s"] = round(
+            sum(r.get("flow_s", 0) for r in sreps), 3)
+    if any("align_s" in r for r in sreps):
+        frep["align_s"] = round(
+            sum(r.get("align_s", 0) for r in sreps), 3)
+    if any("flow_chars" in r for r in sreps):
+        frep["flow_chars"] = sum(
+            r.get("flow_chars", 0) for r in sreps)
+    looped = [r["flow_looped"] for r in sreps
+              if r.get("flow_looped")]
+    if looped:
+        frep["flow_looped"] = max(looped)
+    if any("flow_retry_s" in r for r in sreps):
+        frep["flow_retry_s"] = round(
+            sum(r.get("flow_retry_s", 0)
+                for r in sreps), 3)
+    if any(r.get("loop_fallback") for r in sreps):
+        frep["loop_fallback"] = True
+    frep["subs_flow"] = sum(
+        1 for r in sreps if r.get("via") == "flow")
+    frep["subs_split"] = sum(
+        1 for r in sreps if r.get("via") == "split")
+    frep["subs_fallback"] = sum(
+        1 for r in sreps if r.get("via") == "walk")
+    frep["secs"] = round(time.time() - t0, 3)
+
+
+def _flow_block(chunk, style, admin=False, context=None,
+                prev_pairs=None):
+    """ONE chunk through flow-then-align (build 281;
+    build 290's sub-block partition — see the section
+    comment). Returns (out, frep): out is the chunk's
+    translated segment list when at least one
+    sub-block was carried by flow (sub-blocks that
+    still failed were walked in place, so the list is
+    always complete), or None when EVERY sub-block
+    failed and the caller must walk the whole chunk
+    exactly as build 281 did. frep is the chunk's flow
+    record for translate_report.json either way (see
+    _flow_totals_record for its shape). frep["ok"] is
+    True only when every sub-block was carried by
+    flow, directly or via the split retry — the
+    chunk's "via" keeps build 281's meaning. A quota
+    wall from any step propagates — never a fallback
+    trigger (build 275)."""
+    frep = {"ok": False, "subs": [], "flow_texts": []}
+    subs = _flow_sub_blocks(chunk)
+    t0 = time.time()
+    results = []
+    pairs = prev_pairs
+    for sub in subs:
+        out, srep = _flow_sub_block(
+            sub, style, admin=admin, context=context,
+            prev_pairs=pairs)
+        results.append((sub, out, srep))
+        if out is not None:
+            pairs = _prev_pairs(out) or pairs
+    frep["subs"] = [r for _s, _o, r in results]
+    if all(o is None for _s, o, _r in results):
+        # Total failure: build 281's contract exactly —
+        # the caller walks the whole chunk; the sub
+        # records still ride in the report so the
+        # failure is diagnosable per sub-block.
+        _flow_totals_record(frep, results, t0)
+        return None, frep
+    out_all = []
+    fallback_walk = {}
+    for sub, out, srep in results:
+        if out is None:
+            out, wrep = _walk_batch(
+                sub, style, admin=admin, context=context)
+            srep["via"] = "walk"
+            for sec in ("rescue", "fill", "fill2"):
+                if wrep.get(sec):
+                    _merge_counts(
+                        fallback_walk.setdefault(sec, {}),
+                        wrep[sec])
+        out_all.extend(out)
+    if fallback_walk:
+        frep["fallback_walk"] = fallback_walk
     # No silent gaps, exactly as the batch attempts do
     # (build 248's _fill_missing contract): an empty or
-    # echoed piece is retried per-segment before the block
-    # is accepted.
-    out = _fill_missing(out, frep, style=style, admin=admin,
-                        context=context)
-    frep["ok"] = True
-    return out, frep
+    # echoed piece is retried per-segment before the
+    # block is accepted.
+    out_all = _fill_missing(out_all, frep, style=style,
+                            admin=admin, context=context)
+    frep["ok"] = all(r.get("via") in ("flow", "split")
+                     for r in frep["subs"])
+    _flow_totals_record(frep, results, t0)
+    return out_all, frep
 
 
 def _walk_batch_legacy(segs, style, admin=False, context=None):
@@ -1844,6 +2126,11 @@ def _run_one_chunk(chunk, style, admin=False, context=None,
     first (see the build-281 section above); its record
     rides in crep["flow"] either way, and a failed attempt
     leaves the walk below exactly as build 280 ran it.
+    Build 290: the flow attempt works in sub-blocks — a
+    chunk only reaches the walk below whole when EVERY
+    sub-block failed; a partially carried chunk arrives
+    complete with its fallen sub-blocks already walked
+    in place (their reports merged from the flow record).
     `prev_pairs` is the previous block's (source,
     translation) tail for the flow preamble — computed by
     the caller from already-completed output, the same
@@ -1863,6 +2150,17 @@ def _run_one_chunk(chunk, style, admin=False, context=None,
                                 context=context)
     if frep is not None:
         crep["flow"] = frep
+        # Build 290: a partially carried chunk's fallen
+        # sub-blocks were walked inside _flow_block;
+        # their walk reports ride in the flow record and
+        # merge into this chunk's report exactly as a
+        # whole-chunk walk's would.
+        for sec in ("rescue", "fill", "fill2"):
+            fw = (frep.get("fallback_walk")
+                  or {}).get(sec)
+            if fw:
+                _merge_counts(crep.setdefault(sec, {}),
+                              fw)
     if len(out) != len(chunk) or any(
             (o.get("text") or "") != (c.get("text") or "")
             or o.get("start") != c.get("start")
