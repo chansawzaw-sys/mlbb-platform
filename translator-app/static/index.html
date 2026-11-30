@@ -391,6 +391,284 @@
     border-radius: 999px; background: transparent;
     border: 1px solid var(--border); color: var(--err); font-size: 14px; }
 </style>
+<style>
+  /* ============================================================
+     BUILD 287 — LegendDub premium skin
+     Gold-on-deep-navy visual layer over the build-210 shell,
+     plus a button hierarchy / placement pass (flex ordering,
+     tap-target sizing, consistent radii) done in CSS only.
+     Presentation ONLY: no markup, strings or behaviour change.
+     Every rule is scoped to the dark theme — the owner's cream
+     light theme ([data-theme="light"]) keeps its own palette.
+     The scope prefix adds a constant specificity offset to all
+     rules below, so their cascade relationship to each other
+     mirrors the original stylesheet's.
+     ============================================================ */
+  :root:not([data-theme="light"]) {
+    --bg:#0A0D18; --card:#11162A; --cborder:#263052;
+    --field:#161C33; --border:#2C3658; --border2:#232B47;
+    --text:#F4F1E8; --text2:#E9E5D6; --muted:#9AA5BE;
+    --muted2:#7A86A0; --sheet:#0C1020; --hover:#1D2542;
+    --foot:#131A30; --pill:#1B2342;
+    --ok-bg:#123B24; --ok-text:#A9EABB; --no-bg:#3E2129;
+    --no-text:#F4BCC4; --err:#FF9A9A; --err2:#FF8D8D;
+    --run:#E9CB74; --done:#7DD87D;
+    --tabon:linear-gradient(135deg,#E9CB74,#C39A3B);
+    --tabon-text:#241A04; --hairline:#ffffff12;
+    --gold:#E9CB74; --gold2:#C39A3B;
+    --gold-grad:linear-gradient(135deg,#E9CB74,#C39A3B);
+    --gold-line:rgba(233,201,116,.28);
+    --gold-shadow:0 6px 18px rgba(195,154,59,.30),
+      inset 0 1px 0 rgba(255,255,255,.45);
+    --card-shadow:0 12px 32px rgba(0,0,0,.45),
+      inset 0 1px 0 rgba(255,255,255,.05);
+  }
+
+  /* ---------- backdrop: deep navy + soft radial gold glow ---------- */
+  :root:not([data-theme="light"]) body {
+    background:
+      radial-gradient(90% 480px at 50% -120px,
+        rgba(233,201,116,.13), rgba(233,201,116,0) 70%),
+      var(--bg);
+    background-attachment: fixed;
+  }
+  :root:not([data-theme="light"]) ::selection {
+    background: rgba(233,201,116,.35); }
+
+  /* ---------- typography: heavier heads, tabular money numbers ---------- */
+  :root:not([data-theme="light"]) h1 { font-weight: 800; }
+  :root:not([data-theme="light"]) h3 { font-weight: 700; }
+  :root:not([data-theme="light"]) .planCard .pk,
+  :root:not([data-theme="light"]) .apiBox .ac,
+  :root:not([data-theme="light"]) .apiTotal .ac,
+  :root:not([data-theme="light"]) .sb-foot .bal,
+  :root:not([data-theme="light"]) .keyPill {
+    font-variant-numeric: tabular-nums; }
+
+  /* ---------- surfaces: cards, boxes, sheets ---------- */
+  :root:not([data-theme="light"]) .card {
+    border-radius: 17px; padding: 16px;
+    box-shadow: var(--card-shadow); }
+  :root:not([data-theme="light"]) .apiBox,
+  :root:not([data-theme="light"]) .qrBox,
+  :root:not([data-theme="light"]) .src-card { border-radius: 14px; }
+  :root:not([data-theme="light"]) .apiTotal {
+    border-color: var(--gold-line); border-radius: 14px; }
+  :root:not([data-theme="light"]) video,
+  :root:not([data-theme="light"]) #stage,
+  :root:not([data-theme="light"]) .bp-stage { border-radius: 14px; }
+  :root:not([data-theme="light"]) #ttsSheet {
+    border-radius: 20px 20px 0 0;
+    background: rgba(12,16,32,.97);
+    backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
+    box-shadow: 0 -18px 44px rgba(0,0,0,.5); }
+  /* login / account card: the front door gets the gold frame */
+  :root:not([data-theme="light"]) #accountCard {
+    border-color: var(--gold-line);
+    box-shadow: 0 18px 44px rgba(0,0,0,.5),
+      inset 0 1px 0 rgba(255,255,255,.06); }
+
+  /* ---------- top bar + sidebar: glass, gold hairline ---------- */
+  :root:not([data-theme="light"]) #topbar {
+    margin: -16px -16px 0; padding: 10px 16px 12px;
+    background: rgba(10,13,24,.85);
+    backdrop-filter: blur(14px) saturate(1.25);
+    -webkit-backdrop-filter: blur(14px) saturate(1.25);
+    border-bottom: 1px solid var(--gold-line); }
+  :root:not([data-theme="light"]) .tb-toggle {
+    background: rgba(255,255,255,.04);
+    border-color: var(--gold-line); min-height: 40px; }
+  :root:not([data-theme="light"]) #avatarBtn {
+    background: var(--gold-grad); color: #241A04;
+    box-shadow: var(--gold-shadow); }
+  :root:not([data-theme="light"]) #sidebar {
+    background: rgba(12,16,32,.94);
+    backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
+    border-right: 1px solid var(--gold-line);
+    box-shadow: 24px 0 48px rgba(0,0,0,.5);
+    scrollbar-width: thin; scrollbar-color: var(--border) transparent; }
+  :root:not([data-theme="light"]) .sb-sec {
+    font-size: 11.5px; font-weight: 700; color: var(--muted); }
+  :root:not([data-theme="light"]) .sb-item {
+    border-radius: 12px; min-height: 48px; }
+  :root:not([data-theme="light"]) .sb-item.on {
+    background: linear-gradient(90deg,
+      rgba(233,201,116,.17), rgba(233,201,116,.05));
+    color: var(--text);
+    box-shadow: inset 3px 0 0 var(--gold); }
+  :root:not([data-theme="light"]) .sb-foot {
+    border-color: var(--gold-line); border-radius: 14px;
+    box-shadow: inset 0 1px 0 rgba(255,255,255,.05); }
+  :root:not([data-theme="light"]) .badge {
+    border-color: var(--gold-line); color: var(--gold); }
+
+  /* ---------- buttons: one hierarchy, one radius system ----------
+     Primary (plain <button>) = gold gradient, dark text, glow.
+     Secondary (.ghost / row & job actions) = raised navy.
+     Radii: 14px action buttons, 999px chips/pills, 12px small. */
+  :root:not([data-theme="light"]) button {
+    border-radius: 14px; min-height: 48px;
+    background: var(--gold-grad); color: #241A04;
+    box-shadow: var(--gold-shadow);
+    transition: background .18s ease, box-shadow .18s ease,
+      border-color .18s ease, transform .16s ease,
+      filter .18s ease, opacity .18s ease; }
+  :root:not([data-theme="light"]) button:active {
+    transform: scale(.98); }
+  :root:not([data-theme="light"]) button.ghost,
+  :root:not([data-theme="light"]) a.ghost {
+    background: linear-gradient(180deg,#1A2140,#141A30);
+    color: var(--text2); border: 1px solid var(--border);
+    box-shadow: inset 0 1px 0 rgba(255,255,255,.05); }
+  :root:not([data-theme="light"]) .row { align-items: stretch; }
+  :root:not([data-theme="light"]) .row button { min-height: 48px; }
+  :root:not([data-theme="light"]) .jobrow button,
+  :root:not([data-theme="light"]) .tgpick button,
+  :root:not([data-theme="light"]) .jobitem .jbtns button {
+    min-height: 44px; border-radius: 12px;
+    background: linear-gradient(180deg,#1A2140,#141A30);
+    color: var(--text2); border: 1px solid var(--border);
+    box-shadow: inset 0 1px 0 rgba(255,255,255,.05); }
+  :root:not([data-theme="light"]) .jobitem .jbtns { gap: 8px; }
+  :root:not([data-theme="light"]) a.dl {
+    border-radius: 14px;
+    background: linear-gradient(135deg,#35C26E,#23995A);
+    box-shadow: 0 6px 18px rgba(35,153,90,.28),
+      inset 0 1px 0 rgba(255,255,255,.35); }
+  :root:not([data-theme="light"]) a.dlFull {
+    background: linear-gradient(180deg,#1A2140,#141A30);
+    color: var(--text2); border: 1px solid var(--border);
+    box-shadow: inset 0 1px 0 rgba(255,255,255,.05); }
+  :root:not([data-theme="light"]) .row a.dlbtn {
+    border-radius: 12px; min-height: 44px;
+    display: flex; align-items: center; justify-content: center;
+    background: linear-gradient(180deg,#1A2140,#141A30); }
+  /* login screen hierarchy: Google first (one-tap), then the
+     password form; "ဝင်မယ်" is the form's primary action.
+     Pure flex ordering — the DOM and handlers are untouched. */
+  :root:not([data-theme="light"]) #authOut {
+    display: flex; flex-direction: column; }
+  :root:not([data-theme="light"]) #gBtnOut { order: -2; }
+  :root:not([data-theme="light"]) #gLinkOut { order: -1; }
+  :root:not([data-theme="light"]) #loginBtn {
+    background: var(--gold-grad); color: #241A04; border: 0;
+    box-shadow: var(--gold-shadow); }
+
+  /* ---------- chips, segmented controls, toggles ---------- */
+  :root:not([data-theme="light"]) .chip {
+    min-height: 44px; border-radius: 999px;
+    display: inline-flex; align-items: center; justify-content: center;
+    background: var(--field); transition: background .18s ease,
+      border-color .18s ease, transform .16s ease; }
+  :root:not([data-theme="light"]) .chip.on {
+    background: var(--gold-grad); border-color: transparent;
+    color: #241A04; box-shadow: var(--gold-shadow); }
+  :root:not([data-theme="light"]) .modes span {
+    border-radius: 12px; padding: 14px 4px;
+    transition: background .18s ease, border-color .18s ease; }
+  :root:not([data-theme="light"]) .modes input:checked + span {
+    background: var(--gold-grad); border-color: transparent;
+    color: #241A04; box-shadow: var(--gold-shadow); }
+  :root:not([data-theme="light"]) .vlib-tabs {
+    background: var(--field); border-color: var(--border2); }
+  :root:not([data-theme="light"]) .vlib-tab { min-height: 40px; }
+  :root:not([data-theme="light"]) .vlib-role { min-height: 36px; }
+  :root:not([data-theme="light"]) input[type=range] {
+    accent-color: var(--gold2); }
+
+  /* ---------- fields: navy glass, gold focus ring ---------- */
+  :root:not([data-theme="light"]) input[type=url],
+  :root:not([data-theme="light"]) select { border-radius: 12px; }
+  :root:not([data-theme="light"]) .revMy,
+  :root:not([data-theme="light"]) #ttsText { border-radius: 14px; }
+  :root:not([data-theme="light"]) input:focus,
+  :root:not([data-theme="light"]) select:focus,
+  :root:not([data-theme="light"]) textarea:focus {
+    border-color: rgba(233,201,116,.65);
+    box-shadow: 0 0 0 3px rgba(233,201,116,.15); outline: none; }
+  :root:not([data-theme="light"]) :focus-visible {
+    outline: 2px solid rgba(233,201,116,.7); outline-offset: 2px; }
+  :root:not([data-theme="light"]) .src-upload {
+    background: rgba(233,201,116,.08); color: var(--text);
+    border: 1.5px dashed rgba(233,201,116,.6); box-shadow: none; }
+  :root:not([data-theme="light"]) .src-thumb {
+    background: linear-gradient(135deg,#2E3B66,#1C2440);
+    color: var(--gold); }
+  :root:not([data-theme="light"]) .src-clear {
+    background: transparent; box-shadow: none; min-height: 40px; }
+
+  /* ---------- voice picker: gold ring on the selected tile ---------- */
+  :root:not([data-theme="light"]) .vlib-row {
+    border-radius: 14px;
+    transition: box-shadow .18s ease, background .18s ease; }
+  :root:not([data-theme="light"]) .vlib-row.on {
+    box-shadow: 0 0 0 2px var(--gold),
+      0 8px 22px rgba(0,0,0,.4); }
+  :root:not([data-theme="light"]) .vlib-ava {
+    background: linear-gradient(135deg,#2E3B66,#1C2440);
+    color: var(--gold); }
+  :root:not([data-theme="light"]) .vlib-play {
+    min-height: 40px; box-shadow: none; }
+  :root:not([data-theme="light"]) .vlib-fav {
+    background: transparent; box-shadow: none; min-height: 44px; }
+  :root:not([data-theme="light"]) .clone-del {
+    background: transparent; box-shadow: none; min-height: 40px; }
+  :root:not([data-theme="light"]) #ttsVoiceChip,
+  :root:not([data-theme="light"]) #recapVoiceChip,
+  :root:not([data-theme="light"]) #storyVoiceChip,
+  :root:not([data-theme="light"]) #commVoiceChip {
+    box-shadow: 0 6px 18px rgba(76,29,149,.35),
+      inset 0 1px 0 rgba(255,255,255,.22); }
+  :root:not([data-theme="light"]) #ttsHistBtn {
+    box-shadow: none; min-height: 48px; }
+
+  /* ---------- plans: the popular card wears a gold frame ---------- */
+  :root:not([data-theme="light"]) .planCard {
+    border-radius: 18px;
+    background: linear-gradient(180deg,#161C33,#121830);
+    box-shadow: inset 0 1px 0 rgba(255,255,255,.05); }
+  :root:not([data-theme="light"]) .planCard.pop {
+    border: 1px solid transparent;
+    background:
+      linear-gradient(180deg,#181F3A,#121830) padding-box,
+      linear-gradient(135deg,#E9CB74,#C39A3B) border-box;
+    box-shadow: 0 12px 32px rgba(195,154,59,.22); }
+  :root:not([data-theme="light"]) .planBadge {
+    background: var(--gold-grad); color: #241A04;
+    box-shadow: var(--gold-shadow); }
+  :root:not([data-theme="light"]) .planBuy {
+    background: var(--gold-grad); color: #241A04;
+    border-radius: 12px; min-height: 48px;
+    box-shadow: var(--gold-shadow); }
+
+  /* ---------- progress: the upload fill goes gold ---------- */
+  :root:not([data-theme="light"]) .upFill {
+    background: linear-gradient(90deg,#E9CB74,#C39A3B) !important; }
+
+  /* ---------- hover (pointer devices only) ---------- */
+  @media (hover: hover) {
+    :root:not([data-theme="light"]) button:hover {
+      filter: brightness(1.07); }
+    :root:not([data-theme="light"]) .sb-item:hover {
+      background: var(--hover); }
+    :root:not([data-theme="light"]) .sb-item.on:hover {
+      background: linear-gradient(90deg,
+        rgba(233,201,116,.17), rgba(233,201,116,.05)); }
+    :root:not([data-theme="light"]) .vlib-row:hover {
+      border-color: var(--gold-line); }
+  }
+
+  /* ---------- reduced motion: the new motion (and the shell's
+     own slide) switch off ---------- */
+  @media (prefers-reduced-motion: reduce) {
+    :root:not([data-theme="light"]) *,
+    :root:not([data-theme="light"]) *::before,
+    :root:not([data-theme="light"]) *::after {
+      transition: none !important; }
+    :root:not([data-theme="light"]) button:active {
+      transform: none; }
+  }
+</style>
 </head>
 <body>
 <div id="sbScrim"></div>
@@ -7705,6 +7983,6 @@ if ("serviceWorker" in navigator) {
 })();
 </script>
 <p class="brand-foot">LegendDub</p>
-<p class="hint" id="buildTag" data-build="build 286" style="display:none"></p>
+<p class="hint" id="buildTag" data-build="build 287" style="display:none"></p>
 </body>
 </html>

@@ -64,7 +64,11 @@ app = Flask(__name__, static_folder=None)
 # from an applied-sha marker instead of the git-pull delta (a
 # shared-clone pull had stranded an update); this bump carries
 # the build-285 LegendDub rebrand live.
-BUILD_TAG = "build 286"
+# Build 287: premium redesign — a LegendDub gold-on-navy skin
+# (a second <style> block in static/index.html) plus a CSS-only
+# button hierarchy/placement pass. Visual layer only: no
+# behaviour, string or handler changes.
+BUILD_TAG = "build 287"
 JOBS = {}  # id -> dict (also persisted to jobs/<id>/job.json)
 
 STEP_LABELS = {
