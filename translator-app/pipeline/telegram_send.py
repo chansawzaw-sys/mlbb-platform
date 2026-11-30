@@ -35,7 +35,8 @@ _LOCK = threading.Lock()
 _ME_CACHE = {}
 _POLLER_STARTED = False
 
-WELCOME = ("မင်္ဂလာပါ 🙏 မှတ်ပုံတင် ပြီးပါပြီ ✅\n"
+WELCOME = ("မင်္ဂလာပါ 🙏 LegendDub မှ ကြိုဆိုပါတယ် — "
+           "မှတ်ပုံတင် ပြီးပါပြီ ✅\n"
            "🎬 ဘာသာပြန် လိုတဲ့ video link (YouTube / TikTok) ကို "
            "ဒီမှာ ပို့ပေးပါ — ပြီးတာနဲ့ ဗီဒီယို ကို ဒီ chat ထဲမှာပဲ "
            "ပြန်ပို့ ပေးပါမယ်\n"
@@ -190,6 +191,39 @@ def get_me(tok=None):
     if tok not in _ME_CACHE:
         _ME_CACHE[tok] = _call(tok, "getMe", timeout=15)
     return _ME_CACHE[tok]
+
+
+# Build 285 (LegendDub rebrand): the bot's DISPLAY name is brand
+# property, set through the Bot API (the @username can never
+# change, but first_name can). ensure_bot_name() is the
+# idempotent startup step: it reads getMe and calls setMyName
+# ONLY when the current name differs, so a healthy start costs
+# one cached getMe and no write. Any failure is logged and
+# swallowed — a name sync must never take the bot down.
+BOT_DISPLAY_NAME = "LegendDub"
+_NAME_SYNCED = set()
+
+
+def ensure_bot_name(tok=None):
+    """Sync the bot display name to BOT_DISPLAY_NAME. Returns
+    True only when a setMyName call was actually made."""
+    try:
+        tok = tok or token()
+        if not tok or tok in _NAME_SYNCED:
+            return False
+        me = get_me(tok) or {}
+        if me.get("first_name") == BOT_DISPLAY_NAME:
+            _NAME_SYNCED.add(tok)
+            return False
+        _call(tok, "setMyName", name=BOT_DISPLAY_NAME, timeout=15)
+        _ME_CACHE.pop(tok, None)
+        _NAME_SYNCED.add(tok)
+        print(f"TG bot name synced -> {BOT_DISPLAY_NAME}")
+        return True
+    except Exception as e:
+        print(f"TG bot name sync failed (non-fatal): "
+              f"{type(e).__name__}: {e}")
+        return False
 
 
 # ---------------- recipients ----------------
@@ -695,6 +729,13 @@ def start_poller():
         return
 
     def loop():
+        # Build 285: keep the bot's display name on-brand
+        # (idempotent; failures logged inside, never fatal).
+        try:
+            if token():
+                ensure_bot_name()
+        except Exception:
+            pass
         # Build 245: reconcile once when the poller thread starts
         # — a queue regression that happened while the app was
         # down (or that took the previous process down) is healed

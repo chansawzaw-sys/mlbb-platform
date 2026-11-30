@@ -60,7 +60,7 @@ app = Flask(__name__, static_folder=None)
 # same string — proof193 asserts they are equal — and the page
 # polls /api/version so a device still showing an older shell
 # reloads itself once instead of sitting on a stale build.
-BUILD_TAG = "build 284"
+BUILD_TAG = "build 285"
 JOBS = {}  # id -> dict (also persisted to jobs/<id>/job.json)
 
 STEP_LABELS = {
@@ -1579,7 +1579,7 @@ def _plans_message():
     never quotes a price for a voice the customer cannot
     pick."""
     d = _plans_data()
-    lines = ["📦 Plans — ဈေးနှုန်းများ",
+    lines = ["📦 LegendDub Plans — ဈေးနှုန်းများ",
              f"📌 1 credit = {d['kyat_per_credit']} ကျပ် · "
              "ဝယ်ထားတဲ့ credit က သက်တမ်း မကုန်, "
              "ကြိုက်တဲ့ အချိန် သုံးနိုင်ပါတယ်"]
