@@ -17,8 +17,8 @@ import sys
 from pathlib import Path
 
 from .common import (FONTS_DIR, capped_dims, encode_threads,
-                     ensure_fonts, probe_streams, run,
-                     target_maxrate_k, video_fps, x264_args)
+                     ensure_fonts, filter_thread_args, probe_streams,
+                     run, target_maxrate_k, video_fps, x264_args)
 
 # Subtitle FONT CHOICES — all Myanmar UNICODE fonts bundled in assets/fonts.
 # Every one was verified to cover the full Myanmar block (U+1000–109F) and to
@@ -655,7 +655,8 @@ def burn(input_mp4, srt_path, output_mp4, font=DEFAULT_FONT, subs=None,
             filters, _out, logo_path = finalize_filters(
                 input_mp4, srt_path, font, subs, blur_box, fx,
                 style=style, cap_h=cap_h)
-            cmd = ["ffmpeg", "-y", "-v", "error"] + seek \
+            cmd = ["ffmpeg"] + filter_thread_args(True) \
+                + ["-y", "-v", "error"] + seek \
                 + ["-i", str(input_mp4)]
             if logo_path:
                 cmd += ["-i", str(logo_path)]
@@ -687,7 +688,8 @@ def burn(input_mp4, srt_path, output_mp4, font=DEFAULT_FONT, subs=None,
         vf += f",scale={_cd[0]}:{_cd[1]}"
     if _fps_cap(input_mp4):
         vf += "," + _FPS_CAP
-    run(["ffmpeg", "-y", "-v", "error"] + seek
+    run(["ffmpeg"] + filter_thread_args(False)
+        + ["-y", "-v", "error"] + seek
         + ["-i", str(input_mp4), "-vf", vf]
         + x264_args(input_mp4, cap_k)
         + ["-c:a", "copy", "-threads", str(encode_threads()),

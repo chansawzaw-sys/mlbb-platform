@@ -19,8 +19,8 @@ import json
 import sys
 from pathlib import Path
 
-from .common import (capped_dims, encode_threads, probe_streams,
-                     run, x264_args)
+from .common import (capped_dims, encode_threads, filter_thread_args,
+                     probe_streams, run, x264_args)
 
 
 def video_size(path):
@@ -185,7 +185,8 @@ def apply_effects(input_mp4, output_mp4, fx, cap_k=2500, cap_h=None):
         if cd:
             filters.append(f"{cur}scale={cd[0]}:{cd[1]}[vcap]")
             cur = "[vcap]"
-    cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(input_mp4)]
+    cmd = ["ffmpeg"] + filter_thread_args(True) \
+        + ["-y", "-v", "error", "-i", str(input_mp4)]
     if logo_path:
         cmd += ["-i", str(logo_path)]
     cmd += ["-filter_complex", ";".join(filters), "-map", cur,

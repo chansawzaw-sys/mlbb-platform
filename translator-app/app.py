@@ -73,7 +73,7 @@ app = Flask(__name__, static_folder=None)
 # and other navy-surface controls with dark text on navy;
 # corrective rules inside the same skin block restore light
 # text on dark surfaces (dark text only on gold now).
-BUILD_TAG = "build 288"
+BUILD_TAG = "build 289"
 JOBS = {}  # id -> dict (also persisted to jobs/<id>/job.json)
 
 STEP_LABELS = {

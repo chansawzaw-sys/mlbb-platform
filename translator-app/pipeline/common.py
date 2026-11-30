@@ -100,6 +100,27 @@ def encode_threads():
     return 4 if active_job_count() <= 1 else 2
 
 
+def filter_thread_args(complex_graph=False):
+    """Build 289: the explicit ffmpeg filter-graph thread-pool
+    flags for one encode, sized by the SAME adaptive policy as
+    the encoder threads (encode_threads above): a solo job's
+    graph pool may span the box (the value ffmpeg's auto default
+    already picks there), and the moment 2+ jobs are active the
+    pool shrinks WITH the encoder's share — before this build
+    the build-193/198 anti-oversubscription policy capped only
+    libx264, while each job's filter graph kept a full CPU-count
+    pool of its own, so concurrent renders oversubscribed the
+    shared box through their graphs. These are GLOBAL options:
+    callers place them immediately after "ffmpeg". Filter
+    threading only sizes the pool the graph scheduler draws
+    from — it never changes filter math, decoded frames or the
+    encode recipe (proof289: old-vs-new SSIM equals the
+    pipeline's own run-to-run SSIM on the same fixture)."""
+    n = str(encode_threads())
+    return ["-filter_complex_threads", n] if complex_graph \
+        else ["-filter_threads", n]
+
+
 def capped_dims(width, height, cap_h):
     """Build 267: (w, h) scaled down so the SHORTER side is at
     most `cap_h`, aspect preserved, both dims even (yuv420p),

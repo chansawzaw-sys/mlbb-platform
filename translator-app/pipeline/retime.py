@@ -34,8 +34,9 @@ import sys
 from pathlib import Path
 
 from . import cue_timing
-from .common import (encode_threads, load_segments, probe_duration, run,
-                     save_segments, video_fps, write_srt, x264_args)
+from .common import (encode_threads, filter_thread_args, load_segments,
+                     probe_duration, run, save_segments, video_fps,
+                     write_srt, x264_args)
 
 MAX_SPEED = 1.30
 MIN_VSLOW = 0.80   # legacy stat only; the plan no longer floors at it
@@ -213,7 +214,8 @@ def _video_single_pass(src, chunks, out, cap_k=2500, timeout=1800):
     # server sharing the process. Build 198: the cap is adaptive
     # (common.encode_threads) — 4 threads when this is the only
     # active job, still exactly 2 whenever 2+ jobs are active.
-    run(["ffmpeg", "-y", "-v", "error", "-i", str(src),
+    run(["ffmpeg"] + filter_thread_args(True)
+        + ["-y", "-v", "error", "-i", str(src),
          "-filter_complex", ";".join(filters), "-map", "[outv]"]
         + x264_args(src, cap_k)
         + ["-threads", str(encode_threads()), str(out)],
@@ -233,7 +235,8 @@ def _video_merged(src, chunks, dub_wav, spec, cap_k=2500, timeout=1800):
     any, is input 2 (0 = source, 1 = dub.wav)."""
     filters, _label = _video_graph(chunks)
     filters = filters + list(spec["filters"])
-    cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(src),
+    cmd = ["ffmpeg"] + filter_thread_args(True) \
+        + ["-y", "-v", "error", "-i", str(src),
            "-i", str(dub_wav)]
     if spec.get("logo_path"):
         cmd += ["-i", str(spec["logo_path"])]
@@ -300,7 +303,8 @@ def _video_passthrough_merged(src, dub_wav, spec, cap_k=2500,
         filters = _reroot_finalize(spec["filters"])
     if filters is None:
         raise RuntimeError("finalize spec cannot be re-rooted")
-    cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(src),
+    cmd = ["ffmpeg"] + filter_thread_args(True) \
+        + ["-y", "-v", "error", "-i", str(src),
            "-i", str(dub_wav)]
     if spec.get("logo_path"):
         cmd += ["-i", str(spec["logo_path"])]
@@ -406,7 +410,8 @@ def _video_grouped_merged(src, chunks, dub_wav, spec, cdir, cap_k=2500):
         filters.append(
             f"[1:a]atrim=start={offset:.3f}:end={offset + gdur:.3f},"
             f"asetpts=PTS-STARTPTS[gaud]")
-        cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(src),
+        cmd = ["ffmpeg"] + filter_thread_args(True) \
+            + ["-y", "-v", "error", "-i", str(src),
                "-i", str(dub_wav)]
         if spec.get("logo_path"):
             cmd += ["-i", str(spec["logo_path"])]
@@ -452,7 +457,8 @@ def _video_chunked(src, chunks, cdir, out, cap_k=2500):
     for n, c in enumerate(chunks):
         dur = c["end"] - c["start"]
         vout = cdir / f"v{n:03d}.mp4"
-        run(["ffmpeg", "-y", "-v", "error", "-ss", f"{c['start']:.3f}",
+        run(["ffmpeg"] + filter_thread_args(False)
+            + ["-y", "-v", "error", "-ss", f"{c['start']:.3f}",
              "-i", str(src), "-vf", _piece_vf(c, dur), "-an"]
             + xa
             + ["-threads", str(encode_threads()), str(vout)],
