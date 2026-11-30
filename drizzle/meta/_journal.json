@@ -176,6 +176,13 @@
       "when": 1795400302000,
       "tag": "0025_dashboard_indexes",
       "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "6",
+      "when": 1796014998060,
+      "tag": "0026_feature_batch_points_strikes_disputes",
+      "breakpoints": true
     }
   ]
 }

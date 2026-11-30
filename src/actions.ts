@@ -320,6 +320,41 @@ const DEFAULT_SETTINGS: Record<string, string> = {
   rules_classic_4: "",
   rules_classic_5: "",
   challenge_min_stake_coins: "100",
+  // Feature batch (2026-11-30): Cashback Points + VIP fee tiers.
+  // cashback_percent = share of the charged fee returned to the match's
+  // participants as Points (Owner default 10). VIP rates REPLACE the
+  // arena percent fee per player in percent mode: a player's fee share
+  // is their own stake × their own tier rate (completed matches in the
+  // last 7 days decide the tier; thresholds are match counts).
+  cashback_percent: "10",
+  // Owner amendment (2026-11-30): of the cashback pool, this % goes to
+  // the WINNING side and the rest to the losing side (each side then
+  // splits its share equally among its own players). 50 = even split;
+  // a draw always splits the pool equally among all participants.
+  cashback_winner_share_percent: "50",
+  vip_pro_matches: "5",
+  vip_elite_matches: "10",
+  vip_basic_rate: "5",
+  vip_pro_rate: "4",
+  vip_elite_rate: "3",
+  // Home art slots (Feature batch): the home header background and the
+  // six home tile backgrounds, admin-replaceable exactly like the
+  // wizard art. Empty = the bundled image is the default; the _key
+  // fields are server-side only (never exposed).
+  home_art_header: "",
+  home_art_header_key: "",
+  home_art_tile_challenge: "",
+  home_art_tile_challenge_key: "",
+  home_art_tile_tournament: "",
+  home_art_tile_tournament_key: "",
+  home_art_tile_leaderboard: "",
+  home_art_tile_leaderboard_key: "",
+  home_art_tile_diamond: "",
+  home_art_tile_diamond_key: "",
+  home_art_tile_wallet: "",
+  home_art_tile_wallet_key: "",
+  home_art_tile_team: "",
+  home_art_tile_team_key: "",
 };
 
 /** Batch 16 — settings key classification for the updateSettings split.
@@ -374,6 +409,16 @@ const SETTINGS_KEYS_PRICING: string[] = [
   "topup_min_coins",
   "topup_max_coins",
   "challenge_min_stake_coins",
+  // Feature batch: cashback + VIP fee tiers are money rules — granted
+  // Admin may tune them like the other pricing keys (and they join the
+  // confirm+TOTP critical list in updateSettings).
+  "cashback_percent",
+  "cashback_winner_share_percent",
+  "vip_pro_matches",
+  "vip_elite_matches",
+  "vip_basic_rate",
+  "vip_pro_rate",
+  "vip_elite_rate",
 ];
 const SETTINGS_KEYS_OWNER_ONLY: string[] = [
   "maintenance",
@@ -440,6 +485,22 @@ const SETTINGS_KEYS_OWNER_ONLY: string[] = [
   // slide_image keys.
   "bgm_enabled",
   "bgm_tracks",
+  // Home art slots change only through the dedicated upload/delete
+  // actions (Owner/Admin), like the wizard art keys.
+  "home_art_header",
+  "home_art_header_key",
+  "home_art_tile_challenge",
+  "home_art_tile_challenge_key",
+  "home_art_tile_tournament",
+  "home_art_tile_tournament_key",
+  "home_art_tile_leaderboard",
+  "home_art_tile_leaderboard_key",
+  "home_art_tile_diamond",
+  "home_art_tile_diamond_key",
+  "home_art_tile_wallet",
+  "home_art_tile_wallet_key",
+  "home_art_tile_team",
+  "home_art_tile_team_key",
 ];
 const SETTINGS_KEYS_ADMIN_OK = new Set<string>([
   ...SETTINGS_KEYS_CONTENT,
@@ -680,6 +741,272 @@ function payoutCalc(stake: number, teamSize: number, fee: number) {
   const share = Math.floor((pot - fee) / size);
   const remainder = pot - fee - share * size;
   return { pot, fee, share, remainder };
+}
+
+/* ================= Feature batch (2026-11-30) helpers =================
+ * Cashback Points, VIP fee tiers and the strike system. Points live in
+ * players.points with their own ledger (points_transactions) mirroring
+ * the coin ledger's shape. Points are spend-only value: 1 Point = 1
+ * coin when paying for diamonds / tournament entry; they can never be
+ * withdrawn, transferred, or converted back to coins. */
+
+async function addPointsTxn(
+  db: Db,
+  args: {
+    playerId: number | null;
+    type: string;
+    amount: number;
+    balanceAfter?: number | null;
+    note?: string;
+    matchId?: number | null;
+    /** Explicit ledger code (e.g. a diamond order's txn code, so the
+     *  F01-style resume lookup can find the row). Default: fresh PTS. */
+    code?: string;
+  },
+) {
+  await db.insert(schema.pointsTransactions).values({
+    code: args.code ?? uid("PTS"),
+    playerId: args.playerId,
+    type: args.type,
+    amount: args.amount,
+    balanceAfter: args.balanceAfter ?? null,
+    note: args.note ?? "",
+    matchId: args.matchId ?? null,
+  });
+}
+
+/** Completed matches in the rolling last 7 days — the VIP activity
+ *  measure. A player counts once per match whether they led a side or
+ *  appear in the frozen participant snapshot. */
+const VIP_WINDOW_MS = 7 * 24 * 3600 * 1000;
+async function matchesLast7d(db: Db, playerId: number): Promise<number> {
+  const since = new Date(Date.now() - VIP_WINDOW_MS);
+  const led = await db
+    .select()
+    .from(schema.matches)
+    .where(
+      and(
+        eq(schema.matches.status, "completed"),
+        gte(schema.matches.completedAt, since),
+      ),
+    );
+  const ids = new Set<number>();
+  for (const m of led) {
+    if (m.playerAId === playerId || m.playerBId === playerId) ids.add(m.id);
+  }
+  const parts = await db
+    .select()
+    .from(schema.matchParticipants)
+    .where(eq(schema.matchParticipants.playerId, playerId));
+  if (parts.length > 0) {
+    const partMatchIds = new Set(parts.map((p) => p.matchId));
+    for (const m of led) if (partMatchIds.has(m.id)) ids.add(m.id);
+  }
+  return ids.size;
+}
+
+type VipTier = { tier: "basic" | "pro" | "elite"; rate: number; matches_7d: number; next_at: number | null };
+/** The player's VIP tier from the admin-editable settings: thresholds
+ *  are completed-match counts in the last 7 days; the rate is the
+ *  percent of their own stake charged as their fee share. */
+async function vipTierFor(
+  db: Db,
+  playerId: number,
+  s: Record<string, string>,
+): Promise<VipTier> {
+  const count = await matchesLast7d(db, playerId);
+  const proAt = Math.max(1, Math.floor(numSetting(s, "vip_pro_matches", 5)));
+  const eliteAt = Math.max(proAt + 1, Math.floor(numSetting(s, "vip_elite_matches", 10)));
+  const basicRate = Math.max(0, numSetting(s, "vip_basic_rate", 5));
+  const proRate = Math.max(0, numSetting(s, "vip_pro_rate", 4));
+  const eliteRate = Math.max(0, numSetting(s, "vip_elite_rate", 3));
+  if (count >= eliteAt) return { tier: "elite", rate: eliteRate, matches_7d: count, next_at: null };
+  if (count >= proAt) return { tier: "pro", rate: proRate, matches_7d: count, next_at: eliteAt };
+  return { tier: "basic", rate: basicRate, matches_7d: count, next_at: proAt };
+}
+
+/** Cashback: on a settlement where a fee was actually charged, return
+ *  cashback_percent of the fee as Points. The pool is split between
+ *  the two sides by cashback_winner_share_percent (Owner amendment
+ *  2026-11-30): that % of the pool goes to the WINNING side, the rest
+ *  to the losing side; within a side the share splits equally among
+ *  its players (floor per player; indivisible remainders stay with
+ *  the platform). Draws use awardCashbackDraw (equal split among ALL
+ *  participants). Credited instantly + one notification each. Called
+ *  only from settleMatch / settleDrawMatch — refund paths charge no
+ *  fee and never reach here. */
+async function awardCashback(
+  db: Db,
+  m: MatchRow,
+  sides: { winners: number[]; losers: number[] },
+): Promise<void> {
+  const fee = Math.max(0, Math.floor(m.feeAmount));
+  if (fee <= 0) return;
+  const s = await getSettingsMap(db);
+  const pct = Math.max(0, Math.min(100, numSetting(s, "cashback_percent", 10)));
+  const pool = Math.floor((fee * pct) / 100);
+  if (pool <= 0) return;
+  const winPct = Math.max(
+    0,
+    Math.min(100, numSetting(s, "cashback_winner_share_percent", 50)),
+  );
+  const winPool = Math.floor((pool * winPct) / 100);
+  const groups: { ids: number[]; amount: number; tag: string }[] = [
+    { ids: [...new Set(sides.winners)], amount: winPool, tag: "winner" },
+    { ids: [...new Set(sides.losers)], amount: pool - winPool, tag: "loser" },
+  ];
+  for (const g of groups) {
+    if (g.ids.length === 0 || g.amount <= 0) continue;
+    const each = Math.floor(g.amount / g.ids.length);
+    if (each <= 0) continue;
+    for (const pid of g.ids) {
+      const upd = await db
+        .update(schema.players)
+        .set({ points: sql`${schema.players.points} + ${each}` })
+        .where(eq(schema.players.id, pid))
+        .returning({ points: schema.players.points });
+      if (upd.length === 0) continue;
+      await addPointsTxn(db, {
+        playerId: pid,
+        type: "cashback",
+        amount: each,
+        balanceAfter: upd[0]!.points,
+        note: `Cashback ${pct}% (${g.tag} share ${g.tag === "winner" ? winPct : 100 - winPct}%) — match ${m.code}`,
+        matchId: m.id,
+      });
+      await notify(db, {
+        playerId: pid,
+        type: "points",
+        title: `⭐ Point +${each}`,
+        body: `Match ${m.code} ရဲ့ Cashback Point ${each} ရရှိပါတယ် — Diamond ဝယ်ရန် / ပြိုင်ပွဲ ဝင်ကြေး အတွက် သုံးနိုင်ပါတယ်။`,
+        matchId: m.id,
+      });
+    }
+  }
+}
+
+/** Draw cashback: the pool splits equally among ALL participants
+ *  (no winner side on a draw). Same crediting discipline as
+ *  awardCashback. */
+async function awardCashbackDraw(
+  db: Db,
+  m: MatchRow,
+  participantIds: number[],
+): Promise<void> {
+  const fee = Math.max(0, Math.floor(m.feeAmount));
+  if (fee <= 0 || participantIds.length === 0) return;
+  const s = await getSettingsMap(db);
+  const pct = Math.max(0, Math.min(100, numSetting(s, "cashback_percent", 10)));
+  const pool = Math.floor((fee * pct) / 100);
+  const uniq = [...new Set(participantIds)];
+  const each = Math.floor(pool / uniq.length);
+  if (each <= 0) return;
+  for (const pid of uniq) {
+    const upd = await db
+      .update(schema.players)
+      .set({ points: sql`${schema.players.points} + ${each}` })
+      .where(eq(schema.players.id, pid))
+      .returning({ points: schema.players.points });
+    if (upd.length === 0) continue;
+    await addPointsTxn(db, {
+      playerId: pid,
+      type: "cashback",
+      amount: each,
+      balanceAfter: upd[0]!.points,
+      note: `Cashback ${pct}% (draw — equal split) — match ${m.code}`,
+      matchId: m.id,
+    });
+    await notify(db, {
+      playerId: pid,
+      type: "points",
+      title: `⭐ Point +${each}`,
+      body: `Match ${m.code} ရဲ့ Cashback Point ${each} ရရှိပါတယ် — Diamond ဝယ်ရန် / ပြိုင်ပွဲ ဝင်ကြေး အတွက် သုံးနိုင်ပါတယ်။`,
+      matchId: m.id,
+    });
+  }
+}
+
+/* ---------- Strikes ----------
+ * One row per strike in player_strikes. A strike is ACTIVE while
+ * expiresAt > now. Expiry spacing: a new strike expires 15 days after
+ * the LATEST still-active strike's expiry (or 15 days from now when
+ * none is active), so exactly one strike decays per 15 days, oldest
+ * first. Reads are always computed from expiresAt (lazy — never stale);
+ * the sweep only prunes long-dead rows. */
+const STRIKE_WINDOW_MS = 15 * 24 * 3600 * 1000;
+const STRIKE_LIMIT = 3;
+
+async function activeStrikes(db: Db, playerId: number) {
+  const now = Date.now();
+  const rows = await db
+    .select()
+    .from(schema.playerStrikes)
+    .where(eq(schema.playerStrikes.playerId, playerId))
+    .orderBy(asc(schema.playerStrikes.expiresAt));
+  return rows.filter((r) => r.expiresAt.getTime() > now);
+}
+
+/** Add one strike (staff flows only — callers enforce role + gates).
+ *  Notifies the player with the running count ("ပစ်ဒဏ် N/3"). When the
+ *  count reaches the limit: automatic permanent ban AND balance
+ *  forfeiture — the spendable balance is zeroed WITH a coin-ledger row
+ *  (type "forfeit") recording the exact amount, so coins never vanish
+ *  silently. The fixed Owner account can never be struck. Returns the
+ *  new active count. */
+async function addStrike(
+  db: Db,
+  target: PlayerRow,
+  source: string,
+  note: string,
+): Promise<number> {
+  if (isFixedAdminEmail(target.email)) return 0;
+  const active = await activeStrikes(db, target.id);
+  const base = active.length > 0 ? Math.max(Date.now(), active[active.length - 1]!.expiresAt.getTime()) : Date.now();
+  await db.insert(schema.playerStrikes).values({
+    playerId: target.id,
+    source,
+    note,
+    expiresAt: new Date(base + STRIKE_WINDOW_MS),
+  });
+  const count = active.length + 1;
+  await notify(db, {
+    playerId: target.id,
+    type: "strike",
+    title: `⚠️ ပစ်ဒဏ် ${count}/${STRIKE_LIMIT}`,
+    body:
+      count >= STRIKE_LIMIT
+        ? `ပစ်ဒဏ် ${STRIKE_LIMIT} ခု ပြည့်သွားလို့ အကောင့် အပြီးတိုင် ပိတ်လိုက်ပါပြီ — လက်ကျန် coin များလည်း သိမ်းဆည်းခံရပါတယ်။`
+        : `စည်းကမ်း ချိုးဖောက်မှုကြောင့် ပစ်ဒဏ် တစ်ခု ရရှိပါတယ် — လက်ရှိ ပစ်ဒဏ် ${count}/${STRIKE_LIMIT} ပါ။ ပစ်ဒဏ် ${STRIKE_LIMIT} ခု ပြည့်ရင် အကောင့် အပြီးတိုင် ပိတ်ပြီး လက်ကျန် coin သိမ်းပါမယ်။`,
+  });
+  if (count >= STRIKE_LIMIT) {
+    const fresh = await getPlayer(db, target.id);
+    const balance = Math.max(0, fresh?.balance ?? target.balance);
+    await db
+      .update(schema.players)
+      .set({ status: "perm_banned", balance: 0 })
+      .where(eq(schema.players.id, target.id));
+    if (balance > 0) {
+      await addTxn(db, {
+        playerId: target.id,
+        type: "forfeit",
+        amount: -balance,
+        balanceAfter: 0,
+        note: `Strike ${STRIKE_LIMIT}/${STRIKE_LIMIT} — balance forfeited on automatic permanent ban`,
+      });
+    }
+    await logAct(
+      db,
+      "system",
+      `STRIKE BAN player=${target.id} (${target.name}) strikes=${count} forfeited=${balance} source=${source}`,
+    );
+    await notify(db, {
+      playerId: target.id,
+      type: "strike",
+      title: "⛔ အကောင့် အပြီးတိုင် ပိတ်လိုက်ပါပြီ",
+      body: `ပစ်ဒဏ် ${STRIKE_LIMIT} ခု ပြည့်လို့ အကောင့် ပိတ်လိုက်ပါပြီ။ သိမ်းဆည်းခံရသော coin: ${balance}`,
+    });
+  }
+  return count;
 }
 
 type ParticipantRow = typeof schema.matchParticipants.$inferSelect;
@@ -1151,6 +1478,7 @@ function playerOut(p: PlayerRow, avatarUrl = "") {
     balance: p.balance,
     locked_coins: p.lockedCoins,
     held_coins: p.heldCoins,
+    points: p.points,
     wins: p.wins,
     losses: p.losses,
     total_matches: total,
@@ -1182,6 +1510,7 @@ function playerPublicOut(p: PlayerRow, viewerId: number | null, avatarUrl = "") 
     balance: 0,
     locked_coins: 0,
     held_coins: 0,
+    points: 0,
     email: "",
     // Internal moderation/security fields never leak to other players:
     // the suspicious reason and the 2FA flag are self-view / staff-only.
@@ -1219,6 +1548,7 @@ const playerShape = z.object({
   balance: z.number(),
   locked_coins: z.number(),
   held_coins: z.number(),
+  points: z.number(),
   wins: z.number(),
   losses: z.number(),
   total_matches: z.number(),
@@ -2616,6 +2946,14 @@ async function sweepTimeoutsInternal(db: Db, ctx: Ctx | null = null): Promise<nu
   let acted = 0;
   acted += await expireMoneyRequestsInternal(db);
   await sweepRetentionInternal(db, ctx).catch(() => 0);
+  // Feature batch: strike housekeeping — prune rows that expired more
+  // than 30 days ago. Active-strike reads are always computed live
+  // from expiresAt (lazy), so this never changes any count.
+  try {
+    await db
+      .delete(schema.playerStrikes)
+      .where(sql`${schema.playerStrikes.expiresAt} < ${Date.now() - 30 * 24 * 3600 * 1000}`);
+  } catch { /* housekeeping only */ }
   const now = Date.now();
   const s = await getSettingsMap(db);
   const matchTimeoutMs = numSetting(s, "match_timeout_min", 180) * 60 * 1000;
@@ -2829,8 +3167,27 @@ async function expireMoneyRequestsInternal(db: Db): Promise<number> {
     .where(eq(schema.diamondOrders.status, "pending"));
   for (const o of staleDiamond) {
     if (o.createdAt >= cutoff) continue;
-    // Coins were deducted at order time — an expired order refunds in
-    // full. F01: claim + refund + ledger as one atomic money core.
+    // The charged currency was deducted at order time — an expired
+    // order refunds it in full, in the SAME currency. Coin orders go
+    // through the F01 money core; points orders through
+    // refundDiamondPoints (same claim-first discipline).
+    if (o.paymentType === "points") {
+      const donePts = await refundDiamondPoints(
+        db, o,
+        { status: "expired", decidedBy: "system (24h expiry)" },
+        `Diamond order #${o.id} expired (24h) — points refunded`,
+      );
+      if (donePts === "lost") continue;
+      await notify(db, {
+        playerId: o.playerId,
+        type: "wallet",
+        title: "💎 Diamond order သက်တမ်းကုန်ပါပြီ ⏰",
+        body: `Diamond order #${o.id} (${o.packageName} — ${o.diamonds} 💎) ကို ၂၄ နာရီအတွင်း admin မဆုံးဖြတ်လို့ သက်တမ်းကုန်ပြီး ⭐ ${o.priceCoins} Point အပြည့် ပြန်အမ်းပြီးပါပြီ။`,
+      });
+      await logAct(db, "system", `Diamond order #${o.id} expired after 24h — refunded ${o.priceCoins} points`);
+      acted++;
+      continue;
+    }
     const res = await runMoneyCore(db, () =>
       refundCore({
         table: "diamond",
@@ -3032,6 +3389,12 @@ function heroRuleSizeError(heroRule: string, teamSize: number, arena: string): s
   if (isSame) {
     if (teamSize !== 1)
       return "Same Hero ကို 1v1 မှာပဲ ရွေးလို့ရပါတယ် — 2v2–5v5 မှာ Fighter / Assassin / Mage / Marksman / Any Hero / 💬 Chatbox မှာ ဆွေးနွေးမည် ထဲက ရွေးပါ (Same Hero is only available at 1v1)";
+    // Feature batch (2026-11-30): the hero NAME is mandatory for Same
+    // Hero — a bare "same" (or an empty "same:") is rejected; only
+    // "same:<Name>" with a non-empty name is valid at size 1.
+    const sameName = heroRule.startsWith("same:") ? heroRule.slice(5).trim() : "";
+    if (sameName === "")
+      return "Same Hero ရွေးရင် Hero နာမည် ရေးရပါမယ် — နာမည် မပါဘဲ lobby ထောင်လို့ မရပါ (Same Hero requires the hero name)";
     return null;
   }
   if (heroRule === "any" || heroRule === "discuss") {
@@ -3346,6 +3709,13 @@ async function settleMatch(
           eq(schema.referralCommissions.status, "pending"),
         ),
       );
+    // Feature batch: Cashback Points — a fee was charged on this
+    // settlement; the pool splits winner-side / loser-side by the
+    // admin-set winner share, equally within each side.
+    await awardCashback(db, match, {
+      winners: winners.map((pt) => pt.playerId),
+      losers: losers.map((pt) => pt.playerId),
+    });
     if (ctx) ctx.invalidateQueries();
     return true;
   }
@@ -3487,6 +3857,9 @@ async function settleMatch(
     body: `${match.code} — နောက်ပွဲမှာ ပြန်ကြိုးစားပါ။`,
     matchId: match.id,
   });
+  // Feature batch: Cashback Points for both players (fee was charged);
+  // the winner takes the admin-set winner share of the pool.
+  await awardCashback(db, match, { winners: [winnerId], losers: [loserId] });
   if (ctx) ctx.invalidateQueries();
   return true;
 }
@@ -3617,6 +3990,16 @@ async function settleDrawMatch(
         eq(schema.referralCommissions.status, "pending"),
       ),
     );
+  // Feature batch: a draw still charges the fee, so Cashback Points
+  // are awarded here too — equal split among all participants (no
+  // winner side on a draw).
+  await awardCashbackDraw(
+    db,
+    match,
+    snapParts.length > 0
+      ? snapParts.map((pt) => pt.playerId)
+      : [match.playerAId, match.playerBId],
+  );
   if (ctx) ctx.invalidateQueries();
   return true;
 }
@@ -3699,6 +4082,9 @@ type DisputePenalty = {
   playerId: number;
   fine: number;
   ban: boolean;
+  /** Feature batch: also record one strike against the penalized
+   *  player (3 active strikes = automatic perm ban + forfeiture). */
+  strike?: boolean;
 };
 
 async function resolveDisputeInternal(
@@ -3717,7 +4103,7 @@ async function resolveDisputeInternal(
   const m = rows[0];
   if (!m || m.status !== "disputed")
     return { ok: false, error: "Dispute match မဟုတ်ပါ" };
-  const hasPenalty = !!penalty && (penalty.fine > 0 || penalty.ban || penalty.playerId !== 0);
+  const hasPenalty = !!penalty && (penalty.fine > 0 || penalty.ban || !!penalty.strike || penalty.playerId !== 0);
   if (hasPenalty) {
     // Penalty rides ONLY on a win award to side A or B — never on a
     // refund (winnerId 0) or a draw (winnerId −1). Validated BEFORE any
@@ -3797,6 +4183,13 @@ async function resolveDisputeInternal(
           .set({ status: "perm_banned" })
           .where(eq(schema.players.id, target.id));
       }
+      // Feature batch: the optional strike rides the same win-award
+      // penalty — addStrike notifies the player with their count and
+      // auto-bans + forfeits at the limit.
+      let strikeCount = 0;
+      if (penalty.strike) {
+        strikeCount = await addStrike(db, target, "dispute", `Match ${m.code} dispute penalty`);
+      }
       if (applied > 0 || penalty.ban) {
         await notify(db, {
           playerId: target.id,
@@ -3812,7 +4205,7 @@ async function resolveDisputeInternal(
           matchId: m.id,
         });
       }
-      penaltyNote = ` — penalty: ${target.name} (#${target.id}) fine ${applied}${penalty.ban ? " + perm_ban" : ""}`;
+      penaltyNote = ` — penalty: ${target.name} (#${target.id}) fine ${applied}${penalty.ban ? " + perm_ban" : ""}${strikeCount > 0 ? ` + strike ${strikeCount}/${STRIKE_LIMIT}` : ""}`;
     }
   }
   await logAct(
@@ -3836,6 +4229,47 @@ function disputeKeyboard(matchId: number, aId: number, bId: number, aName: strin
       [{ text: "↩️ နှစ်ဖက်စလုံး ပြန်အမ်း", callback_data: `dsp:${matchId}:0` }],
     ],
   };
+}
+
+/** Feature batch: the result-flow dispute filings of one match, with
+ *  filer identity + screenshot URLs resolved. Callers own the privacy
+ *  gate (participants / staff only) — this helper does no gating. */
+async function disputesForMatch(
+  ctx: Ctx,
+  db: Db,
+  matchId: number,
+): Promise<{ id: number; filer_id: number; filer_name: string; side: string; evidence_urls: string[]; created_at: string }[]> {
+  const rows = await db
+    .select()
+    .from(schema.matchDisputes)
+    .where(eq(schema.matchDisputes.matchId, matchId))
+    .orderBy(schema.matchDisputes.id);
+  const out = [];
+  for (const d of rows) {
+    const filer = await getPlayer(db, d.filerId);
+    let keys: string[] = [];
+    try {
+      const parsed = JSON.parse(d.evidenceKeys) as unknown;
+      if (Array.isArray(parsed)) keys = parsed.filter((k): k is string => typeof k === "string");
+    } catch { /* stored JSON is server-written; a bad row yields no urls */ }
+    const urls: string[] = [];
+    for (const k of keys) {
+      try {
+        urls.push(await ctx.blobs.getUrl(k));
+      } catch {
+        urls.push(k);
+      }
+    }
+    out.push({
+      id: d.id,
+      filer_id: d.filerId,
+      filer_name: filer?.name ?? `#${d.filerId}`,
+      side: d.side,
+      evidence_urls: urls,
+      created_at: iso(d.createdAt) ?? "",
+    });
+  }
+  return out;
 }
 
 /** English label mirrors of the client's ARENAS / heroRuleLabel maps
@@ -3920,6 +4354,7 @@ const matchShape = z.object({
   stake: z.number(),
   fee_amount: z.number(),
   fee_label: z.string(),
+  fee_breakdown: z.string(),
   pot: z.number(),
   payout_preview: z.number(),
   status: z.string(),
@@ -3965,6 +4400,17 @@ const matchShape = z.object({
   player_b: playerShape,
 });
 
+/** Feature batch: one result-flow dispute filing (match_disputes row)
+ *  as shipped to participants (getMatch) and staff (listDisputes). */
+const disputeFilingShape = z.object({
+  id: z.number(),
+  filer_id: z.number(),
+  filer_name: z.string(),
+  side: z.string(),
+  evidence_urls: z.array(z.string()),
+  created_at: z.string(),
+});
+
 type MatchRow = typeof schema.matches.$inferSelect;
 
 async function matchOut(
@@ -4005,6 +4451,7 @@ async function matchOut(
     balance: 0,
     lockedCoins: 0,
     heldCoins: 0,
+    points: 0,
     wins: 0,
     losses: 0,
     winStreak: 0,
@@ -4057,6 +4504,7 @@ async function matchOut(
     stake: m.stake,
     fee_amount: m.feeAmount,
     fee_label: m.feeLabel,
+    fee_breakdown: m.feeBreakdown ?? "",
     pot: potOut,
     payout_preview: hasSnap ? calc.share : m.stake * 2 - m.feeAmount,
     per_winner_share: hasSnap ? calc.share : m.stake * 2 - m.feeAmount,
@@ -4229,6 +4677,22 @@ const settingsShape = z.object({
   wizard_art_role_assassin: z.string(),
   wizard_art_role_mage: z.string(),
   wizard_art_role_marksman: z.string(),
+  // Home art slots (Feature batch): URL only, same treatment.
+  home_art_header: z.string(),
+  home_art_tile_challenge: z.string(),
+  home_art_tile_tournament: z.string(),
+  home_art_tile_leaderboard: z.string(),
+  home_art_tile_diamond: z.string(),
+  home_art_tile_wallet: z.string(),
+  home_art_tile_team: z.string(),
+  // Feature batch: Cashback + VIP fee settings (numbers).
+  cashback_percent: z.number(),
+  cashback_winner_share_percent: z.number(),
+  vip_pro_matches: z.number(),
+  vip_elite_matches: z.number(),
+  vip_basic_rate: z.number(),
+  vip_pro_rate: z.number(),
+  vip_elite_rate: z.number(),
   // Background music: enabled flag + playlist ({name, url} only — the
   // blob key never ships, like slide_image_N_key).
   bgm_enabled: z.boolean(),
@@ -4356,6 +4820,22 @@ function settingsOut(s: Record<string, string>, adminView = false) {
     wizard_art_role_assassin: s["wizard_art_role_assassin"] ?? "",
     wizard_art_role_mage: s["wizard_art_role_mage"] ?? "",
     wizard_art_role_marksman: s["wizard_art_role_marksman"] ?? "",
+    // Home art (Feature batch): players need the URLs to render Home,
+    // so they ship in every view — the blob keys stay server-side.
+    home_art_header: s["home_art_header"] ?? "",
+    home_art_tile_challenge: s["home_art_tile_challenge"] ?? "",
+    home_art_tile_tournament: s["home_art_tile_tournament"] ?? "",
+    home_art_tile_leaderboard: s["home_art_tile_leaderboard"] ?? "",
+    home_art_tile_diamond: s["home_art_tile_diamond"] ?? "",
+    home_art_tile_wallet: s["home_art_tile_wallet"] ?? "",
+    home_art_tile_team: s["home_art_tile_team"] ?? "",
+    cashback_percent: numSetting(s, "cashback_percent", 10),
+    cashback_winner_share_percent: numSetting(s, "cashback_winner_share_percent", 50),
+    vip_pro_matches: numSetting(s, "vip_pro_matches", 5),
+    vip_elite_matches: numSetting(s, "vip_elite_matches", 10),
+    vip_basic_rate: numSetting(s, "vip_basic_rate", 5),
+    vip_pro_rate: numSetting(s, "vip_pro_rate", 4),
+    vip_elite_rate: numSetting(s, "vip_elite_rate", 3),
     // Background music: players need the track urls to play the
     // playlist, so {name, url} ships in every view — the blob key
     // stays server-side.
@@ -4606,6 +5086,66 @@ async function decideWithdrawInternal(
  * the state machine. Coins were deducted at order time, so "fulfill" only
  * flips the status (the admin delivers the diamonds in-game), while
  * "reject" claims pending->rejected atomically and refunds exactly once. */
+/** Feature batch: refund a POINTS-paid diamond order — the points
+ *  twin of the F01 refundCore path used for coin-paid orders. Claim
+ *  first (guarded status flip from "pending"); the points credit +
+ *  ledger row (keyed by the order's txn code) land only behind a won
+ *  claim — or, resume rule, behind an already-claimed order whose
+ *  ledger row never landed. Returns "done" | "lost". */
+async function refundDiamondPoints(
+  db: Db,
+  o: DiamondOrderRow,
+  claimSet: { status: "rejected" | "expired"; decidedBy: string; rejectReason?: string } | null,
+  note: string,
+): Promise<"done" | "lost"> {
+  if (claimSet) {
+    const claim = await db
+      .update(schema.diamondOrders)
+      .set({
+        status: claimSet.status,
+        decidedBy: claimSet.decidedBy,
+        decidedAt: new Date(),
+        ...(claimSet.rejectReason !== undefined
+          ? { rejectReason: claimSet.rejectReason }
+          : {}),
+      })
+      .where(
+        and(
+          eq(schema.diamondOrders.id, o.id),
+          eq(schema.diamondOrders.status, "pending"),
+        ),
+      )
+      .returning({ id: schema.diamondOrders.id });
+    if (claim.length === 0) return "lost";
+  } else {
+    const existing = await db
+      .select()
+      .from(schema.pointsTransactions)
+      .where(
+        and(
+          eq(schema.pointsTransactions.code, o.txnCode),
+          eq(schema.pointsTransactions.type, "diamond_refund"),
+        ),
+      )
+      .limit(1);
+    if (existing.length > 0) return "lost";
+  }
+  const upd = await db
+    .update(schema.players)
+    .set({ points: sql`${schema.players.points} + ${o.priceCoins}` })
+    .where(eq(schema.players.id, o.playerId))
+    .returning({ points: schema.players.points });
+  await addPointsTxn(db, {
+    playerId: o.playerId,
+    type: "diamond_refund",
+    amount: o.priceCoins,
+    balanceAfter: upd[0]?.points ?? null,
+    note,
+    code: o.txnCode || undefined,
+  });
+  return "done";
+}
+
 async function decideDiamondOrderInternal(
   ctx: Ctx,
   db: Db,
@@ -4625,6 +5165,31 @@ async function decideDiamondOrderInternal(
   if (o.status === "expired")
     return fail("ဒီ order က သက်တမ်းကုန်ပြီး coin ပြန်အမ်းပြီးသားပါ");
   if (o.status !== "pending") {
+    // Feature batch: the same resume rule for a POINTS-paid order —
+    // complete the points refund exactly once if its ledger row never
+    // landed (keyed by the order's txn code in points_transactions).
+    if (
+      decision === "reject" &&
+      o.status === "rejected" &&
+      o.paymentType === "points" &&
+      o.txnCode
+    ) {
+      const donePts = await refundDiamondPoints(
+        db, o, null,
+        `Diamond order #${o.id} rejected — points refunded${o.rejectReason ? ` (${o.rejectReason})` : ""}`,
+      );
+      if (donePts === "done") {
+        await notify(db, {
+          playerId: o.playerId,
+          type: "wallet",
+          title: "💎 Diamond order ပယ်ချခံရပါတယ်",
+          body: `Diamond order #${o.id} (${o.packageName} — ${o.diamonds} 💎) ကို admin က ပယ်ချပြီး ⭐ ${o.priceCoins} Point အပြည့် ပြန်အမ်းပြီးပါပြီ။${o.rejectReason ? `\nအကြောင်းရင်း: ${o.rejectReason}` : ""}`,
+        });
+        await logAct(db, decidedByName, `Diamond order #${o.id} rejected — refunded ${o.priceCoins} points${o.rejectReason ? ` — ${o.rejectReason}` : ""}`);
+        ctx.invalidateQueries();
+        return { ok: true, error: "" };
+      }
+    }
     // F01 resume rule: a rejection whose claim committed but whose
     // refund + ledger never landed (only possible off the
     // transactional surfaces, or from a pre-F01 crash) is completed
@@ -4682,6 +5247,25 @@ async function decideDiamondOrderInternal(
       body: `${o.packageName} — ${o.diamonds.toLocaleString()} 💎 ကို သင့် MLBB account ထဲ ထည့်ပေးပြီးပါပြီ။ (Order #${o.id}, ${o.txnCode})`,
     });
     await logAct(db, decidedByName, `Diamond order #${o.id} FULFILLED: ${o.diamonds} diamonds (${o.packageName}) for player ${o.playerId}`);
+    ctx.invalidateQueries();
+    return { ok: true, error: "" };
+  }
+  // Feature batch: a points-paid order refunds POINTS, never coins —
+  // same claim-first discipline via refundDiamondPoints.
+  if (o.paymentType === "points") {
+    const donePts = await refundDiamondPoints(
+      db, o,
+      { status: "rejected", decidedBy: decidedByName, rejectReason: (reason ?? "").slice(0, 300) },
+      `Diamond order #${o.id} rejected — points refunded${reason ? ` (${reason})` : ""}`,
+    );
+    if (donePts === "lost") return fail("တခြားသူ အရင် ဆုံးဖြတ်သွားပါပြီ");
+    await notify(db, {
+      playerId: o.playerId,
+      type: "wallet",
+      title: "💎 Diamond order ပယ်ချခံရပါတယ်",
+      body: `Diamond order #${o.id} (${o.packageName} — ${o.diamonds} 💎) ကို admin က ပယ်ချပြီး ⭐ ${o.priceCoins} Point အပြည့် ပြန်အမ်းပြီးပါပြီ။${reason ? `\nအကြောင်းရင်း: ${reason}` : ""}`,
+    });
+    await logAct(db, decidedByName, `Diamond order #${o.id} rejected — refunded ${o.priceCoins} points${reason ? ` — ${reason}` : ""}`);
     ctx.invalidateQueries();
     return { ok: true, error: "" };
   }
@@ -4840,6 +5424,7 @@ function diamondOrderOut(
     package_name: r.packageName,
     diamonds: r.diamonds,
     price_coins: r.priceCoins,
+    payment_type: r.paymentType ?? "coins",
     status: r.status,
     txn_code: r.txnCode,
     reject_reason: r.rejectReason,
@@ -4869,6 +5454,7 @@ const diamondOrderShape = z.object({
   package_name: z.string(),
   diamonds: z.number(),
   price_coins: z.number(),
+  payment_type: z.string(),
   status: z.string(),
   txn_code: z.string(),
   reject_reason: z.string(),
@@ -5169,6 +5755,18 @@ export const Actions = {
       // Batch 20: the VAPID PUBLIC key only ("" when push config is
       // unavailable) — the private key never appears in any response.
       vapid_public_key: z.string(),
+      // Feature batch: the signed-in viewer's own VIP status + active
+      // strike count (null when signed out). Drives the Home/Profile
+      // VIP chip and the player's own strike display.
+      my_vip: z
+        .object({
+          tier: z.string(),
+          rate: z.number(),
+          matches_7d: z.number(),
+          next_at: z.number().nullable(),
+          strikes: z.number(),
+        })
+        .nullable(),
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
@@ -5228,6 +5826,12 @@ export const Actions = {
         // still resolves the Owner's own session for the admin shell.
         players: await playersPublicOutAsync(ctx, allPlayers.filter((p) => effectiveRole(p) !== "owner"), viewerId),
         current_player: current ? await playerOutAsync(ctx, current) : null,
+        my_vip: current
+          ? {
+              ...(await vipTierFor(db, current.id, s)),
+              strikes: (await activeStrikes(db, current.id)).length,
+            }
+          : null,
         stats: {
           online_players: online,
           total_players: allPlayers.length,
@@ -6138,10 +6742,41 @@ export const Actions = {
 
       // Batch 8: the pot counts EVERY staking player (stake × 2 ×
       // team_size for team matches; stake × 2 for 1v1 — unchanged), and
-      // the fee is computed on that FULL pot with the existing feeFor
-      // semantics, snapshotted onto the match as before.
+      // the fee is computed on that FULL pot, snapshotted onto the
+      // match as before.
+      // Feature batch (2026-11-30): in PERCENT mode the fee is now
+      // PER-PLAYER — each staking player's share is their own stake ×
+      // their own VIP tier rate (Basic/Pro/Elite by completed matches
+      // in the last 7 days), and the match fee is the SUM of the
+      // shares. The per-player breakdown is stamped as JSON for Admin
+      // audit. FIXED-fee mode keeps the historical feeFor behaviour
+      // exactly (a flat arena fee, no per-player split).
       const pot = payoutCalc(ch.stake, ch.teamSize, 0).pot;
-      const { fee, label } = feeFor(s, ch.arena, pot);
+      let fee: number;
+      let label: string;
+      let feeBreakdownJson = "";
+      if ((s[`fee_${ch.arena}_type`] ?? "percent") === "fixed") {
+        ({ fee, label } = feeFor(s, ch.arena, pot));
+      } else {
+        const parts: { player_id: number; stake: number; rate: number; fee: number }[] = [];
+        let total = 0;
+        for (const p of lockList) {
+          const vip = await vipTierFor(db, p.id, s);
+          const shareFee = Math.max(
+            0,
+            Math.min(Math.round((ch.stake * vip.rate) / 100), ch.stake),
+          );
+          parts.push({ player_id: p.id, stake: ch.stake, rate: vip.rate, fee: shareFee });
+          total += shareFee;
+        }
+        fee = Math.max(0, Math.min(total, pot));
+        const rates = [...new Set(parts.map((x) => x.rate))];
+        label =
+          rates.length === 1
+            ? `VIP ${rates[0]}% per player`
+            : `VIP per-player (${rates.map((r) => `${r}%`).join("/")})`;
+        feeBreakdownJson = JSON.stringify(parts);
+      }
       const readyTimeout = numSetting(s, "ready_timeout_min", 3);
       const lockedRefPct = Number(s["referral_percent_x100"] ?? "100") || 0;
       const ins = await db
@@ -6160,6 +6795,7 @@ export const Actions = {
           stake: ch.stake,
           feeAmount: fee,
           feeLabel: label,
+          feeBreakdown: feeBreakdownJson,
           readyDeadline: new Date(Date.now() + readyTimeout * 60 * 1000),
         })
         .returning({ id: schema.matches.id });
@@ -6415,6 +7051,9 @@ export const Actions = {
       ),
       result_unlocked: z.boolean(),
       unlock_at: z.string().nullable(),
+      // Feature batch: result-flow dispute filings (participants and
+      // staff only — the same priv gate as evidence/chat).
+      disputes: z.array(disputeFilingShape),
       // Batch 11: the side the session viewer may still join via
       // joinMatchSlot right now (progressive fill), or null.
       viewer_join_side: z.enum(["A", "B"]).nullable(),
@@ -6444,7 +7083,7 @@ export const Actions = {
         .limit(1);
       const m = rows[0];
       if (!m)
-        return { match: null, chat: [], result_unlocked: false, unlock_at: null, viewer_join_side: null, friend_states: {}, heroes: heroesFor(""), ice_servers: iceServersFor(s, false) };
+        return { match: null, chat: [], result_unlocked: false, unlock_at: null, disputes: [], viewer_join_side: null, friend_states: {}, heroes: heroesFor(""), ice_servers: iceServersFor(s, false) };
       // Privacy gate (M3): chat history and evidence URLs go ONLY to the
       // match's participants or staff. Match ids are sequential, so an
       // ungated read would leak every room's chat + screenshots to anyone.
@@ -6463,7 +7102,7 @@ export const Actions = {
       // — a non-participant (including a logged-out caller) gets no match
       // payload at all, so finished rooms can't be enumerated by id.
       if (m.status === "completed" && !priv)
-        return { match: null, chat: [], result_unlocked: false, unlock_at: null, viewer_join_side: null, friend_states: {}, heroes: heroesFor(m.bannedHeroes), ice_servers: iceServersFor(s, false) };
+        return { match: null, chat: [], result_unlocked: false, unlock_at: null, disputes: [], viewer_join_side: null, friend_states: {}, heroes: heroesFor(m.bannedHeroes), ice_servers: iceServersFor(s, false) };
       const chat = priv
         ? await db
             .select()
@@ -6510,6 +7149,7 @@ export const Actions = {
         })),
         result_unlocked: unlockAt ? Date.now() >= unlockAt.getTime() : false,
         unlock_at: unlockAt ? unlockAt.toISOString() : null,
+        disputes: priv ? await disputesForMatch(ctx, db, m.id) : [],
         viewer_join_side: viewer ? await joinableSideFor(db, m, viewer.id) : null,
         ice_servers: iceServersFor(s, priv),
       };
@@ -6740,6 +7380,18 @@ export const Actions = {
       const isB = m.playerBId === args.player_id;
       if (!isA && !isB) return { ok: false, error: "ဒီ match မှာ မပါဝင်ပါ", outcome: "" };
 
+      // Feature batch (2026-11-30): a Victory/Defeat submission now
+      // REQUIRES exactly one screenshot — either uploaded with this
+      // call or already stored for the submitter's side (a
+      // resubmission keeps the stored one). No screenshot, no result.
+      const storedEv = isA ? m.aEvidence : m.bEvidence;
+      if (!args.evidence_base64 && !storedEv)
+        return {
+          ok: false,
+          error: "Screenshot သက်သေ ၁ ပုံ တင်ရပါမယ် — screenshot မပါဘဲ ရလဒ် တင်လို့ မရပါ (A result needs exactly one screenshot)",
+          outcome: "",
+        };
+
       let evKey = isA ? m.aEvidence : m.bEvidence;
       if (args.evidence_base64) {
         // Evidence goes through the SAME image validation as every other
@@ -6834,6 +7486,114 @@ export const Actions = {
       }
       ctx.invalidateQueries();
       return { ok: true, error: "", outcome: "waiting_opponent" };
+    },
+  }),
+
+  submitDispute: defineAction({
+    description: "File a dispute from the match-room result flow with 1–10 screenshots; flips the match to disputed for admin resolution.",
+    request: z.object({
+      match_id: z.number(),
+      player_id: z.number(),
+      session_token: z.string().default(""),
+      // 1–10 screenshots, each {base64, mime} — every image goes
+      // through validateImage (JPG/PNG/WebP, ≤3MB).
+      images: z
+        .array(z.object({ base64: z.string().max(8_000_000), mime: z.string().default("image/png") }))
+        .default([]),
+    }),
+    response: z.object({ ok: z.boolean(), error: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.matches)
+        .where(eq(schema.matches.id, args.match_id))
+        .limit(1);
+      const m = rows[0];
+      if (!m) return { ok: false, error: "Match မတွေ့ပါ" };
+      const meD = await playerBySession(db, args.player_id, args.session_token);
+      if (!meD) return { ok: false, error: AUTH_ERR };
+      const obD = ownerPlayerBlock(meD);
+      if (obD) return { ok: false, error: obD };
+      if (meD.status === "temp_banned") return { ok: false, error: TEMP_BAN_ERR };
+      const isA = m.playerAId === args.player_id;
+      const isB = m.playerBId === args.player_id;
+      if (!isA && !isB) return { ok: false, error: "ဒီ match မှာ မပါဝင်ပါ" };
+      // Same 6-minute unlock window as result submission.
+      if (!m.startedAt) return { ok: false, error: "Match မစသေးပါ" };
+      if (Date.now() - m.startedAt.getTime() < RESULT_UNLOCK_MS)
+        return { ok: false, error: "Dispute တင်ခွင့် မပွင့်သေးပါ — ပွဲစပြီး ၆ မိနစ် ပြည့်မှ တင်နိုင်ပါတယ်" };
+      if (!["live", "result_pending", "disputed"].includes(m.status))
+        return { ok: false, error: "ဒီ match ကို Dispute တင်လို့ မရတော့ပါ" };
+      if (args.images.length < 1 || args.images.length > 10)
+        return { ok: false, error: "Dispute အတွက် Screenshot ၁ ပုံ မှ ၁၀ ပုံ အထိ တင်ရပါမယ် (1–10 screenshots)" };
+      // One filing per player per match — a second side may file its
+      // own while the match is already disputed, but never twice.
+      const existing = await db
+        .select()
+        .from(schema.matchDisputes)
+        .where(
+          and(
+            eq(schema.matchDisputes.matchId, m.id),
+            eq(schema.matchDisputes.filerId, args.player_id),
+          ),
+        );
+      if (existing.length > 0)
+        return { ok: false, error: "သင့် Dispute တင်ပြီးသားပါ — Admin ဆုံးဖြတ်တာကို စောင့်ပါ" };
+      // Validate EVERY image before storing any of them.
+      const validated: { bytes: Uint8Array; mime: string; ext: string }[] = [];
+      for (const img of args.images) {
+        const v = validateImage(img.base64, img.mime);
+        if (v.error || !v.bytes)
+          return { ok: false, error: `Dispute screenshot မမှန်ပါ — ${v.error || "ပုံ မမှန်ပါ"}` };
+        validated.push({ bytes: v.bytes, mime: v.mime, ext: v.ext });
+      }
+      const keys: string[] = [];
+      try {
+        for (let i = 0; i < validated.length; i++) {
+          const key = `dispute/${m.id}/${args.player_id}-${i}-${Date.now()}.${validated[i]!.ext}`;
+          await ctx.blobs.put(key, validated[i]!.bytes, { contentType: validated[i]!.mime });
+          keys.push(key);
+        }
+      } catch {
+        return { ok: false, error: "Screenshot သိမ်းလို့ မရပါ — ပြန်ကြိုးစားပါ" };
+      }
+      await db.insert(schema.matchDisputes).values({
+        matchId: m.id,
+        filerId: args.player_id,
+        side: isA ? "A" : "B",
+        evidenceKeys: JSON.stringify(keys),
+      });
+      // Flip to disputed (guarded — a concurrent settle wins and this
+      // filing then simply stays on record for the admin). Only the
+      // caller that actually flips dispatches the Telegram alert.
+      const flipped = await db
+        .update(schema.matches)
+        .set({ status: "disputed" })
+        .where(
+          and(
+            eq(schema.matches.id, m.id),
+            inArray(schema.matches.status, ["live", "result_pending"]),
+          ),
+        )
+        .returning({ id: schema.matches.id });
+      if (flipped.length === 1) {
+        try {
+          await notifyTelegramDispute(ctx, db, m);
+        } catch { /* dispatch is best-effort */ }
+      }
+      for (const pid of [m.playerAId, m.playerBId]) {
+        await notify(db, {
+          playerId: pid,
+          type: "dispute",
+          title: "Dispute ပွင့်ပါပြီ ⚠️",
+          body: `${m.code} — ${meD.name} က Dispute တင်ပါတယ်။ Admin စစ်ဆေးပါမယ်။ Coin တွေ lock ထားဆဲပါ။`,
+          matchId: m.id,
+        });
+      }
+      await logAct(db, meD.name, `Filed dispute on match ${m.code} with ${keys.length} screenshot(s)`);
+      ctx.invalidateQueries();
+      return { ok: true, error: "" };
     },
   }),
 
@@ -7509,6 +8269,8 @@ export const Actions = {
       penalty_player_id: z.number().int().default(0),
       penalty_fine: z.number().int().min(0).max(10000000).default(0),
       penalty_ban: z.boolean().default(false),
+      // Feature batch: also record one strike against the participant.
+      penalty_strike: z.boolean().default(false),
     }),
     response: z.object({ ok: z.boolean(), error: z.string() }),
     async handler(ctx, args) {
@@ -7523,7 +8285,7 @@ export const Actions = {
       const err2fa = await checkAdmin2fa(db, auth.actor.id, args.totp_code);
       if (err2fa) return { ok: false, error: err2fa };
       const hasPenalty =
-        args.penalty_fine > 0 || args.penalty_ban || args.penalty_player_id !== 0;
+        args.penalty_fine > 0 || args.penalty_ban || args.penalty_strike || args.penalty_player_id !== 0;
       if (hasPenalty) {
         // A penalty is as powerful as perm_ban / adjust_coins, so it
         // carries the SAME gate on top of the dispute gate: Owner/Admin
@@ -7540,7 +8302,7 @@ export const Actions = {
       const r = await resolveDisputeInternal(
         ctx, db, args.match_id, args.winner_id, auth.actor.name,
         hasPenalty
-          ? { playerId: args.penalty_player_id, fine: args.penalty_fine, ban: args.penalty_ban }
+          ? { playerId: args.penalty_player_id, fine: args.penalty_fine, ban: args.penalty_ban, strike: args.penalty_strike }
           : null,
       );
       if (!r.ok) return { ok: false, error: r.error };
@@ -7555,7 +8317,9 @@ export const Actions = {
       actor_player_id: z.number().default(0),
       session_token: z.string().default(""),
     }),
-    response: z.object({ matches: z.array(matchShape) }),
+    response: z.object({
+      matches: z.array(matchShape.extend({ disputes: z.array(disputeFilingShape) })),
+    }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const auth = await requireRole(db, args.actor_player_id, args.session_token, ["owner", "admin", "moderator"]);
@@ -7566,7 +8330,11 @@ export const Actions = {
         .where(eq(schema.matches.status, "disputed"))
         .orderBy(desc(schema.matches.id));
       const out = [];
-      for (const m of rows) out.push(await matchOut(ctx, db, m, null, true));
+      for (const m of rows)
+        out.push({
+          ...(await matchOut(ctx, db, m, null, true)),
+          disputes: await disputesForMatch(ctx, db, m.id),
+        });
       return { matches: out };
     },
   }),
@@ -7584,7 +8352,18 @@ export const Actions = {
       actor_player_id: z.number().default(0),
       session_token: z.string().default(""),
     }),
-    response: z.object({ players: z.array(playerShape) }),
+    response: z.object({
+      players: z.array(
+        playerShape.extend({
+          // Feature batch: active strike count + the live strike rows
+          // (staff-only payload — this action is role-gated).
+          strikes: z.number(),
+          strikes_detail: z.array(
+            z.object({ source: z.string(), created_at: z.string(), expires_at: z.string() }),
+          ),
+        }),
+      ),
+    }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const auth = await requireRole(db, args.actor_player_id, args.session_token, ["owner", "admin", "moderator"]);
@@ -7609,7 +8388,19 @@ export const Actions = {
         .sort((a, b) => a.id - b.id)
         .slice(0, 20);
       const out = [];
-      for (const p of matched) out.push({ ...(await playerOutAsync(ctx, p)), role: effectiveRole(p) });
+      for (const p of matched) {
+        const strikes = await activeStrikes(db, p.id);
+        out.push({
+          ...(await playerOutAsync(ctx, p)),
+          role: effectiveRole(p),
+          strikes: strikes.length,
+          strikes_detail: strikes.map((st) => ({
+            source: st.source,
+            created_at: iso(st.createdAt) ?? "",
+            expires_at: st.expiresAt.toISOString(),
+          })),
+        });
+      }
       return { players: out };
     },
   }),
@@ -7632,11 +8423,37 @@ export const Actions = {
           created_at: z.string(),
         }),
       ),
+      // Feature batch: Points balance + points ledger + own strikes +
+      // VIP status (the wallet is the player's own view of all three).
+      points: z.number(),
+      points_transactions: z.array(
+        z.object({
+          id: z.number(),
+          code: z.string(),
+          type: z.string(),
+          amount: z.number(),
+          balance_after: z.number().nullable(),
+          note: z.string(),
+          created_at: z.string(),
+        }),
+      ),
+      strikes: z.number(),
+      vip: z.object({
+        tier: z.string(),
+        rate: z.number(),
+        matches_7d: z.number(),
+        next_at: z.number().nullable(),
+      }),
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const p = await playerBySession(db, args.player_id, args.session_token);
-      if (!p) return { player: null, purchase_requests: [], withdraw_requests: [], transactions: [] };
+      if (!p)
+        return {
+          player: null, purchase_requests: [], withdraw_requests: [], transactions: [],
+          points: 0, points_transactions: [], strikes: 0,
+          vip: { tier: "basic", rate: 5, matches_7d: 0, next_at: 5 },
+        };
       await expireMoneyRequestsInternal(db).catch(() => 0);
       const reqs = await db
         .select()
@@ -7658,6 +8475,14 @@ export const Actions = {
         .limit(100);
       const purchaseOutList = [];
       for (const r of reqs) purchaseOutList.push(await purchaseOut(ctx, r, p.name));
+      const ptxns = await db
+        .select()
+        .from(schema.pointsTransactions)
+        .where(eq(schema.pointsTransactions.playerId, args.player_id))
+        .orderBy(desc(schema.pointsTransactions.id))
+        .limit(100);
+      const gwSettings = await getSettingsMap(db);
+      const vip = await vipTierFor(db, p.id, gwSettings);
       return {
         player: p ? await playerOutAsync(ctx, p) : null,
         purchase_requests: purchaseOutList,
@@ -7671,6 +8496,23 @@ export const Actions = {
           note: t.note,
           created_at: iso(t.createdAt) ?? "",
         })),
+        points: p.points,
+        points_transactions: ptxns.map((t) => ({
+          id: t.id,
+          code: t.code,
+          type: t.type,
+          amount: t.amount,
+          balance_after: t.balanceAfter ?? null,
+          note: t.note,
+          created_at: iso(t.createdAt) ?? "",
+        })),
+        strikes: (await activeStrikes(db, p.id)).length,
+        vip: {
+          tier: vip.tier,
+          rate: vip.rate,
+          matches_7d: vip.matches_7d,
+          next_at: vip.next_at,
+        },
       };
     },
   }),
@@ -8087,11 +8929,15 @@ export const Actions = {
   }),
 
   buyDiamonds: defineAction({
-    description: "Order an MLBB diamond package paid with coins.",
+    description: "Order an MLBB diamond package paid with coins, or with Cashback Points for the full price when the points balance covers it.",
     request: z.object({
       player_id: z.number(),
       session_token: z.string().default(""),
       package_id: z.number(),
+      // Feature batch: "points" pays the FULL price in Points (1
+      // Point = 1 coin of value; no partial mixing). Default "coins"
+      // is the historical behaviour.
+      payment: z.enum(["coins", "points"]).default("coins"),
     }),
     response: z.object({
       ok: z.boolean(),
@@ -8121,27 +8967,50 @@ export const Actions = {
       const pkg = pkgRows[0];
       if (!pkg || pkg.enabled !== 1)
         return fail("ဒီ package ကို အခု ဝယ်လို့ မရပါ (Package not available)");
-      // Coins are deducted IMMEDIATELY (like a withdrawal request): the
-      // order then waits for the admin to deliver the diamonds in-game.
-      // Reject / 24h expiry refunds the full price exactly once.
-      if (p.balance < pkg.priceCoins)
+      // The charged currency is deducted IMMEDIATELY (like a
+      // withdrawal request): the order then waits for the admin to
+      // deliver the diamonds in-game. Reject / 24h expiry refunds the
+      // full price exactly once, in the SAME currency.
+      const payPoints = args.payment === "points";
+      if (payPoints) {
+        if (p.points < pkg.priceCoins)
+          return fail(`Point မလုံလောက်ပါ — ဒီ package က ⭐ ${pkg.priceCoins.toLocaleString()} Point လိုပါတယ် (လက်ကျန်: ${p.points.toLocaleString()} Point)`);
+      } else if (p.balance < pkg.priceCoins) {
         return fail(`Coin မလုံလောက်ပါ — ဒီ package က 🪙 ${pkg.priceCoins.toLocaleString()} coin လိုပါတယ် (လက်ကျန်: ${p.balance.toLocaleString()})`);
+      }
       const txnCode = uid("DIA");
       // Guarded atomic decrement (M1 discipline) + insert-or-compensate:
       // the order row exists only if the deduction landed, and vice versa.
-      const dec = await db
-        .update(schema.players)
-        .set({ balance: sql`${schema.players.balance} - ${pkg.priceCoins}` })
-        .where(
-          and(
-            eq(schema.players.id, p.id),
-            gte(schema.players.balance, pkg.priceCoins),
-          ),
-        )
-        .returning({ balance: schema.players.balance });
+      const dec = payPoints
+        ? await db
+            .update(schema.players)
+            .set({ points: sql`${schema.players.points} - ${pkg.priceCoins}` })
+            .where(
+              and(
+                eq(schema.players.id, p.id),
+                gte(schema.players.points, pkg.priceCoins),
+              ),
+            )
+            .returning({ points: schema.players.points })
+        : await db
+            .update(schema.players)
+            .set({ balance: sql`${schema.players.balance} - ${pkg.priceCoins}` })
+            .where(
+              and(
+                eq(schema.players.id, p.id),
+                gte(schema.players.balance, pkg.priceCoins),
+              ),
+            )
+            .returning({ balance: schema.players.balance });
       if (dec.length === 0)
-        return fail(`Coin မလုံလောက်ပါ — ဒီ package က 🪙 ${pkg.priceCoins.toLocaleString()} coin လိုပါတယ် (လက်ကျန်: ${p.balance.toLocaleString()})`);
-      const nb = dec[0]!.balance;
+        return fail(
+          payPoints
+            ? `Point မလုံလောက်ပါ — ဒီ package က ⭐ ${pkg.priceCoins.toLocaleString()} Point လိုပါတယ် (လက်ကျန်: ${p.points.toLocaleString()} Point)`
+            : `Coin မလုံလောက်ပါ — ဒီ package က 🪙 ${pkg.priceCoins.toLocaleString()} coin လိုပါတယ် (လက်ကျန်: ${p.balance.toLocaleString()})`,
+        );
+      const nb = payPoints
+        ? (dec[0] as { points: number }).points
+        : (dec[0] as { balance: number }).balance;
       let ins: { id: number }[];
       try {
         ins = await db
@@ -8154,24 +9023,43 @@ export const Actions = {
             priceCoins: pkg.priceCoins,
             status: "pending",
             txnCode,
+            paymentType: payPoints ? "points" : "coins",
           })
           .returning({ id: schema.diamondOrders.id });
       } catch (e) {
-        await db
-          .update(schema.players)
-          .set({ balance: sql`${schema.players.balance} + ${pkg.priceCoins}` })
-          .where(eq(schema.players.id, p.id));
+        if (payPoints) {
+          await db
+            .update(schema.players)
+            .set({ points: sql`${schema.players.points} + ${pkg.priceCoins}` })
+            .where(eq(schema.players.id, p.id));
+        } else {
+          await db
+            .update(schema.players)
+            .set({ balance: sql`${schema.players.balance} + ${pkg.priceCoins}` })
+            .where(eq(schema.players.id, p.id));
+        }
         throw e;
       }
       const orderId = ins[0]?.id ?? 0;
-      await addTxn(db, {
-        playerId: p.id,
-        type: "diamond_buy",
-        amount: -pkg.priceCoins,
-        balanceAfter: nb,
-        note: `Diamond order #${orderId} — ${pkg.name} (${pkg.diamonds} 💎)`,
-      });
-      await logAct(db, p.name, `Diamond order #${orderId} created: ${pkg.name} (${pkg.diamonds} diamonds) for ${pkg.priceCoins} coins (${txnCode})`);
+      if (payPoints) {
+        await addPointsTxn(db, {
+          playerId: p.id,
+          type: "diamond_spend",
+          amount: -pkg.priceCoins,
+          balanceAfter: nb,
+          note: `Diamond order #${orderId} — ${pkg.name} (${pkg.diamonds} 💎)`,
+          code: txnCode,
+        });
+      } else {
+        await addTxn(db, {
+          playerId: p.id,
+          type: "diamond_buy",
+          amount: -pkg.priceCoins,
+          balanceAfter: nb,
+          note: `Diamond order #${orderId} — ${pkg.name} (${pkg.diamonds} 💎)`,
+        });
+      }
+      await logAct(db, p.name, `Diamond order #${orderId} created: ${pkg.name} (${pkg.diamonds} diamonds) for ${pkg.priceCoins} ${payPoints ? "points" : "coins"} (${txnCode})`);
       const ownerRow = (await db.select().from(schema.players))
         .find((x) => isFixedAdminEmail(x.email));
       if (ownerRow) {
@@ -8179,7 +9067,7 @@ export const Actions = {
           playerId: ownerRow.id,
           type: "wallet",
           title: "💎 Diamond order အသစ်",
-          body: `${p.name} က ${pkg.name} (${pkg.diamonds} 💎) ကို 🪙 ${pkg.priceCoins} coin နဲ့ မှာထားပါတယ် — Admin မှာ Fulfill/Reject လုပ်ပါ။`,
+          body: `${p.name} က ${pkg.name} (${pkg.diamonds} 💎) ကို ${payPoints ? `⭐ ${pkg.priceCoins} Point` : `🪙 ${pkg.priceCoins} coin`} နဲ့ မှာထားပါတယ် — Admin မှာ Fulfill/Reject လုပ်ပါ။`,
         });
       }
       // Telegram: text + one-tap Fulfill/Reject buttons (fail-soft).
@@ -8189,7 +9077,7 @@ export const Actions = {
           `Player: ${p.name}\n` +
           `MLBB ID: ${p.mlbbId || "—"} (Server: ${p.serverId || "—"})\n` +
           `Package: ${pkg.name} — ${pkg.diamonds.toLocaleString()} 💎${pkg.bonusText ? ` (${pkg.bonusText})` : ""}\n` +
-          `Price: 🪙 ${pkg.priceCoins.toLocaleString()} coins • ${txnCode}\n` +
+          `Price: ${payPoints ? `⭐ ${pkg.priceCoins.toLocaleString()} Points` : `🪙 ${pkg.priceCoins.toLocaleString()} coins`} • ${txnCode}\n` +
           `Admin dashboard သို့မဟုတ် ဒီကပဲ ဆုံးဖြတ်နိုင်ပါတယ်။`;
         await telegramSend(s, text, diamondKeyboard(orderId));
       }
@@ -8596,6 +9484,102 @@ export const Actions = {
     },
   }),
 
+  /* Feature batch: Home art — the home header background and the six
+   * home tile backgrounds, admin-replaceable exactly like the wizard
+   * art (Owner/Admin + security confirmation + TOTP). Empty slot =
+   * the bundled image is the default; delete restores the default. */
+  uploadHomeArt: defineAction({
+    description: "Staff action: upload replacement art for a home-screen slot (header or one of the six tiles).",
+    request: z.object({
+      actor_player_id: z.number().default(0),
+      session_token: z.string().default(""),
+      slot: z.enum([
+        "header",
+        "tile_challenge",
+        "tile_tournament",
+        "tile_leaderboard",
+        "tile_diamond",
+        "tile_wallet",
+        "tile_team",
+      ]),
+      image_base64: z.string().max(12_000_000).default(""),
+      image_mime: z.string().max(60).default(""),
+      confirmed: z.boolean().default(false),
+      totp_code: z.string().default(""),
+    }),
+    response: z.object({ ok: z.boolean(), error: z.string(), image_url: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const fail = (error: string) => ({ ok: false, error, image_url: "" });
+      const auth = await requireOwnerOrAdmin(db, args.actor_player_id, args.session_token);
+      if (auth.error || !auth.actor) return fail(auth.error ?? AUTH_ERR);
+      if (!args.confirmed) return fail("Home ပုံ ပြောင်းရန် security confirmation လိုပါတယ်");
+      const err2fa = await checkAdmin2fa(db, auth.actor.id, args.totp_code);
+      if (err2fa) return fail(err2fa);
+      const v = validateImage(args.image_base64, args.image_mime);
+      if (v.error || !v.bytes) return fail(v.error || "ပုံ မမှန်ပါ");
+      const s = await getSettingsMap(db);
+      const keyField = `home_art_${args.slot}_key`;
+      const urlField = `home_art_${args.slot}`;
+      const oldKey = s[keyField] ?? "";
+      const key = `home-art/${args.slot}-${Date.now()}.${v.ext}`;
+      try {
+        await ctx.blobs.put(key, v.bytes, { contentType: v.mime });
+      } catch {
+        return fail("ပုံ သိမ်းလို့ မရပါ — ပြန်ကြိုးစားပါ");
+      }
+      const url = await blobUrlSafe(ctx, key);
+      await setSetting(db, urlField, url);
+      await setSetting(db, keyField, key);
+      if (oldKey && oldKey !== key) {
+        try { await ctx.blobs.delete(oldKey); } catch { /* best-effort */ }
+      }
+      await logAct(db, auth.actor.name, `Home art updated (slot ${args.slot})`);
+      ctx.invalidateQueries();
+      return { ok: true, error: "", image_url: url };
+    },
+  }),
+
+  deleteHomeArt: defineAction({
+    description: "Staff action: remove uploaded home art, restoring the bundled default image.",
+    request: z.object({
+      actor_player_id: z.number().default(0),
+      session_token: z.string().default(""),
+      slot: z.enum([
+        "header",
+        "tile_challenge",
+        "tile_tournament",
+        "tile_leaderboard",
+        "tile_diamond",
+        "tile_wallet",
+        "tile_team",
+      ]),
+      confirmed: z.boolean().default(false),
+      totp_code: z.string().default(""),
+    }),
+    response: z.object({ ok: z.boolean(), error: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const auth = await requireOwnerOrAdmin(db, args.actor_player_id, args.session_token);
+      if (auth.error || !auth.actor) return { ok: false, error: auth.error ?? AUTH_ERR };
+      if (!args.confirmed) return { ok: false, error: "Home ပုံ ဖျက်ရန် security confirmation လိုပါတယ်" };
+      const err2fa = await checkAdmin2fa(db, auth.actor.id, args.totp_code);
+      if (err2fa) return { ok: false, error: err2fa };
+      const s = await getSettingsMap(db);
+      const keyField = `home_art_${args.slot}_key`;
+      const urlField = `home_art_${args.slot}`;
+      const oldKey = s[keyField] ?? "";
+      await setSetting(db, urlField, "");
+      await setSetting(db, keyField, "");
+      if (oldKey) {
+        try { await ctx.blobs.delete(oldKey); } catch { /* best-effort */ }
+      }
+      await logAct(db, auth.actor.name, `Home art removed (slot ${args.slot}) — default restored`);
+      ctx.invalidateQueries();
+      return { ok: true, error: "" };
+    },
+  }),
+
   /* Background music (BGM): an admin-managed playlist (max 10 tracks)
    * that loops quietly in the player app. Tracks are blobs; the
    * playlist itself is the bgm_tracks setting (JSON {key, url, name}).
@@ -8904,7 +9888,8 @@ export const Actions = {
           status: z.string(),
           banner_idx: z.number(),
           champion: z.string(),
-          entries: z.array(z.object({ id: z.number(), entrant_name: z.string(), image_url: z.string() })),
+          entry_fee_coins: z.number(),
+          entries: z.array(z.object({ id: z.number(), entrant_name: z.string(), image_url: z.string(), payment_type: z.string(), paid_amount: z.number() })),
           bracket: z.array(
             z.object({
               id: z.number(),
@@ -8957,7 +9942,8 @@ export const Actions = {
           status: t.status,
           banner_idx: t.bannerIdx,
           champion: t.champion,
-          entries: await (async () => { const arr = []; for (const e of entries) arr.push({ id: e.id, entrant_name: e.entrantName, image_url: await entrantImage(e.entrantName, e.playerId ?? null) }); return arr; })(),
+          entry_fee_coins: t.entryFeeCoins ?? 0,
+          entries: await (async () => { const arr = []; for (const e of entries) arr.push({ id: e.id, entrant_name: e.entrantName, image_url: await entrantImage(e.entrantName, e.playerId ?? null), payment_type: e.paymentType ?? "free", paid_amount: e.paidAmount ?? 0 }); return arr; })(),
           bracket: await (async () => { const arr = []; for (const b of bracket) arr.push({ id: b.id, round: b.round, label_a: b.labelA, label_b: b.labelB, winner: b.winner, image_a_url: await entrantImage(b.labelA, null), image_b_url: await entrantImage(b.labelB, null), winner_image_url: b.winner ? await entrantImage(b.winner, null) : "" }); return arr; })(),
         });
       }
@@ -8978,6 +9964,9 @@ export const Actions = {
       entry_type: z.enum(["solo", "team"]),
       starts_at: z.string(),
       banner_idx: z.number().int().min(0).max(2).default(0),
+      // Feature batch: entry fee in coins (0 = free — the historical
+      // behaviour). registerTournament charges it in coins or Points.
+      entry_fee_coins: z.number().int().min(0).max(1000000).default(0),
     }),
     response: z.object({ ok: z.boolean(), error: z.string() }),
     async handler(ctx, args) {
@@ -8995,12 +9984,13 @@ export const Actions = {
         entryType: args.entry_type,
         startsAt: starts,
         bannerIdx: args.banner_idx,
+        entryFeeCoins: Math.max(0, Math.floor(args.entry_fee_coins) || 0),
       });
       await notify(db, {
         playerId: null,
         type: "tournament",
         title: "Tournament အသစ် 🏆",
-        body: `${args.name} — ဆုကြေး ${args.prize} coins။ စာရင်းသွင်းနိုင်ပါပြီ။`,
+        body: `${args.name} — ဆုကြေး ${args.prize} coins။${args.entry_fee_coins > 0 ? ` ဝင်ကြေး ${args.entry_fee_coins} coin (Point နဲ့လည်း ရပါတယ်)။` : ""} စာရင်းသွင်းနိုင်ပါပြီ။`,
       });
       await logAct(db, auth.actor.name, `Tournament created: ${args.name}`);
       ctx.invalidateQueries();
@@ -9009,18 +9999,21 @@ export const Actions = {
   }),
 
   registerTournament: defineAction({
-    description: "Register the signed-in player (or their team) for a tournament.",
+    description: "Register the signed-in player (or their team) for a tournament; charges the entry fee in coins or Points when the tournament has one.",
     request: z.object({
       tournament_id: z.number(),
       player_id: z.number().nullable().default(null),
       session_token: z.string().default(""),
       entrant_name: z.string().min(1).max(60),
+      // Feature batch: how to pay the entry fee when it is > 0.
+      payment: z.enum(["coins", "points"]).default("coins"),
     }),
     response: z.object({ ok: z.boolean(), error: z.string() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
+      let meT: PlayerRow | null = null;
       if (args.player_id) {
-        const meT = await playerBySession(db, args.player_id, args.session_token);
+        meT = await playerBySession(db, args.player_id, args.session_token);
         if (!meT) return { ok: false, error: AUTH_ERR };
         const obT = ownerPlayerBlock(meT);
         if (obT) return { ok: false, error: obT };
@@ -9034,10 +10027,88 @@ export const Actions = {
         .limit(1);
       if (!t[0]) return { ok: false, error: "Tournament မတွေ့ပါ" };
       if (t[0].status === "completed") return { ok: false, error: "ပြီးဆုံးသွားပါပြီ" };
+      const fee = Math.max(0, t[0].entryFeeCoins ?? 0);
+      // Feature batch: entry fee. A fee can only be charged to a
+      // signed-in player (the payer is always the session player —
+      // never the entrant name or anyone else). Guarded atomic debit +
+      // insert-or-compensate, mirroring buyDiamonds.
+      let paymentType = "free";
+      if (fee > 0) {
+        if (!meT)
+          return { ok: false, error: "ဝင်ကြေး ရှိတဲ့ ပြိုင်ပွဲမှာ စာရင်းသွင်းရန် အကောင့် ဝင်ထားရပါမယ် (Sign in to pay the entry fee)" };
+        const payPoints = args.payment === "points";
+        if (payPoints) {
+          if (meT.points < fee)
+            return { ok: false, error: `Point မလုံလောက်ပါ — ဝင်ကြေး ⭐ ${fee} Point လိုပါတယ် (လက်ကျန်: ${meT.points} Point)` };
+        } else if (meT.balance < fee) {
+          return { ok: false, error: `Coin မလုံလောက်ပါ — ဝင်ကြေး 🪙 ${fee} coin လိုပါတယ် (လက်ကျန်: ${meT.balance})` };
+        }
+        const dec = payPoints
+          ? await db
+              .update(schema.players)
+              .set({ points: sql`${schema.players.points} - ${fee}` })
+              .where(and(eq(schema.players.id, meT.id), gte(schema.players.points, fee)))
+              .returning({ points: schema.players.points })
+          : await db
+              .update(schema.players)
+              .set({ balance: sql`${schema.players.balance} - ${fee}` })
+              .where(and(eq(schema.players.id, meT.id), gte(schema.players.balance, fee)))
+              .returning({ balance: schema.players.balance });
+        if (dec.length === 0)
+          return { ok: false, error: payPoints ? "Point မလုံလောက်ပါ" : "Coin မလုံလောက်ပါ" };
+        const nb = payPoints
+          ? (dec[0] as { points: number }).points
+          : (dec[0] as { balance: number }).balance;
+        paymentType = payPoints ? "points" : "coins";
+        try {
+          await db.insert(schema.tournamentEntries).values({
+            tournamentId: args.tournament_id,
+            entrantName: args.entrant_name.trim(),
+            playerId: args.player_id,
+            paymentType,
+            paidAmount: fee,
+          });
+        } catch (e) {
+          // Compensate the debit — the entry row must exist iff paid.
+          if (payPoints) {
+            await db
+              .update(schema.players)
+              .set({ points: sql`${schema.players.points} + ${fee}` })
+              .where(eq(schema.players.id, meT.id));
+          } else {
+            await db
+              .update(schema.players)
+              .set({ balance: sql`${schema.players.balance} + ${fee}` })
+              .where(eq(schema.players.id, meT.id));
+          }
+          throw e;
+        }
+        if (payPoints) {
+          await addPointsTxn(db, {
+            playerId: meT.id,
+            type: "tournament_entry",
+            amount: -fee,
+            balanceAfter: nb,
+            note: `Tournament entry — ${t[0].name}`,
+          });
+        } else {
+          await addTxn(db, {
+            playerId: meT.id,
+            type: "tournament_entry",
+            amount: -fee,
+            balanceAfter: nb,
+            note: `Tournament entry — ${t[0].name}`,
+          });
+        }
+        ctx.invalidateQueries();
+        return { ok: true, error: "" };
+      }
       await db.insert(schema.tournamentEntries).values({
         tournamentId: args.tournament_id,
         entrantName: args.entrant_name.trim(),
         playerId: args.player_id,
+        paymentType,
+        paidAmount: 0,
       });
       ctx.invalidateQueries();
       return { ok: true, error: "" };
@@ -10599,6 +11670,14 @@ export const Actions = {
             title: "Admin ဆုံးဖြတ်ချက်",
             body: `Case ${r.caseCode}: ${label}`,
           });
+          // Feature batch: a report "warning" is an ordinary offense —
+          // it also records one strike (the player is notified with
+          // their count by addStrike; the 3rd active strike auto-bans
+          // and forfeits). temp_ban / perm_ban keep their direct
+          // effect and add no strike.
+          if (args.action === "warning") {
+            await addStrike(db, target, "report", `Case ${r.caseCode}`);
+          }
         }
       }
       // Batch 28: settle this match's report hold now that a case on
@@ -11208,6 +12287,11 @@ export const Actions = {
         "withdraw_max_coins_per_day", "topup_min_coins", "topup_max_coins",
         "challenge_min_stake_coins",
         "kpay_phone", "wave_phone", "kpay_name", "wave_name",
+        // Feature batch: cashback + VIP fee rates move money exactly
+        // like the fee keys — same confirmation + TOTP treatment.
+        "cashback_percent", "cashback_winner_share_percent",
+        "vip_pro_matches", "vip_elite_matches",
+        "vip_basic_rate", "vip_pro_rate", "vip_elite_rate",
       ];
       const touchesCritical = Object.keys(args.values).some((k) => critical.includes(k));
       if (touchesCritical && !args.confirmed)
@@ -11313,7 +12397,7 @@ export const Actions = {
       actor_player_id: z.number().default(0),
       session_token: z.string().default(""),
       player_id: z.number(),
-      action: z.enum(["warn", "temp_ban", "perm_ban", "unban", "adjust_coins", "set_role", "flag_suspicious", "clear_suspicious"]),
+      action: z.enum(["warn", "temp_ban", "perm_ban", "unban", "adjust_coins", "set_role", "flag_suspicious", "clear_suspicious", "add_strike"]),
       amount: z.number().int().min(-10000000).max(10000000).default(0),
       role: z.string().default("player"),
       confirmed: z.boolean().default(false),
@@ -11330,7 +12414,7 @@ export const Actions = {
       const ownerOnly = args.action === "set_role";
       const auth = ownerOnly
         ? await requireOwner(db, args.actor_player_id, args.session_token)
-        : args.action === "perm_ban" || args.action === "adjust_coins"
+        : args.action === "perm_ban" || args.action === "adjust_coins" || args.action === "add_strike"
           ? await requireOwnerOrAdmin(db, args.actor_player_id, args.session_token)
           : await requireRole(db, args.actor_player_id, args.session_token, ["owner", "admin", "moderator"]);
       if (auth.error || !auth.actor) return { ok: false, error: auth.error ?? AUTH_ERR };
@@ -11347,11 +12431,11 @@ export const Actions = {
       if (isFixedAdminEmail(p.email) && args.action !== "clear_suspicious")
         return { ok: false, error: "Fixed Owner အကောင့်ကို ပြင်/ ban လို့ မရပါ" };
       if (
-        (args.action === "perm_ban" || args.action === "adjust_coins" || args.action === "set_role") &&
+        (args.action === "perm_ban" || args.action === "adjust_coins" || args.action === "set_role" || args.action === "add_strike") &&
         !args.confirmed
       )
         return { ok: false, error: "Security confirmation လိုပါတယ်" };
-      if (args.action === "perm_ban" || args.action === "adjust_coins" || args.action === "set_role") {
+      if (args.action === "perm_ban" || args.action === "adjust_coins" || args.action === "set_role" || args.action === "add_strike") {
         const err2fa = await checkAdmin2fa(db, auth.actor.id, args.totp_code);
         if (err2fa) return { ok: false, error: err2fa };
       }
@@ -11381,6 +12465,13 @@ export const Actions = {
           ? (args.role as "player" | "owner" | "admin" | "moderator" | "support")
           : "player";
         await db.update(schema.players).set({ role }).where(eq(schema.players.id, p.id));
+      } else if (args.action === "add_strike") {
+        // Feature batch: record one strike from the admin player
+        // profile. addStrike notifies the player ("ပစ်ဒဏ် N/3") and,
+        // at the 3rd active strike, perm-bans + forfeits the balance
+        // with a ledger record. The fixed-Owner target was already
+        // rejected above; addStrike double-guards it.
+        await addStrike(db, p, "admin", `Manual strike by ${actorName}`);
       } else if (args.action === "flag_suspicious") {
         await db
           .update(schema.players)

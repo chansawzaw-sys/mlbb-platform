@@ -36,6 +36,12 @@ export const players = sqliteTable("players", {
    *  resolvePairHold (release back to balance, or transfer to the
    *  first upheld case's reporter). Held coins are never spendable. */
   heldCoins: integer("held_coins").notNull().default(0),
+  /** Feature batch (2026-11-30): Cashback Points balance. Earned as a
+   *  share of the platform fee on settled matches; spendable 1:1 with
+   *  coins on diamond packages and tournament entry fees ONLY — never
+   *  withdrawable, transferable, or convertible back to coins. Every
+   *  movement is mirrored in points_transactions. */
+  points: integer("points").notNull().default(0),
   wins: integer("wins").notNull().default(0),
   losses: integer("losses").notNull().default(0),
   winStreak: integer("win_streak").notNull().default(0),
@@ -116,6 +122,11 @@ export const matches = sqliteTable("matches", {
   stake: integer("stake").notNull(),
   feeAmount: integer("fee_amount").notNull().default(0),
   feeLabel: text("fee_label").notNull().default(""),
+  /** Feature batch (2026-11-30): per-player VIP fee breakdown stamped
+   *  at accept time — JSON [{player_id, stake, rate, fee}] so Admin can
+   *  audit exactly how the match's total fee was composed. "" on
+   *  matches stamped before this batch (and on fixed-fee matches). */
+  feeBreakdown: text("fee_breakdown").notNull().default(""),
   status: text("status", {
     enum: [
       "ready_check",
@@ -224,6 +235,50 @@ export const transactions = sqliteTable("transactions", {
   createdAt: ts("created_at"),
 });
 
+/** Feature batch (2026-11-30): the Cashback Points ledger — mirrors
+ *  `transactions` (coin ledger) so every point movement is auditable:
+ *  cashback credits at settlement, diamond / tournament spends, admin
+ *  adjustments. amount is signed; balanceAfter is the points balance. */
+export const pointsTransactions = sqliteTable("points_transactions", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  code: text("code").notNull(),
+  playerId: integer("player_id"),
+  type: text("type").notNull(),
+  amount: integer("amount").notNull(),
+  balanceAfter: integer("balance_after"),
+  note: text("note").notNull().default(""),
+  matchId: integer("match_id"),
+  createdAt: ts("created_at"),
+});
+
+/** Feature batch (2026-11-30): one row per strike. A strike is ACTIVE
+ *  while expiresAt > now; expiry spacing (each new strike expires 15
+ *  days after the latest still-active strike's expiry) makes exactly
+ *  one strike decay per 15 days, oldest first. 3 active strikes =
+ *  automatic permanent ban + balance forfeiture. */
+export const playerStrikes = sqliteTable("player_strikes", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  playerId: integer("player_id").notNull(),
+  source: text("source").notNull().default(""),
+  note: text("note").notNull().default(""),
+  createdAt: ts("created_at"),
+  expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull(),
+});
+
+/** Feature batch (2026-11-30): a dispute filed from the match-room
+ *  result flow. evidenceKeys is a JSON array of blob keys (1–10
+ *  screenshots, each validated by validateImage). Normal results keep
+ *  the single matches.aEvidence/bEvidence columns; this table is only
+ *  for result-flow dispute filings. */
+export const matchDisputes = sqliteTable("match_disputes", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  matchId: integer("match_id").notNull(),
+  filerId: integer("filer_id").notNull(),
+  side: text("side").notNull().default(""),
+  evidenceKeys: text("evidence_keys").notNull().default("[]"),
+  createdAt: ts("created_at"),
+});
+
 export const notifications = sqliteTable("notifications", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   playerId: integer("player_id"),
@@ -268,6 +323,10 @@ export const tournaments = sqliteTable("tournaments", {
     .notNull()
     .default("registration"),
   bannerIdx: integer("banner_idx").notNull().default(0),
+  /** Feature batch (2026-11-30): entry fee in coins (0 = free, the
+   *  historical behaviour). registerTournament charges it in coins or
+   *  Points (1 Point = 1 coin) when > 0. */
+  entryFeeCoins: integer("entry_fee_coins").notNull().default(0),
   champion: text("champion").notNull().default(""),
   createdAt: ts("created_at"),
 });
@@ -277,6 +336,10 @@ export const tournamentEntries = sqliteTable("tournament_entries", {
   tournamentId: integer("tournament_id").notNull(),
   entrantName: text("entrant_name").notNull(),
   playerId: integer("player_id"),
+  /** Feature batch (2026-11-30): how this entry was paid — "free"
+   *  (fee 0), "coins" or "points" — and the amount charged, for audit. */
+  paymentType: text("payment_type").notNull().default("free"),
+  paidAmount: integer("paid_amount").notNull().default(0),
   createdAt: ts("created_at"),
 });
 
@@ -494,6 +557,10 @@ export const diamondOrders = sqliteTable("diamond_orders", {
     .notNull()
     .default("pending"),
   txnCode: text("txn_code").notNull().default(""),
+  /** Feature batch (2026-11-30): how the order was paid — "coins"
+   *  (historical) or "points". Rejection / 24h-expiry refunds return
+   *  the SAME currency that was charged. */
+  paymentType: text("payment_type").notNull().default("coins"),
   rejectReason: text("reject_reason").notNull().default(""),
   decidedBy: text("decided_by").notNull().default(""),
   createdAt: ts("created_at"),

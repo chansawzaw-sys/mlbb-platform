@@ -15,6 +15,12 @@
 #      host port 8080 -> container port 3000 (app PORT; DATA_DIR=/data is
 #      already set by the Dockerfile ENV, so it is not repeated here).
 #   8. Polls http://localhost:8080/health for up to ~60s and prints it.
+#   9. Starts a coturn TURN relay for match-room voice (WebRTC between two
+#      phones on mobile data needs TURN — STUN alone cannot cross carrier
+#      NAT). Its credential is generated once into /srv/mlbb/turn/turn.env
+#      (host-only, never in the repo) and seeded into the app settings
+#      (turn_url / turn_username / turn_credential) only when the owner has
+#      not already configured a TURN service in Admin.
 #
 # Deliberately NOT done here: no domain/HTTPS/reverse proxy (domain attach
 # comes later), no app source edits, no secrets printed.
@@ -134,6 +140,76 @@ if [ "$healthy" -ne 1 ]; then
   echo "ERROR: /health did not return ok within ~60s."
   exit 1
 fi
+
+# --- 9. TURN relay (coturn) for match-room voice --------------------------------
+echo "=== TURN relay (coturn) ==="
+TURN_DIR='/srv/mlbb/turn'
+TURN_ENV="$TURN_DIR/turn.env"
+TURN_CONF="$TURN_DIR/turnserver.conf"
+TURN_DOMAIN='fightforlegendary.com'
+TURN_PORT='3478'
+TURN_MIN_PORT='49152'
+TURN_MAX_PORT='49200'
+mkdir -p "$TURN_DIR"
+if [ ! -f "$TURN_ENV" ]; then
+  TURN_USER='fflvoice'
+  TURN_PASS="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+  printf 'TURN_USER=%s\nTURN_PASS=%s\n' "$TURN_USER" "$TURN_PASS" > "$TURN_ENV"
+  chmod 600 "$TURN_ENV"
+  echo "Generated TURN credential in $TURN_ENV"
+fi
+. "$TURN_ENV"
+PUBLIC_IP="$(curl -fsS https://api.ipify.org 2>/dev/null || hostname -I | awk '{print $1}')"
+cat > "$TURN_CONF" <<EOF
+listening-port=$TURN_PORT
+min-port=$TURN_MIN_PORT
+max-port=$TURN_MAX_PORT
+external-ip=$PUBLIC_IP
+realm=$TURN_DOMAIN
+server-name=$TURN_DOMAIN
+lt-cred-mech
+user=$TURN_USER:$TURN_PASS
+no-cli
+no-multicast-peers
+denied-peer-ip=10.0.0.0-10.255.255.255
+denied-peer-ip=172.16.0.0-172.31.255.255
+denied-peer-ip=192.168.0.0-192.168.255.255
+EOF
+chmod 600 "$TURN_CONF"
+ufw allow "${TURN_PORT}/tcp" || true
+ufw allow "${TURN_PORT}/udp" || true
+ufw allow "${TURN_MIN_PORT}:${TURN_MAX_PORT}/udp" || true
+docker pull coturn/coturn:latest
+if docker ps -a --format '{{.Names}}' | grep -qx 'coturn'; then
+  docker rm -f coturn
+fi
+docker run -d \
+  --name coturn \
+  --restart unless-stopped \
+  --network host \
+  -v "$TURN_CONF":/etc/coturn/turnserver.conf:ro \
+  coturn/coturn:latest \
+  -c /etc/coturn/turnserver.conf
+sleep 2
+docker ps --filter name=coturn --format 'coturn: {{.Status}}'
+# Seed the app settings only when no TURN is configured yet — an owner-set
+# external TURN service in Admin always wins and is never overwritten. The
+# app hands this ICE config only to the two players inside a match room,
+# through the authenticated getMatch call.
+apt-get install -y sqlite3 >/dev/null 2>&1 || true
+APP_DB="$DATA_DIR_HOST/app.db"
+if [ -f "$APP_DB" ] && command -v sqlite3 >/dev/null 2>&1; then
+  CUR_TURN="$(sqlite3 "$APP_DB" "SELECT value FROM settings WHERE key='turn_url';" 2>/dev/null || echo '')"
+  if [ -z "$CUR_TURN" ]; then
+    sqlite3 "$APP_DB" "INSERT INTO settings(key,value) VALUES('turn_url','turn:${TURN_DOMAIN}:${TURN_PORT}') ON CONFLICT(key) DO UPDATE SET value=excluded.value;"
+    sqlite3 "$APP_DB" "INSERT INTO settings(key,value) VALUES('turn_username','$TURN_USER') ON CONFLICT(key) DO UPDATE SET value=excluded.value;"
+    sqlite3 "$APP_DB" "INSERT INTO settings(key,value) VALUES('turn_credential','$TURN_PASS') ON CONFLICT(key) DO UPDATE SET value=excluded.value;"
+    echo "Seeded app TURN settings (turn:${TURN_DOMAIN}:${TURN_PORT})."
+  else
+    echo "App TURN already configured — settings left untouched."
+  fi
+fi
+echo "TURN_DONE"
 
 trap - ERR
 echo "BOOTSTRAP_DONE"
