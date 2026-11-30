@@ -3,7 +3,7 @@
 #
 # Target: Ubuntu 24.04, root shell. Run from the repo clone on the VPS:
 #
-#   bash /opt/mlbb-platform/standalone/shop-automation/deploy/bootstrap.sh
+#   bash /opt/mlbb-platform/shop-automation/deploy/bootstrap.sh
 #
 # Idempotent — safe to re-run: it refreshes the code in /opt/shopbot and
 # restarts the service, but NEVER overwrites an existing /opt/shopbot/.env
@@ -47,7 +47,7 @@ if [ ! -f "$APP_DIR/.env" ]; then
 fi
 chmod 600 "$APP_DIR/.env"
 
-# 5. systemd unit (app listens on 127.0.0.1:8612).
+# 5. systemd unit (app listens on 0.0.0.0:8612).
 cat > "/etc/systemd/system/${SERVICE_NAME}.service" <<EOF
 [Unit]
 Description=ShopBot (Project 3 — shop automation service)

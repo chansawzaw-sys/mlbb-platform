@@ -1868,4 +1868,4 @@ def admin_user_toggle(uid):
 
 
 if __name__ == "__main__":
-    app.run(host=os.environ.get("SHOPBOT_HOST", "127.0.0.1"), port=PORT)
+    app.run(host=os.environ.get("SHOPBOT_HOST", "0.0.0.0"), port=PORT)
