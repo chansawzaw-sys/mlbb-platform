@@ -56,6 +56,12 @@ set -euo pipefail
 REPO="${APPLY_UPDATE_REPO:-/opt/mlbb-platform}"
 APP="${APPLY_UPDATE_APP:-/opt/video-translator}"
 AUTH_FILE="${APPLY_UPDATE_AUTH_FILE:-/root/translator-auth.txt}"
+# Build 286: the last commit SUCCESSFULLY applied to $APP. The
+# update decision compares HEAD against this marker, not against
+# the pull delta (see the note at the pull below). Written only
+# after the bootstrap succeeds; survives the cp -r sync because
+# cp merges into $APP and never deletes files.
+APPLIED_MARKER="$APP/.applied-sha"
 AUTO=0
 if [ "${1:-}" = "--auto" ]; then
   AUTO=1
@@ -136,9 +142,29 @@ fi
 cd "$REPO"
 BEFORE="$(git rev-parse HEAD)"
 git pull
-AFTER="$(git rev-parse HEAD)"
-if [ "$BEFORE" = "$AFTER" ]; then
-  echo "Already up to date ($AFTER)."
+TARGET="$(git rev-parse HEAD)"
+# Build 286 — marker-based detection. The old rule ("apply iff
+# this run's pull moved HEAD") stranded updates: $REPO is shared
+# with the FFL platform's bootstrap, whose own git pull can
+# advance HEAD past a pending translator update while this
+# script's job gate above is deferring (a job was running) —
+# after which BEFORE==AFTER on every tick, "Already up to date"
+# printed forever, and the update was never applied (build 285,
+# live 2026-11-30). A post-pull failure (compile/bootstrap)
+# stranded an update the same way. Now: apply iff the last
+# SUCCESSFULLY applied commit (the marker) differs from HEAD,
+# and write the marker only after the bootstrap succeeds, so
+# any failure is retried on the next tick. Transition: with no
+# marker yet, fall back to the pre-pull HEAD (the old behaviour
+# for one run); the marker regime starts at the first apply
+# under this script.
+if [ -f "$APPLIED_MARKER" ]; then
+  LAST_APPLIED="$(cat "$APPLIED_MARKER")"
+else
+  LAST_APPLIED="$BEFORE"
+fi
+if [ "$LAST_APPLIED" = "$TARGET" ]; then
+  echo "Already up to date ($TARGET)."
   # Build 190: an Admin card save (Telegram API credentials, VPN
   # node) must take effect WITHOUT waiting for a code deploy —
   # before this, the no-change exit below skipped the bootstrap
@@ -153,7 +179,7 @@ if [ "$BEFORE" = "$AFTER" ]; then
   log_tick "tick ok (no change)"
   exit 0
 fi
-echo "Updating $BEFORE -> $AFTER"
+echo "Updating $LAST_APPLIED -> $TARGET"
 
 # Safety gate: never sync Python that does not compile.
 if ! python3 -m py_compile translator-app/app.py translator-app/pipeline/*.py; then
@@ -176,5 +202,9 @@ if [ "$AUTO" -eq 0 ]; then
 fi
 
 timeout --kill-after=10 600 bash "$APP/deploy/translator-bootstrap.sh" || { echo "BOOTSTRAP FAILED OR TIMED OUT"; log_tick "FAILED (bootstrap)"; exit 1; }
-log_tick "updated -> $AFTER"
+# Build 286: record the applied commit ONLY now that the sync
+# and the bootstrap have both succeeded — on any failure above
+# the marker stays behind HEAD and the next tick retries.
+printf '%s\n' "$TARGET" > "$APPLIED_MARKER"
+log_tick "updated -> $TARGET"
 echo "APPLY_UPDATE_DONE"

@@ -60,7 +60,11 @@ app = Flask(__name__, static_folder=None)
 # same string — proof193 asserts they are equal — and the page
 # polls /api/version so a device still showing an older shell
 # reloads itself once instead of sitting on a stale build.
-BUILD_TAG = "build 285"
+# Build 286: deploy-only fix — apply-update.sh decides updates
+# from an applied-sha marker instead of the git-pull delta (a
+# shared-clone pull had stranded an update); this bump carries
+# the build-285 LegendDub rebrand live.
+BUILD_TAG = "build 286"
 JOBS = {}  # id -> dict (also persisted to jobs/<id>/job.json)
 
 STEP_LABELS = {
