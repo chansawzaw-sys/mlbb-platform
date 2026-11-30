@@ -668,6 +668,40 @@
     :root:not([data-theme="light"]) button:active {
       transform: none; }
   }
+
+  /* ---------- BUILD 288 — contrast correction ----------
+     The gold-primary rule above recolours EVERY <button>
+     dark (#241A04). Controls whose own rules re-declare
+     only their background (or nothing) kept that dark text
+     on navy surfaces — the unselected option chips on the
+     job-setup screen were nearly invisible, and the tab /
+     role / sidebar controls below silently went gold.
+     Dark text lives ONLY on gold now: every control that
+     sits on a navy/dark surface re-asserts the light text
+     (and, where the gold fill had leaked in, the dark
+     surface) its base rule intended. The two selected
+     states that a base-class correction could wash out
+     (.vlib-tab.on / .vlib-role.on) re-assert their gold
+     at higher specificity — same colours they render
+     with today, so no selected state changes. */
+  :root:not([data-theme="light"]) .chip { color: var(--text2); }
+  :root:not([data-theme="light"]) .tb-toggle { color: var(--text); }
+  :root:not([data-theme="light"]) .sb-item {
+    background: transparent; color: var(--text2); }
+  :root:not([data-theme="light"]) .vlib-tab {
+    background: transparent; color: var(--muted); }
+  :root:not([data-theme="light"]) .vlib-tab.on {
+    background: var(--tabon); color: var(--tabon-text); }
+  :root:not([data-theme="light"]) .vlib-role {
+    background: var(--field); color: var(--text); }
+  :root:not([data-theme="light"]) .vlib-role.on {
+    background: var(--tabon); color: var(--tabon-text); }
+  :root:not([data-theme="light"]) .vlib-play {
+    background: var(--hover); color: var(--text); }
+  :root:not([data-theme="light"]) .vlib-fav { color: var(--text); }
+  :root:not([data-theme="light"]) .clone-del { color: var(--err); }
+  :root:not([data-theme="light"]) .src-clear { color: var(--err); }
+  :root:not([data-theme="light"]) #ttsHistBtn { color: var(--text); }
 </style>
 </head>
 <body>
@@ -7983,6 +8017,6 @@ if ("serviceWorker" in navigator) {
 })();
 </script>
 <p class="brand-foot">LegendDub</p>
-<p class="hint" id="buildTag" data-build="build 287" style="display:none"></p>
+<p class="hint" id="buildTag" data-build="build 288" style="display:none"></p>
 </body>
 </html>

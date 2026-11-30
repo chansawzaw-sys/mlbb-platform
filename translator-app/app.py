@@ -68,7 +68,12 @@ app = Flask(__name__, static_folder=None)
 # (a second <style> block in static/index.html) plus a CSS-only
 # button hierarchy/placement pass. Visual layer only: no
 # behaviour, string or handler changes.
-BUILD_TAG = "build 287"
+# Build 288: skin contrast fix — the 287 gold-primary rule
+# recoloured every <button> dark, leaving unselected chips
+# and other navy-surface controls with dark text on navy;
+# corrective rules inside the same skin block restore light
+# text on dark surfaces (dark text only on gold now).
+BUILD_TAG = "build 288"
 JOBS = {}  # id -> dict (also persisted to jobs/<id>/job.json)
 
 STEP_LABELS = {
