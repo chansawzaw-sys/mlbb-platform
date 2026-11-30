@@ -72,4 +72,11 @@ systemctl restart "$SERVICE_NAME"
 sleep 1
 systemctl is-active "$SERVICE_NAME"
 
+# 6. Firewall — the host INPUT chain is default-drop with per-port allows;
+#    open the app port (idempotent). Runtime rule: re-running this bootstrap
+#    after a reboot restores it.
+if ! iptables -C INPUT -p tcp --dport 8612 -j ACCEPT 2>/dev/null; then
+  iptables -I INPUT -p tcp --dport 8612 -j ACCEPT
+fi
+
 echo "SHOPBOT_DONE"
