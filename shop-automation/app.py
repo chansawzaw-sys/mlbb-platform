@@ -325,6 +325,11 @@ def _csrf_set_cookie(resp):
     return resp
 
 
+@app.errorhandler(400)
+def bad_request(e):
+    return render("error", title="မှားယွင်းချက်"), 400
+
+
 def csrf_token():
     return request.cookies.get("sb_csrf") or getattr(g, "set_csrf", "")
 
@@ -1094,6 +1099,12 @@ TEMPLATES = {
 {% endif %}
 </div>{% endblock %}""",
 
+"error": """{% extends "base" %}{% block body %}
+<div class="card"><h1>တစ်ခုခု မှားနေပါတယ်</h1>
+<p>တောင်းဆိုချက် မပြည့်စုံပါ။ နောက်သို့ ပြန်သွားပြီး ဖြည့်သွင်းထားသည်များ စစ်ဆေးကာ ပြန်ကြိုးစားပါ။</p>
+<p><a href="/">ပင်မ စာမျက်နှာ သို့ ပြန်သွားမယ်</a></p>
+</div>{% endblock %}""",
+
 "login": """{% extends "base" %}{% block body %}
 <div class="card"><h1>အကောင့် ဝင်ရန်</h1>
 <form method="post">{{ csrf_field()|safe }}
@@ -1761,7 +1772,9 @@ def admin_panel():
     return render("admin", title="စီမံခန့်ခွဲမှု", shops=shops,
                   pending=pending, all_orders=all_orders,
                   bot_token_set=bool(TG_TOKEN),
-                  bot_username=TG_BOT_USERNAME)
+                  bot_username=TG_BOT_USERNAME,
+                  err=request.args.get("err") or None,
+                  msg=request.args.get("msg") or None)
 
 
 @app.route("/admin/bot-settings", methods=["GET", "POST"])
@@ -1799,21 +1812,29 @@ def admin_create_shop():
     shop_name = request.form.get("shop_name", "").strip()
     sub_expiry = request.form.get("sub_expiry", "").strip() or None
     if sub_expiry and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", sub_expiry):
-        abort(400)
+        return redirect(url_for(
+            "admin_panel",
+            err="သက်တမ်း ရက် ပုံစံ မှားနေပါတယ် (YYYY-MM-DD ဖြင့် ရေးပါ)။"))
     if not username or not shop_name:
-        abort(400)
+        return redirect(url_for(
+            "admin_panel",
+            err="Username နှင့် ဆိုင် အမည် ဖြည့်ရန် လိုပါတယ်။"))
     user = conn.execute("SELECT * FROM users WHERE username_lc=?",
                         (username.lower(),)).fetchone()
     if user:
         has_shop = conn.execute("SELECT 1 FROM shops WHERE user_id=?",
                                 (user["id"],)).fetchone()
         if has_shop:
-            abort(400)
+            return redirect(url_for(
+                "admin_panel",
+                err="ထို အကောင့်မှာ ဆိုင် ရှိပြီးသား ဖြစ်နေပါတယ်။"))
         conn.execute("UPDATE users SET active=1 WHERE id=?", (user["id"],))
         user_id = user["id"]
     else:
         if len(password) < 6:
-            abort(400)
+            return redirect(url_for(
+                "admin_panel",
+                err="စကားဝှက် အနည်းဆုံး ၆ လုံး လိုပါတယ်။"))
         cur = conn.execute(
             "INSERT INTO users (username, username_lc, pass_hash, role,"
             " active, created_at) VALUES (?,?,?,'shop',1,?)",
@@ -1825,7 +1846,7 @@ def admin_create_shop():
         " VALUES (?,?,?,?,?)",
         (user_id, gen_shopcode(conn), shop_name[:200], sub_expiry, now()))
     conn.commit()
-    return redirect(url_for("admin_panel"))
+    return redirect(url_for("admin_panel", msg="ဆိုင် ဖွင့်ပြီးပါပြီ။"))
 
 
 @app.route("/admin/shops/<int:sid>/toggle", methods=["POST"])
@@ -1842,7 +1863,9 @@ def admin_shop_toggle(sid):
 def admin_shop_expiry(sid):
     sub_expiry = request.form.get("sub_expiry", "").strip() or None
     if sub_expiry and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", sub_expiry):
-        abort(400)
+        return redirect(url_for(
+            "admin_panel",
+            err="သက်တမ်း ရက် ပုံစံ မှားနေပါတယ် (YYYY-MM-DD ဖြင့် ရေးပါ)။"))
     conn = db()
     conn.execute("UPDATE shops SET sub_expiry=? WHERE id=?",
                  (sub_expiry, sid))
