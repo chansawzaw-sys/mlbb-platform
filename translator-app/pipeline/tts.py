@@ -138,6 +138,33 @@ def synthesize_sample(text, style_key, out_path):
                             rate=style["rate"], pitch=style["pitch"]))
 
 
+def synthesize_text(text, style_key, out_path):
+    """One-shot synthesis of arbitrary text in a built-in style
+    (build 292: the LegendEdit voice endpoint). Edge-tts first
+    (60 s cap, like the per-segment edge path), then the classic
+    -> gTTS fallback ladder from _fallback_for_segment. Returns
+    the provider label. Raises RuntimeError when every provider
+    fails — the caller turns that into the polite Burmese error."""
+    style = resolve_style(style_key)
+    out = Path(out_path)
+    try:
+        asyncio.run(asyncio.wait_for(
+            _edge_synth(text, style["voice"], out,
+                        rate=style["rate"], pitch=style["pitch"]),
+            timeout=60))
+        if out.exists() and out.stat().st_size > 0:
+            return "edge-tts:" + style["voice"]
+    except Exception:
+        try:
+            out.unlink(missing_ok=True)
+        except Exception:
+            pass
+    provider = _fallback_for_segment(text, out)
+    if provider:
+        return provider
+    raise RuntimeError("all TTS providers failed")
+
+
 def _clamp(value, lo, hi):
     try:
         return max(lo, min(hi, int(value)))

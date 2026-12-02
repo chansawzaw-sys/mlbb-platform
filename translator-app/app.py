@@ -73,7 +73,7 @@ app = Flask(__name__, static_folder=None)
 # and other navy-surface controls with dark text on navy;
 # corrective rules inside the same skin block restore light
 # text on dark surfaces (dark text only on gold now).
-BUILD_TAG = "build 291"
+BUILD_TAG = "build 292"
 JOBS = {}  # id -> dict (also persisted to jobs/<id>/job.json)
 
 STEP_LABELS = {
@@ -3619,6 +3619,299 @@ def api_version():
     return resp
 
 
+# ---- Build 292: LegendEdit link (/api/le/*) -------------------------
+# No-login, no-credit endpoints for the LegendEdit static page
+# (same host, https://85-155-149-58.sslip.io/studio/). The owner
+# sells LegendEdit with auto-captions + AI voice INCLUDED in the
+# price, so buyers never log in and nothing is charged — the cost
+# lands on the owner's own API usage. Abuse protection is
+# therefore the whole gate: a same-origin check plus per-IP
+# budgets kept in a small JSON state file (survives restarts;
+# no DB table, no account, no ledger entry). Nothing here touches
+# /api/jobs, the bot, the admin panel, or existing auth/billing.
+#
+# Budgets (minutes are fractional: seconds / 60):
+#   transcribe per IP: 30 min/day, 10 min/hour, 3 calls/min
+#   transcribe global (all IPs): 240 min/day — half the Groq
+#     free tier (28,800 audio-sec/day = 480 min/day), so at
+#     least the other half stays for LegendDub's own jobs.
+#   tts per IP: 20 spoken-min/day, 5 calls/min
+#   tts global (all IPs): 300 spoken-min/day
+# Groq's free tier is SHARED with the translator's own
+# transcription (same model, whisper-large-v3) and there is no
+# shared meter — these caps only bound what LegendEdit can take.
+# If the tier is exhausted anyway, transcribe fails loudly here
+# (no local-whisper fallback on this path, by design) while
+# LegendDub's own jobs keep their build-259 local fallback.
+
+_LE_STATE_PATH = ROOT / ".le_limits.json"
+_LE_STATE_LOCK = threading.Lock()
+_LE_TR_DAY_MIN = 30.0
+_LE_TR_HOUR_MIN = 10.0
+_LE_TR_CALLS_MIN = 3
+_LE_TR_GLOBAL_DAY_MIN = 240.0
+_LE_TTS_DAY_MIN = 20.0
+_LE_TTS_CALLS_MIN = 5
+_LE_TTS_GLOBAL_DAY_MIN = 300.0
+_LE_MAX_UPLOAD_BYTES = 500 * 1024 * 1024  # transcribe upload backstop
+_LE_TTS_MAX_CHARS = 5000
+_LE_TTS_EST_CHARS_PER_MIN = 700.0  # conservative speech-rate estimate
+# Video exts mirror UPLOAD_EXTS; audio exts are extra (a voice
+# memo / mp3 can be captioned too).
+_LE_UPLOAD_EXTS = (".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v",
+                   ".mp3", ".wav", ".m4a", ".ogg", ".flac")
+
+
+def _le_allowed_hosts():
+    """Public hosts the /api/le/* endpoints accept an Origin /
+    Referer from (env LE_ALLOWED_ORIGINS, comma-separated)."""
+    raw = _env_value("LE_ALLOWED_ORIGINS") or "85-155-149-58.sslip.io"
+    return {h.strip().lower() for h in raw.split(",") if h.strip()}
+
+
+def _le_same_origin():
+    """True for loopback-internal calls (no proxy in front) and
+    for requests whose Origin/Referer host is the app's own
+    public host. A proxied request with neither header is NOT
+    same-origin — a real browser always sends one on a POST."""
+    if _is_loopback_internal():
+        return True
+    import urllib.parse
+    origin = (request.headers.get("Origin")
+              or request.headers.get("Referer") or "")
+    if not origin:
+        return False
+    host = (urllib.parse.urlparse(origin).hostname or "").lower()
+    return host in _le_allowed_hosts()
+
+
+def _le_state_load():
+    try:
+        raw = json.loads(_LE_STATE_PATH.read_text(encoding="utf-8"))
+        if isinstance(raw, dict) and isinstance(raw.get("ips"), dict):
+            return raw
+    except Exception:
+        pass
+    return {"ips": {}, "global": {"tr": [], "tts": []}}
+
+
+def _le_state_save(state):
+    try:
+        tmp = _LE_STATE_PATH.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(state), encoding="utf-8")
+        tmp.replace(_LE_STATE_PATH)
+    except Exception as e:
+        print(f"[le] limits state save failed: {e}", flush=True)
+
+
+def _le_prune(events, now, window_s=86400.0):
+    return [e for e in events if now - e[0] < window_s]
+
+
+def _le_window_sum(events, now, window_s):
+    return sum(m for ts, m in events if now - ts < window_s)
+
+
+def _le_window_count(events, now, window_s):
+    return sum(1 for ts, m in events if now - ts < window_s)
+
+
+def _le_retry_after(events, now, window_s=86400.0):
+    if not events:
+        return 0
+    oldest = min(ts for ts, _ in events)
+    return max(1, int(oldest + window_s - now) + 1)
+
+
+_LE_DAY_MSG = ("ဒီနေ့ အတွက် သုံးခွင့် ပြည့်သွားပါပြီ — "
+               "မနက်ဖြန် ပြန်စမ်းပါ")
+_LE_HOUR_MSG = ("တစ်နာရီအတွင်း သုံးခွင့် ပြည့်သွားပါပြီ — "
+                "ခဏနေမှ ပြန်စမ်းပါ")
+_LE_SOON_MSG = "ခဏလေး စောင့်ပြီး ပြန်စမ်းပါ"
+
+
+def _le_check(ip, kind, minutes):
+    """(ok, retry_after_s, burmese_msg) for one call costing
+    `minutes` of `kind` ('tr' or 'tts'). Checks the per-IP
+    day/hour/call budgets and the global day budget. Records
+    nothing — the caller records only on success."""
+    now = time.time()
+    if kind == "tr":
+        day_cap, hour_cap, calls_cap, glob_cap = (
+            _LE_TR_DAY_MIN, _LE_TR_HOUR_MIN, _LE_TR_CALLS_MIN,
+            _LE_TR_GLOBAL_DAY_MIN)
+    else:
+        day_cap, hour_cap, calls_cap, glob_cap = (
+            _LE_TTS_DAY_MIN, None, _LE_TTS_CALLS_MIN,
+            _LE_TTS_GLOBAL_DAY_MIN)
+    with _LE_STATE_LOCK:
+        state = _le_state_load()
+        ips = state.setdefault("ips", {})
+        rec = ips.setdefault(ip, {"tr": [], "tts": []})
+        glob = state.setdefault("global", {"tr": [], "tts": []})
+        for key in ("tr", "tts"):
+            rec[key] = _le_prune(rec.get(key, []), now)
+            glob[key] = _le_prune(glob.get(key, []), now)
+        _le_state_save(state)
+        ev = rec.get(kind, [])
+        gev = glob.get(kind, [])
+        if _le_window_sum(ev, now, 86400.0) + minutes > day_cap:
+            return False, _le_retry_after(ev, now), _LE_DAY_MSG
+        if hour_cap is not None and \
+                _le_window_sum(ev, now, 3600.0) + minutes > hour_cap:
+            return False, _le_retry_after(ev, now, 3600.0), _LE_HOUR_MSG
+        if _le_window_count(ev, now, 60.0) >= calls_cap:
+            return False, _le_retry_after(ev, now, 60.0), _LE_SOON_MSG
+        if _le_window_sum(gev, now, 86400.0) + minutes > glob_cap:
+            return False, _le_retry_after(gev, now), _LE_DAY_MSG
+    return True, 0, ""
+
+
+def _le_record(ip, kind, minutes):
+    """Record one successful call's minutes against the per-IP
+    and global budgets."""
+    now = time.time()
+    with _LE_STATE_LOCK:
+        state = _le_state_load()
+        ips = state.setdefault("ips", {})
+        rec = ips.setdefault(ip, {"tr": [], "tts": []})
+        glob = state.setdefault("global", {"tr": [], "tts": []})
+        rec.setdefault(kind, []).append([now, float(minutes)])
+        glob.setdefault(kind, []).append([now, float(minutes)])
+        _le_state_save(state)
+
+
+def _le_rate_limited(resp_msg, retry):
+    resp = jsonify({"error": resp_msg, "retry_after": retry})
+    if retry:
+        resp.headers["Retry-After"] = str(retry)
+    return resp, 429
+
+
+@app.post("/api/le/transcribe")
+def le_transcribe():
+    """Build 292: LegendEdit auto-captions. Multipart `file`
+    (audio/video) in, {words, segments, language, duration,
+    model} out. No login, no charge. Same-origin + per-IP
+    budgets are the gate; Groq is the only engine — a Groq
+    failure fails loudly, no local-whisper fallback here."""
+    from pipeline import groq_transcribe
+    if not _le_same_origin():
+        return jsonify({"error": "ဒီ လုပ်ဆောင်ချက် ဒီကနေ မရပါ"}), 403
+    ip = _client_ip()
+    f = request.files.get("file")
+    if f is None or not (f.filename or "").strip():
+        return jsonify({"error": "ဖိုင် မပါပါ — audio/video ဖိုင် တင်ပါ"}), 400
+    name = (f.filename or "").strip()
+    ext = "." + name.rsplit(".", 1)[-1].lower() if "." in name else ""
+    if ext not in _LE_UPLOAD_EXTS:
+        return jsonify({"error": "ဒီ ဖိုင် အမျိုးအစား မရပါ"}), 400
+    tmpd = tempfile.TemporaryDirectory(prefix="le-tr-")
+    try:
+        dest = Path(tmpd.name) / ("upload" + ext)
+        total = 0
+        try:
+            with open(dest, "wb") as out:
+                while True:
+                    chunk = f.stream.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > _LE_MAX_UPLOAD_BYTES:
+                        return jsonify({"error": "ဖိုင် ကြီးလွန်းပါတယ် — အများဆုံး 500 MB ပဲ တင်လို့ရပါတယ်"}), 413
+                    out.write(chunk)
+        except Exception:
+            return jsonify({"error": "ဖိုင် တင်တာ မအောင်မြင်ပါ — ပြန်စမ်းပါ"}), 400
+        try:
+            dur = probe_duration(dest)
+        except Exception:
+            dur = 0
+        if not dur or dur <= 0:
+            return jsonify({"error": "ဖိုင် ကို audio/video အဖြစ် ဖတ်လို့ မရပါ — ဖိုင် အမှန် ပြန်တင်ပါ"}), 400
+        minutes = dur / 60.0
+        if math.ceil(minutes) > _max_video_minutes():
+            return jsonify({"error": _too_long_msg(math.ceil(minutes))}), 400
+        ok, retry, msg = _le_check(ip, "tr", minutes)
+        if not ok:
+            return _le_rate_limited(msg, retry)
+        wav = Path(tmpd.name) / "audio16k.wav"
+        try:
+            sh(["ffmpeg", "-y", "-v", "error", "-i", str(dest),
+                "-vn", "-ac", "1", "-ar", "16000", str(wav)])
+        except Exception:
+            return jsonify({"error": "ဖိုင် ကို audio အဖြစ် ဖတ်လို့ မရပါ — ဖိုင် အမှန် ပြန်တင်ပါ"}), 400
+        try:
+            got = groq_transcribe.transcribe_audio(wav, Path(tmpd.name))
+        except Exception as e:
+            kind = getattr(e, "kind", "error")
+            print(f"[le] transcribe groq failed kind={kind} {e}",
+                  flush=True)
+            if kind == "http_429":
+                return jsonify({"error": "🙏 တောင်းပန်ပါတယ် — ဒီနေ့ အတွက် အသံ နားထောင်ခွင့် ပြည့်သွားပါပြီ။ မနက်ဖြန် ပြန်စမ်းပါ"}), 503
+            return jsonify({"error": "🙏 တောင်းပန်ပါတယ် — အသံ နားထောင်တဲ့ service ခဏ မရ ဖြစ်နေပါတယ်။ ခဏနေမှ ပြန်စမ်းပါ"}), 502
+        actual = float(got.get("duration") or dur) / 60.0
+        _le_record(ip, "tr", actual)
+        return jsonify({"ok": True,
+                        "words": got.get("words") or [],
+                        "segments": got.get("segments") or [],
+                        "language": got.get("language") or "",
+                        "duration": got.get("duration") or dur,
+                        "model": got.get("model") or ""})
+    finally:
+        tmpd.cleanup()
+
+
+@app.post("/api/le/tts")
+def le_tts():
+    """Build 292: LegendEdit AI voice. JSON {text, voice_style}
+    in (voice_style is a built-in style key, default Thiha),
+    spoken mp3 bytes out. No login, no charge. Same-origin +
+    per-IP budgets are the gate; the voice is the app's existing
+    Thiha TTS path (tts.synthesize_text), engine unchanged."""
+    if not _le_same_origin():
+        return jsonify({"error": "ဒီ လုပ်ဆောင်ချက် ဒီကနေ မရပါ"}), 403
+    ip = _client_ip()
+    data = request.get_json(force=True, silent=True) or {}
+    text = (data.get("text") or "").strip()
+    if not text:
+        return jsonify({"error": "စာသား မပါပါ — အသံ ထွက်စေချင်တဲ့ စာသား ထည့်ပါ"}), 400
+    if len(text) > _LE_TTS_MAX_CHARS:
+        return jsonify({"error": f"စာသား ရှည်လွန်းပါတယ် — အများဆုံး {_LE_TTS_MAX_CHARS} စာလုံး ပဲ ရပါတယ်"}), 400
+    style = tts.resolve_style(data.get("voice_style"))
+    est_min = max(0.25, len(text) / _LE_TTS_EST_CHARS_PER_MIN)
+    ok, retry, msg = _le_check(ip, "tts", est_min)
+    if not ok:
+        return _le_rate_limited(msg, retry)
+    tmpd = tempfile.TemporaryDirectory(prefix="le-tts-")
+    try:
+        out = Path(tmpd.name) / "voice.mp3"
+        try:
+            provider = tts.synthesize_text(text, style["key"], out)
+        except Exception as e:
+            print(f"[le] tts failed: {e}", flush=True)
+            return jsonify({"error": "🙏 တောင်းပန်ပါတယ် — အသံ ထုတ်တဲ့ service ခဏ မရ ဖြစ်နေပါတယ်။ ခဏနေမှ ပြန်စမ်းပါ"}), 502
+        try:
+            audio = out.read_bytes()
+        except Exception:
+            audio = b""
+        if not audio:
+            return jsonify({"error": "🙏 တောင်းပန်ပါတယ် — အသံ ထုတ်တဲ့ service ခဏ မရ ဖြစ်နေပါတယ်။ ခဏနေမှ ပြန်စမ်းပါ"}), 502
+        try:
+            dur = probe_duration(out)
+        except Exception:
+            dur = 0
+        actual = (dur / 60.0) if dur else est_min
+        _le_record(ip, "tts", actual)
+        resp = Response(audio, mimetype="audio/mpeg")
+        resp.headers["Content-Disposition"] = 'attachment; filename="voice.mp3"'
+        resp.headers["X-LE-Duration"] = str(round(dur, 3))
+        resp.headers["X-LE-Voice"] = style["key"]
+        resp.headers["X-LE-Provider"] = provider
+        return resp
+    finally:
+        tmpd.cleanup()
+
+
 def _mine_entries(user):
     """The CALLER's own clones in picker shape (build 212) —
     the "mine" array of /api/voices. Empty for logged-out
@@ -6070,6 +6363,13 @@ def _accounts_guard():
         # the already-open page polls it to notice a newer
         # deploy, and the deploy watchers poll it with no
         # session at all.
+        return None
+    if path.startswith("/api/le/"):
+        # Build 292: the LegendEdit link endpoints are no-login
+        # by design (buyers never hold an account) — they
+        # enforce their own same-origin check + per-IP budgets
+        # inside the routes, so the session guard must not 401
+        # them.
         return None
     user = _current_user()
     if path.startswith("/api/settings/") or path.startswith("/api/admin/"):
