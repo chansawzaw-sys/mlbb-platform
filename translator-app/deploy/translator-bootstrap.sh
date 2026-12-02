@@ -431,13 +431,20 @@ $AUTH_BLOCK
 }
 # === end video-translator ===
 EOF
+# LegendEdit studio + clips library live in their own route files; keep them
+# imported so a bootstrap rewrite does not knock /studio/ and /clips/
+# offline (happened on the build-292 auto-update, 2026-12-02). Only import
+# a route file that exists, so a fresh install without them still works.
+LE_ROUTE_IMPORTS=""
+[ -f /etc/caddy/clips-route.caddy ] && LE_ROUTE_IMPORTS+=$'\timport /etc/caddy/clips-route.caddy\n'
+[ -f /etc/caddy/studio-route.caddy ] && LE_ROUTE_IMPORTS+=$'\timport /etc/caddy/studio-route.caddy\n'
 if [ -n "$TLS_NAME" ]; then
   cat >> /etc/caddy/translator.caddy <<EOF
 
 # HTTPS site — Caddy provisions a Let's Encrypt certificate automatically.
 # A secure context is what makes the PWA fully installable. Same gate + app.
 ${TLS_NAME} {
-$AUTH_BLOCK
+${LE_ROUTE_IMPORTS}$AUTH_BLOCK
 	reverse_proxy 127.0.0.1:${INTERNAL_PORT}
 	encode gzip
 }
