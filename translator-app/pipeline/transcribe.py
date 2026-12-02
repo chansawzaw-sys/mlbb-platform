@@ -11,6 +11,20 @@ before. The Groq path also persists word-level timestamps to
 <workdir>/words.json for a later subtitle-timing build.
 Fast path: --captions uses a .vtt caption file already fetched by download.py.
 
+Build 293 (transcript guard): every Whisper transcript —
+Groq AND the local fallback — is assessed by
+pipeline/transcript_guard.assess_transcript(). A garbage
+transcript earns ONE retry with an explicit language guessed
+from its dominant script (usually 'zh': Groq auto-detected
+a Chinese drama as Burmese in job d671e7a290dd and the
+forced-zh retry returned coherent Chinese). A transcript
+still garbage after the retry fails LOUDLY with
+TranscriptGarbageError (polite Burmese, zero charge — the
+job ends in "error" before _finish, exactly like the
+build-278 translation guard). The report records the garbage
+flag + reasons, the retry language and the final language.
+The captions path is untouched (real captions, not Whisper).
+
 CLI: python -m pipeline.transcribe <source.mp4> <workdir> [--captions]
 Writes <workdir>/segments_en.json  [{start, end, text}]
 """
@@ -21,8 +35,9 @@ import sys
 import threading
 from pathlib import Path
 
-from . import groq_transcribe
+from . import groq_transcribe, transcript_guard
 from .common import run, save_segments
+from .transcript_guard import TranscriptGarbageError
 
 MIN_DUR = 0.4  # drop ultra-short noise segments
 
@@ -128,11 +143,15 @@ def read_report(workdir):
         return {}
 
 
-def _transcribe_local(wav, workdir):
+def _transcribe_local(wav, workdir, language=None):
     """The pre-259 local faster-whisper path, verbatim: decode
     the extracted 16k mono wav, apply the segment hygiene, save
     segments_en.json, return the segments. Raises RuntimeError
-    when no speech is found — exactly as before."""
+    when no speech is found — exactly as before. Build 293:
+    `language` (a Whisper code, or None for auto-detect) is
+    passed straight to the model — the guard's forced-language
+    retry for the local path; None keeps the old behaviour
+    byte-for-byte."""
     # Prefer the project-local model (models/faster-whisper-small) when present
     # so the app is self-contained and never re-downloads; else use the
     # WHISPER_MODEL name (default "small") from the HF hub.
@@ -150,7 +169,8 @@ def _transcribe_local(wav, workdir):
     # previous window's text — measurably faster on CPU, and it also
     # stops the repeat-loop hallucinations the conditioning can cause.
     segments, _info = model.transcribe(str(wav), beam_size=1, vad_filter=True,
-                                       condition_on_previous_text=False)
+                                       condition_on_previous_text=False,
+                                       language=language)
     segs = []
     words = []
     for s in segments:
@@ -181,6 +201,113 @@ def _transcribe_local(wav, workdir):
     return segs
 
 
+def _drop_transcript(workdir):
+    """Build 293: remove a garbage transcript's files so a
+    resumed job (build 246) re-transcribes instead of reusing
+    the garbage segments_en.json as a completed stage."""
+    for name in ("segments_en.json", "words.json"):
+        try:
+            (Path(workdir) / name).unlink()
+        except Exception:
+            pass
+
+
+def _guard_fail(workdir, base, extra):
+    """Build 293: record a garbage-transcript loud fail in
+    transcribe_report.json (base engine fields + guard
+    fields), log the diagnosis for the server journal, and
+    raise the customer-facing error. The job ends in "error"
+    via app._fail; _finish never runs, so zero credits are
+    charged. The customer message deliberately names no
+    provider or technical detail (build 283)."""
+    _write_report(workdir, {**base, **extra})
+    print(f"[transcribe] garbage transcript: "
+          f"reasons={extra.get('garbage_reasons')} "
+          f"retry={extra.get('retry_language')!r} "
+          f"retry_garbage={extra.get('retry_garbage')}",
+          flush=True)
+    raise TranscriptGarbageError()
+
+
+def _groq_with_guard(wav, workdir):
+    """Groq path with the build-293 transcript guard. Returns
+    (result, extra) where extra carries the report fields
+    (garbage flag + reasons, retry language, final language).
+    A garbage first attempt earns ONE retry with an explicit
+    language guessed from its dominant script; a clean retry
+    is used. Raises GroqError on transport failure — the
+    caller falls back to local exactly as before — or
+    TranscriptGarbageError when the transcript is garbage
+    even after the retry (report written, loud fail)."""
+    got = groq_transcribe.transcribe_audio(wav, workdir)
+    first = transcript_guard.assess_transcript(
+        got["segments"], got.get("words"))
+    extra = {"garbage": bool(first["garbage"]),
+             "garbage_reasons": first["reasons"],
+             "retry_language": "",
+             "retry_garbage": False,
+             "final_language": got.get("language") or ""}
+    if not first["garbage"]:
+        return got, extra
+    lang = transcript_guard.guess_language(
+        got["segments"], got.get("words"))
+    if lang:
+        extra["retry_language"] = lang
+        got2 = groq_transcribe.transcribe_audio(
+            wav, workdir, language=lang)
+        second = transcript_guard.assess_transcript(
+            got2["segments"], got2.get("words"))
+        if not second["garbage"]:
+            extra["final_language"] = got2.get("language") or lang
+            return got2, extra
+        extra["retry_garbage"] = True
+        extra["retry_reasons"] = second["reasons"]
+    _guard_fail(workdir, {
+        "engine": "groq", "model": got["model"],
+        "chunks": got["chunks"],
+        "language": got.get("language") or "",
+        "duration": got.get("duration") or 0,
+        "route": got.get("route") or ""}, extra)
+
+
+def _local_with_guard(wav, workdir, engine_label, groq_error=None):
+    """Local faster-whisper path with the build-293 guard.
+    Returns (segs, extra) like _groq_with_guard. A garbage
+    transcript earns ONE retry with the guessed language
+    (the local decode is CPU-slow, but a mis-detected
+    language is the known local failure too — build 259's
+    docstring — so the retry is worth it when Groq is
+    unavailable). Still garbage after the retry: the
+    transcript files are dropped (see _drop_transcript) and
+    the job fails loudly with the report written."""
+    segs = _transcribe_local(wav, workdir)
+    first = transcript_guard.assess_transcript(segs)
+    extra = {"garbage": bool(first["garbage"]),
+             "garbage_reasons": first["reasons"],
+             "retry_language": "",
+             "retry_garbage": False,
+             "final_language": ""}
+    if not first["garbage"]:
+        return segs, extra
+    lang = transcript_guard.guess_language(segs)
+    if lang:
+        extra["retry_language"] = lang
+        segs2 = _transcribe_local(wav, workdir, language=lang)
+        second = transcript_guard.assess_transcript(segs2)
+        if not second["garbage"]:
+            extra["final_language"] = lang
+            return segs2, extra
+        extra["retry_garbage"] = True
+        extra["retry_reasons"] = second["reasons"]
+    _drop_transcript(workdir)
+    base = {"engine": engine_label}
+    if groq_error is not None:
+        base.update({"groq_error": groq_error["kind"],
+                     "groq_error_detail": groq_error["detail"],
+                     "route": groq_error["route"]})
+    _guard_fail(workdir, base, extra)
+
+
 def transcribe(video_path, workdir, use_captions=False):
     workdir = Path(workdir)
     workdir.mkdir(parents=True, exist_ok=True)
@@ -204,11 +331,16 @@ def transcribe(video_path, workdir, use_captions=False):
     # failure (network, HTTP error, quota, malformed or empty
     # result) falls back to the local path, and the fallback is
     # recorded with the Groq error class. No key -> local only,
-    # byte-for-byte the pre-259 behaviour.
+    # byte-for-byte the pre-259 behaviour. Build 293: a
+    # garbage transcript is NOT a Groq failure — the guard
+    # retries once with a forced language and then fails loudly
+    # (TranscriptGarbageError propagates, never falls back).
     groq_error = None
     if groq_transcribe.key_configured():
         try:
-            got = groq_transcribe.transcribe_audio(wav, workdir)
+            got, extra = _groq_with_guard(wav, workdir)
+        except TranscriptGarbageError:
+            raise
         except Exception as e:  # GroqError or anything unexpected
             groq_error = {"kind": getattr(e, "kind", "error"),
                           "detail": str(e)[:200],
@@ -225,20 +357,34 @@ def transcribe(video_path, workdir, use_captions=False):
             _write_report(workdir, {
                 "engine": "groq", "model": got["model"],
                 "chunks": got["chunks"],
-                "language": got.get("language") or "",
+                "language": extra["final_language"]
+                or got.get("language") or "",
                 "duration": got.get("duration") or 0,
-                "route": got.get("route") or ""})
+                "route": got.get("route") or "",
+                "garbage": extra["garbage"],
+                "garbage_reasons": extra["garbage_reasons"],
+                "retry_language": extra["retry_language"],
+                "final_language": extra["final_language"]
+                or got.get("language") or ""})
             return segs
 
-    segs = _transcribe_local(wav, workdir)
+    segs, extra = _local_with_guard(
+        wav, workdir,
+        "local-fallback" if groq_error is not None else "local",
+        groq_error)
+    report = {
+        "engine": "local-fallback" if groq_error is not None
+        else "local",
+        "garbage": extra["garbage"],
+        "garbage_reasons": extra["garbage_reasons"],
+        "retry_language": extra["retry_language"],
+        "final_language": extra["final_language"]}
     if groq_error is not None:
-        _write_report(workdir, {
-            "engine": "local-fallback",
+        report.update({
             "groq_error": groq_error["kind"],
             "groq_error_detail": groq_error["detail"],
             "route": groq_error["route"]})
-    else:
-        _write_report(workdir, {"engine": "local"})
+    _write_report(workdir, report)
     return segs
 
 
