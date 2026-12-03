@@ -721,6 +721,13 @@
     <button class="sb-item" id="sbCover"><span data-i18n="k365">🖼 Cover လုပ်မယ်</span></button>
     <button class="sb-item" id="sbTitle"><span data-i18n="k366">📌 Title + Hashtag ထုတ်မယ်</span></button>
   </div>
+  <!-- Build 296: the sidebar's Admin section — SRT Dub lives
+       here, visible to admins only (loadMe hides the whole
+       section for everyone else). There was no Admin section
+       before; this follows the existing .sb-sec + .sb-item
+       pattern exactly. -->
+  <div class="sb-sec" id="sbAdminSec">Admin</div>
+  <button class="sb-item" id="sbSrtdub" data-view="srtdub">🎙️ SRT Dub</button>
   <button class="sb-item" data-view="account"><span data-i18n="k6">👤 အကောင့်</span></button>
   <button class="sb-item" id="installBtnSide" style="display:none"><span data-i18n="k351">📲 App သွင်းမယ်</span></button>
   <div class="sb-foot">
@@ -1881,6 +1888,29 @@
     </div>
   </div><!-- /view-download -->
 
+  <!-- Build 296: SRT direct dub — Admin-only. The sidebar's
+       SRT Dub item opens this panel: video file + Myanmar SRT
+       file in, timing-aligned Thiha dub out. NO transcription
+       and NO translation API step — the SRT's own cues are
+       the segments, so a 2-hour video skips the slow Groq
+       transcription entirely. Admin-only: the sidebar entry
+       is hidden for non-admins (loadMe) and the routes are
+       admin-gated server-side. -->
+  <div class="view" id="view-srtdub" style="display:none">
+    <div class="card show" id="sdCard">
+      <h3 style="margin-top:0">🎙️ SRT နဲ့ တိုက်ရိုက် Dub (Admin သီးသန့်)</h3>
+      <p class="hint">စာသားထုတ်စရာ မလိုပါ — ဗီဒီယို + မြန်မာ SRT ဖိုင် တင်လိုက်ရင် SRT ရဲ့ အချိန်အတိုင်း အသံထပ် + စာတန်းထိုးပြီး ဗီဒီယို ထုတ်ပေးမယ်။ စာသားထုတ် (transcribe) / ဘာသာပြန် API လုံးဝ မသုံးပါ။ Admin မို့ credit လုံးဝ မဖြတ်ပါ။</p>
+      <label>ဗီဒီယို ဖိုင် တင်မယ်
+        <input type="file" id="sdFile" accept="video/*,.mp4,.mkv,.mov,.avi,.webm">
+      </label>
+      <label>မြန်မာ SRT ဖိုင် (.srt)
+        <input type="file" id="sdSrt" accept=".srt">
+      </label>
+      <p class="err" id="sdErr"></p>
+      <button id="sdGo">🎙️ SRT နဲ့ Dub လုပ်မယ်</button>
+    </div>
+  </div><!-- /view-srtdub -->
+
 </div>
 <div id="ttsSheetWrap" style="display:none">
   <div id="ttsSheetScrim"></div>
@@ -2314,7 +2344,7 @@ function showView(name) {
   const eff = logical === "recap"
     ? (recapLetter ? "dub" : "recap") : logical;
   curView = logical;
-  ["dub", "studio", "clone", "recap", "story", "commentary", "captions", "download", "account"].forEach(v =>
+  ["dub", "studio", "clone", "recap", "story", "commentary", "captions", "download", "account", "srtdub"].forEach(v =>
     $("view-" + v).style.display = v === eff ? "" : "none");
   document.querySelectorAll(".sb-item").forEach(b =>
     b.classList.toggle("on", b.dataset.view === logical));
@@ -5394,6 +5424,38 @@ $("pbCheck").onclick = async () => {
   $("pbCheck").disabled = false;
 };
 
+/* -------- Build 296: Admin-only SRT direct dub --------
+   Sidebar panel (view-srtdub): video file + Myanmar SRT
+   file in, straight to the phase-2 dub worker — no
+   transcription, no translation. The SRT rides the same
+   FormData as the video, so the chunked-upload path (big
+   file -> upload_token) carries it along untouched. On
+   success the job is watched in the dub view, exactly like
+   a paste-back job: jobs list + poll + download when done. */
+$("sdGo").onclick = async () => {
+  const f = $("sdFile").files[0];
+  const srt = $("sdSrt").files[0];
+  if (!f) { $("sdErr").textContent = T("ဗီဒီယို ဖိုင် ပေးပါ"); return; }
+  if (!srt) { $("sdErr").textContent = T("မြန်မာ .srt ဖိုင် ပေးပါ"); return; }
+  $("sdGo").disabled = true; $("sdErr").textContent = "";
+  try {
+    const fd = new FormData();
+    fd.append("srtfile", srt);
+    const res = await postFile("/api/admin/srtdub", fd, f, null);
+    const job = await res.json();
+    if (!res.ok) throw new Error(job.error || T("အမှားတစ်ခု ဖြစ်သွားပြီ"));
+    currentJobId = job.id; reviewJobId = job.id;
+    try { localStorage.setItem("vt_job", job.id); } catch (e) {}
+    showView("dub");
+    $("card").style.display = "block";
+    loadJobs();
+    clearInterval(timer);
+    timer = setInterval(() => poll(job.id), 2000);
+    poll(job.id);
+  } catch (e) { $("sdErr").textContent = e.message; }
+  $("sdGo").disabled = false;
+};
+
 /* -------- text-only downloads + bulk text input -------- */
 function fillDl(prefix, id) {
   $(prefix + "Txt").href = "/api/jobs/" + id + "/export/txt";
@@ -6057,6 +6119,8 @@ async function loadJobs() {
           ? "📝 Recap · " + (j.upload ? T("တင်ထားတဲ့ ဖိုင်") : shortUrl(j.url))
         : j.type === "pasteback"
           ? "✍️ ကိုယ်တိုင် ဘာသာပြန် · " + (j.upload ? T("တင်ထားတဲ့ ဖိုင်") : shortUrl(j.url))
+        : j.type === "srtdub"
+          ? "🎙️ SRT တိုက်ရိုက် Dub · " + (j.upload ? T("တင်ထားတဲ့ ဖိုင်") : shortUrl(j.url))
           : "🎬 Recap (letter ပါ) · " + (j.upload ? "📁 " + T("တင်ထားတဲ့ ဖိုင်") : shortUrl(j.url));
       return `<div class="jobrow jobitem">` +
         `<div class="jhead">${ST_ICON[j.status] || "•"} <span class="jurl">${title}</span></div>` +
@@ -7641,6 +7705,15 @@ async function loadMe() {
     // inline style.display toggle could never reveal it.
     if ($("pbCard")) $("pbCard").classList.toggle("show",
       !!(ME && ME.role === "admin"));
+    // Build 296: the SRT Dub sidebar entry + its Admin
+    // section are admin-only — a customer never sees that
+    // this mode exists. The routes are admin-gated too, so
+    // hiding the entry is the UI half of the same gate.
+    const sdAdmin = !!(ME && ME.role === "admin");
+    if ($("sbAdminSec")) $("sbAdminSec").style.display =
+      sdAdmin ? "" : "none";
+    if ($("sbSrtdub")) $("sbSrtdub").style.display =
+      sdAdmin ? "" : "none";
     // Build 283: the API Token block is admin-only — a
     // customer never sees that a programmatic API exists.
     if ($("apiBlock")) $("apiBlock").style.display =
@@ -8158,6 +8231,6 @@ if ("serviceWorker" in navigator) {
 })();
 </script>
 <p class="brand-foot">LegendDub</p>
-<p class="hint" id="buildTag" data-build="build 295" style="display:none"></p>
+<p class="hint" id="buildTag" data-build="build 296" style="display:none"></p>
 </body>
 </html>

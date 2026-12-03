@@ -39,6 +39,7 @@ from pipeline import gemini_tts
 from pipeline import fx as fx_mod
 from pipeline import commentary as commentary_mod
 from pipeline import pasteback as pb_mod
+from pipeline import srtdub as sd_mod
 from pipeline import recap as recap_mod
 from pipeline import story as story_mod
 from pipeline import story_render
@@ -74,7 +75,7 @@ app = Flask(__name__, static_folder=None)
 # and other navy-surface controls with dark text on navy;
 # corrective rules inside the same skin block restore light
 # text on dark surfaces (dark text only on gold now).
-BUILD_TAG = "build 295"
+BUILD_TAG = "build 296"
 JOBS = {}  # id -> dict (also persisted to jobs/<id>/job.json)
 
 STEP_LABELS = {
@@ -85,6 +86,11 @@ STEP_LABELS = {
     # human translation wait (AI chat), replacing the API
     # translate step; the job parks here until the admin pastes.
     "pasteback": "ကိုယ်တိုင် ဘာသာပြန် (paste-back)",
+    # Build 296: the Admin-only SRT direct-dub mode's own step
+    # — the SRT file is parsed into segments at creation (no
+    # download, no transcribe, no translate); the step is done
+    # before the job is even queued.
+    "srtdub": "SRT မှ မြန်မာ စာသားယူ",
     "script": "Recap စာသား ရေးရန်",
     "render": "Cartoon ဗီဒီယို ဖန်တီး",
     "tts": "မြန်မာ အသံထုတ်",
@@ -101,6 +107,12 @@ STEP_LABELS = {
 # unchanged dub pipeline in mode "both".
 PASTEBACK_STEPS = ["download", "transcribe", "pasteback",
                    "tts", "retime", "finalize"]
+
+# Build 296: the Admin-only SRT direct-dub mode's steps — the
+# SRT is parsed into segments at creation (no download, no
+# transcribe, no translate step at all), then the unchanged
+# phase-2 dub pipeline in mode "both" (TTS, retime, finalize).
+SRTDUB_STEPS = ["srtdub", "tts", "retime", "finalize"]
 
 
 # ---------- durable job state (build 204, audit V10 + V09) ----------
@@ -8674,6 +8686,11 @@ def _infer_worker_kind(j):
         # worker ("rerun") owns it; before the paste, phase 1
         # ("pasteback1") owns it.
         return "rerun" if "edited_count" in j else "pasteback1"
+    if t == "srtdub":
+        # Build 296: the SRT is parsed into segments at
+        # creation, so the generic phase-2 worker ("rerun")
+        # owns the job from the start — there is no phase 1.
+        return "rerun"
     if t == "story":
         if j.get("story_shots") and (wd / "segments_my.json").exists():
             return "story2"
@@ -11155,6 +11172,156 @@ def pasteback_paste(jid):
                     "warnings": warnings,
                     "translated": len(texts) - len(missing),
                     "total": len(texts), "missing": missing})
+
+
+# ---------- Admin-only SRT direct dub (build 296) ----------
+# Owner order 2026-12-04: video + Myanmar .srt in, timing-
+# aligned Thiha dub + render out, with NO transcription step.
+# The paste-back mode (build 294) forces a Groq transcription
+# first — slow for a 2-hour video, eats the hourly Groq quota,
+# and risks language mis-detection (build 293's guard exists
+# because Whisper mis-detected a Chinese drama as Burmese).
+# This mode skips it entirely: the SRT's own cues ARE the
+# segments, parsed at creation (pipeline.srtdub), and the job
+# goes straight to the EXISTING generic phase-2 worker
+# ("rerun": Thiha edge-tts dub + retime + cinematic burn,
+# mode "both") — the same worker paste-back confirm uses.
+# Admin-only end to end: the sidebar entry renders only for
+# admins, and every route lives under /api/admin/srtdub, so
+# the session guard (_accounts_guard) 403s a non-admin with
+# "admin ပဲ ရပါတယ်" before any handler runs. NO transcription
+# call and NO translation API call happen anywhere in this
+# mode, and admin jobs are never charged (_quote_for_job /
+# _charge_for_job both return early for role == "admin"), so
+# this mode is zero-charge. The video is an upload only (the
+# owner already has the file); _accept_upload enforces the
+# 2 GB ceiling and the MAX_VIDEO_MINUTES customer cap — which
+# exempts admins, so a 129-minute video passes. The job is a
+# normal job (type "srtdub"), so the queue, the jobs listing,
+# the stream/download/Telegram routes, the review UI (edit +
+# re-render) and the single 24h retention rule all serve it
+# unchanged — _finish delivers the video (web download +
+# Telegram auto-send when the admin's account is linked).
+
+
+def _srtdub_view(job):
+    view = {k: job.get(k) for k in
+            ("id", "type", "mode", "url", "status", "current", "error",
+             "voice", "voice_style", "voice_label", "quote_minutes",
+             "quote_credits", "charged_minutes",
+             "created_at", "finished_at")}
+    view["timings"] = _timings_of(job)  # build 213
+    view["upload"] = bool(job.get("upload"))  # build 215
+    view["steps"] = job.get("steps") or []
+    view["segments"] = job.get("segments") or 0
+    view["srtdub_skipped"] = job.get("srtdub_skipped") or 0
+    if job.get("status") == "queued":
+        waiting = [q for q, _k in _JOB_QUEUE]
+        if job["id"] in waiting:
+            view["queue_pos"] = waiting.index(job["id"]) + 1
+    return view
+
+
+def _srtdub_job_or_404(jid):
+    job = _load_job(jid)
+    if not job or job.get("type") != "srtdub" \
+            or not _owns(_current_user(), job):
+        return None
+    return job
+
+
+@app.post("/api/admin/srtdub")
+def create_srtdub():
+    # Admin gate: _accounts_guard 403s any non-admin on
+    # /api/admin/* before this runs. Voice is fixed to Thiha
+    # — the admin picks no translation engine because there
+    # is none, and no transcription runs either.
+    me = _current_user()
+    data, upload_file = _request_upload()
+    srt_file = request.files.get("srtfile")
+    if upload_file is None:
+        return jsonify({"error": "ဗီဒီယို ဖိုင် ပေးပါ"}), 400
+    if not srt_file or not (srt_file.filename or "").strip():
+        return jsonify({"error": "မြန်မာ .srt ဖိုင် ပေးပါ"}), 400
+    # The SRT is parsed BEFORE any file lands on disk: an
+    # unparseable SRT refuses with a polite error and creates
+    # no job at all. utf-8-sig strips a BOM (Bilibili exports
+    # carry one) that would otherwise eat the first cue.
+    try:
+        raw = srt_file.read()
+    except Exception:
+        return jsonify({"error": "SRT ဖိုင် ဖတ်လို့ မရပါ"}), 400
+    if len(raw) > sd_mod.MAX_SRT_BYTES:
+        return jsonify({"error": "SRT ဖိုင် ကြီးလွန်းပါတယ်"}), 400
+    try:
+        srt_text = raw.decode("utf-8-sig", errors="replace")
+    except Exception:
+        return jsonify({"error": "SRT ဖိုင် ဖတ်လို့ မရပါ"}), 400
+    segments, skipped, serr = sd_mod.srt_to_segments(srt_text)
+    if serr:
+        return jsonify({"error": serr}), 400
+    style = tts.resolve_style("thiha")
+    now = time.time()
+    job = {"id": uuid.uuid4().hex[:12], "type": "srtdub",
+           "url": "", "mode": "both",
+           "voice": style["voice"], "voice_style": style["key"],
+           "font": "noto", "subs": None, "karaoke": False,
+           "voice_rate": style["rate"],
+           "voice_pitch": style["pitch"],
+           "speed_cap": 1.3, "quality": "hd",
+           "fx": None, "source_path": None,
+           "status": "queued", "current": None, "error": None,
+           "created_at": now, "updated_at": now,
+           "finished_at": None,
+           "steps": [{"key": k, "label": STEP_LABELS[k],
+                      "state": "pending"} for k in SRTDUB_STEPS]}
+    if me:
+        # Same admission gates as the other products, in the
+        # same order — both exempt admins (see the gates),
+        # so they pass here by construction.
+        setup_msg = _setup_gate_message(me)
+        if setup_msg:
+            return jsonify({"error": setup_msg}), 400
+        job["user_id"] = me["id"]
+        accounts.mark_has_job(me["id"])
+        limit_msg = _daily_limit_message(me)
+        if limit_msg:
+            return jsonify({"error": limit_msg}), 400
+    uerr = _accept_upload(job, upload_file, me)
+    if uerr:
+        return jsonify({"error": uerr}), 400
+    # Phase 1 is skipped, so the upload -> source.mp4
+    # promotion phase 1 performs (run_job.run_phase1) happens
+    # here: the phase-2 worker reads workdir/source.mp4, and
+    # the restart-resume blocker for a "rerun" job requires
+    # it to exist too.
+    workdir = JOBS_DIR / job["id"]
+    try:
+        shutil.copyfile(job["source_path"], workdir / "source.mp4")
+    except Exception:
+        shutil.rmtree(workdir, ignore_errors=True)
+        return jsonify({"error":
+                        "ဗီဒီယို ဖိုင် ပြင်ဆင်လို့ မရပါ — "
+                        "ပြန်တင်ပါ"}), 400
+    sd_mod.write_srtdub_files(workdir, segments)
+    job["segments"] = len(segments)
+    job["srtdub_skipped"] = skipped
+    job["srtdub_source"] = "srt"
+    for s in job["steps"]:
+        if s.get("key") == "srtdub":
+            s["state"] = "done"
+    JOBS[job["id"]] = job
+    _save(job)
+    _enqueue_job(job, kind="rerun")
+    return jsonify(_srtdub_view(job))
+
+
+@app.get("/api/admin/srtdub/<jid>")
+def get_srtdub(jid):
+    job = _srtdub_job_or_404(jid)
+    if not job:
+        return jsonify({"error": "job မတွေ့ပါ"}), 404
+    return jsonify(_srtdub_view(job))
 
 
 # ---------- Download-only product (build 234) ----------
