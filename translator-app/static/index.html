@@ -1439,6 +1439,24 @@
     <div id="jobsList"><p class="hint">…</p></div>
   </div>
 
+  <!-- Build 294: Admin-only paste-back mode — no translation API.
+       The card renders only for admins (loadMe toggles it); the
+       routes live under /api/admin/pasteback, so a non-admin
+       can never reach them. -->
+  <div class="card" id="pbCard" style="display:none">
+    <h3 style="margin-top:0">✍️ ကိုယ်တိုင် ဘာသာပြန် (Admin သီးသန့်)</h3>
+    <p class="hint">ဘာသာပြန် API မသုံးပါ — server က စာသားပဲ ထုတ်ပေးမယ်, AI chat မှာ ကိုယ်တိုင် မြန်မာလို ပြန်ပြီး ဒီမှာ paste လုပ်ပါ, ကျန်တာ (အသံထပ် + စာတန်း + ဗီဒီယို) VPS မှာ run မယ်။ Admin မို့ credit လုံးဝ မဖြတ်ပါ။</p>
+    <label>ဗီဒီယိုလင့်ခ်
+      <input type="url" id="pbUrl" placeholder="ဗီဒီယိုလင့်ခ် ထည့်ပါ" style="width:100%;padding:10px;border-radius:8px;box-sizing:border-box">
+    </label>
+    <p class="hint" style="text-align:center;margin:8px 0">— သို့မဟုတ် —</p>
+    <label>ဗီဒီယို ဖိုင် တင်မယ်
+      <input type="file" id="pbFile" accept="video/*,.mp4,.mkv,.mov,.avi,.webm">
+    </label>
+    <p class="err" id="pbErr"></p>
+    <button id="pbGo">🎙️ စာသားထုတ်မယ်</button>
+  </div>
+
   <div class="card" id="reviewCard">
     <h3 style="margin-top:0"><span data-i18n="k230">📝 မြန်မာ ဘာသာပြန်ကို စစ်ပြီး ပြင်ရန်</span></h3>
     <p class="hint"><span data-i18n="k231">အင်္ဂလိပ် မူရင်းကို ကြည့်ပြီး မြန်မာစာကို လိုသလို ပြင်နိုင်တယ်။ ပြင်ပြီး "ပြန်လုပ်မယ်" နှိပ်ရင် အသံ + စာတန်း ပြန်လုပ်ပေးမယ်။</span></p>
@@ -1456,6 +1474,28 @@
     <p class="hint"><span data-i18n="k239">⬆️ စာသားပဲ သီးသန့် လိုချင်ရင် ဗီဒီယို ဆက်မလုပ်ဘဲ ဒီကပဲ ဒေါင်းနိုင်တယ်။</span></p>
     <button id="revGo"><span data-i18n="k240">✏️ ပြင်ပြီး ပြန်လုပ်မယ်</span></button>
     <button class="ghost" id="revSkip"><span data-i18n="k241">ပိတ်မယ်</span></button>
+  </div>
+
+  <!-- Build 294: the paste-back panel — shown only while a
+       pasteback job waits for the admin's translation. -->
+  <div class="card" id="pbPanel" style="display:none">
+    <h3 style="margin-top:0">✍️ ကိုယ်တိုင် ဘာသာပြန် — paste လုပ်ရန်</h3>
+    <p class="hint">အောက်က နံပါတ်တပ် အင်္ဂလိပ် စာသားတွေကို AI chat မှာ မြန်မာလို ပြန်ခိုင်းပြီး ဒီမှာ paste လုပ်ပါ — နံပါတ်တွေ မပျက်ပါစေနဲ့။ Prompt ကို ကူးယူချင်ရင် အောက်က ခလုတ် နှိပ်ပါ။</p>
+    <div class="row">
+      <button class="ghost" id="pbCopyPrompt">📋 Prompt ကူးမယ်</button>
+      <a class="dlbtn" id="pbPromptDl" download>⬇️ Prompt (.txt)</a>
+    </div>
+    <p class="hint" id="pbCopyMsg"></p>
+    <div id="pbSegList"></div>
+    <h3>📝 မြန်မာ ဘာသာပြန် paste လုပ်ရန်</h3>
+    <textarea class="revMy" id="pbPaste" rows="6" placeholder="1. မြန်မာ ဘာသာပြန်&#10;2. မြန်မာ ဘာသာပြန်&#10;…"></textarea>
+    <label>.srt ဖိုင် ရှိရင် တင်နိုင်ပါတယ် (အချိန်ကိုက် ခွဲထည့်ပေးမယ်)
+      <input type="file" id="pbSrt" accept=".srt">
+    </label>
+    <p class="err" id="pbWarn"></p>
+    <p class="err" id="pbErr2"></p>
+    <button id="pbCheck">✅ စစ်ဆေးပြီး ပြင်ဆင်ရန် သွားမယ်</button>
+    <button class="ghost" id="pbSkip">ပိတ်မယ်</button>
   </div>
   </div><!-- /view-dub -->
 
@@ -5267,6 +5307,91 @@ $("delBtn").onclick = async () => {
   }
 };
 
+/* -------- Build 294: Admin-only paste-back mode -------- */
+let pbJobId = null, pbShownFor = null, pbPromptText = "";
+$("pbGo").onclick = async () => {
+  const url = ($("pbUrl").value || "").trim();
+  const f = $("pbFile").files[0];
+  if (!url && !f) { $("pbErr").textContent = T("ဗီဒီယိုလင့်ခ် (သို့) ဖိုင် တစ်ခု ပေးပါ"); return; }
+  $("pbGo").disabled = true; $("pbErr").textContent = "";
+  try {
+    let res;
+    if (f) {
+      // Build 242's chunked upload, reused: a big file rides
+      // the token path, a small one posts directly.
+      const fd = new FormData();
+      res = await postFile("/api/admin/pasteback", fd, f, null);
+    } else {
+      res = await fetch("/api/admin/pasteback", {method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({url})});
+    }
+    const job = await res.json();
+    if (!res.ok) throw new Error(job.error || T("အမှားတစ်ခု ဖြစ်သွားပြီ"));
+    currentJobId = job.id; reviewJobId = job.id;
+    try { localStorage.setItem("vt_job", job.id); } catch (e) {}
+    $("card").style.display = "block";
+    loadJobs();
+    clearInterval(timer);
+    timer = setInterval(() => poll(job.id), 2000);
+    poll(job.id);
+  } catch (e) { $("pbErr").textContent = e.message; }
+  $("pbGo").disabled = false;
+};
+async function loadPbPanel(id) {
+  pbShownFor = id; pbJobId = id;
+  const data = await (await fetch("/api/admin/pasteback/" + id + "/segments-en")).json();
+  if (!data.segments) return;
+  $("pbSegList").innerHTML = data.segments.map(s => `
+    <div class="revItem">
+      <div class="revTime">⏱ ${fmtT(s.start)} – ${fmtT(s.end)}</div>
+      <div class="revEn">${esc(String(s.idx + 1))}. ${esc(s.text)}</div>
+    </div>`).join("");
+  $("pbPromptDl").href = "/api/admin/pasteback/" + id + "/prompt.txt";
+  try { pbPromptText = await (await fetch("/api/admin/pasteback/" + id + "/prompt.txt")).text(); }
+  catch (e) { pbPromptText = ""; }
+  $("pbWarn").textContent = ""; $("pbErr2").textContent = "";
+  $("pbPaste").value = ""; $("pbSrt").value = "";
+  $("pbPanel").style.display = "block";
+  $("pbPanel").scrollIntoView({behavior: "smooth", block: "start"});
+}
+$("pbCopyPrompt").onclick = () => ttCopyText(pbPromptText, $("pbCopyMsg"));
+$("pbSkip").onclick = () => { $("pbPanel").style.display = "none"; pbShownFor = null; };
+$("pbCheck").onclick = async () => {
+  const id = pbJobId;
+  if (!id) return;
+  $("pbCheck").disabled = true; $("pbErr2").textContent = "";
+  try {
+    let res;
+    const f = $("pbSrt").files[0];
+    if (f) {
+      const fd = new FormData();
+      fd.append("srtfile", f);
+      res = await fetch("/api/admin/pasteback/" + id + "/paste",
+        {method: "POST", body: fd});
+    } else {
+      res = await fetch("/api/admin/pasteback/" + id + "/paste",
+        {method: "POST", headers: {"Content-Type": "application/json"},
+         body: JSON.stringify({text: $("pbPaste").value})});
+    }
+    const d = await res.json();
+    if (!res.ok) throw new Error(d.error || T("စစ်ဆေးလို့ မရပါ"));
+    if (!d.translated) {
+      $("pbErr2").textContent = T("ဘာသာပြန် တစ်ခုမှ မတွေ့ပါ — နံပါတ်တပ် စာသားကို paste လုပ်ပြီးမှ ပြန်စမ်းပါ");
+      $("pbCheck").disabled = false;
+      return;
+    }
+    // Warnings (missing segments) ride along, but the admin
+    // fixes them in the review step that opens next — the
+    // paste is not blocked by gaps.
+    if (d.warnings && d.warnings.length)
+      alert(d.warnings.join("\n"));
+    $("pbPanel").style.display = "none"; pbShownFor = null;
+    loadReview(id);
+  } catch (e) { $("pbErr2").textContent = e.message; }
+  $("pbCheck").disabled = false;
+};
+
 /* -------- text-only downloads + bulk text input -------- */
 function fillDl(prefix, id) {
   $(prefix + "Txt").href = "/api/jobs/" + id + "/export/txt";
@@ -5397,6 +5522,11 @@ async function poll(id) {
       `<div class="step ${s.state}">${ICON[s.state] || "⏳"} ${s.label}</div>`).join("")
     + timingLineHtml(job);
   if (job.status === "waiting_review" && reviewShownFor !== id) loadReview(id);
+  // Build 294: a pasteback job parked for the admin's
+  // translation opens the paste-back panel instead; leaving
+  // that state hides it again.
+  if (job.type === "pasteback" && job.status === "waiting_translation" && pbShownFor !== id) loadPbPanel(id);
+  if (job.status !== "waiting_translation" && pbShownFor) { $("pbPanel").style.display = "none"; pbShownFor = null; }
   if (job.status === "done") {
     // Build 198: no post-done polling — the compact copy is made
     // lazily when the main button is first tapped, so the done
@@ -5923,6 +6053,8 @@ async function loadJobs() {
           ? T("📥 ဗီဒီယို ဒေါင်း") + " · " + shortUrl(j.url)
         : j.type === "recap"
           ? "📝 Recap · " + (j.upload ? T("တင်ထားတဲ့ ဖိုင်") : shortUrl(j.url))
+        : j.type === "pasteback"
+          ? "✍️ ကိုယ်တိုင် ဘာသာပြန် · " + (j.upload ? T("တင်ထားတဲ့ ဖိုင်") : shortUrl(j.url))
           : "🎬 Recap (letter ပါ) · " + (j.upload ? "📁 " + T("တင်ထားတဲ့ ဖိုင်") : shortUrl(j.url));
       return `<div class="jobrow jobitem">` +
         `<div class="jhead">${ST_ICON[j.status] || "•"} <span class="jurl">${title}</span></div>` +
@@ -7500,6 +7632,10 @@ async function loadMe() {
         $("setupUser").value = ME.username || "";
     }
     $("adminCard").classList.toggle("show", !!(ME && ME.role === "admin"));
+    // Build 294: the paste-back card is admin-only — a
+    // customer never sees that this mode exists.
+    if ($("pbCard")) $("pbCard").style.display =
+      (ME && ME.role === "admin") ? "" : "none";
     // Build 283: the API Token block is admin-only — a
     // customer never sees that a programmatic API exists.
     if ($("apiBlock")) $("apiBlock").style.display =
@@ -8017,6 +8153,6 @@ if ("serviceWorker" in navigator) {
 })();
 </script>
 <p class="brand-foot">LegendDub</p>
-<p class="hint" id="buildTag" data-build="build 288" style="display:none"></p>
+<p class="hint" id="buildTag" data-build="build 294" style="display:none"></p>
 </body>
 </html>

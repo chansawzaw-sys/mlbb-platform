@@ -38,6 +38,7 @@ from pipeline import gemini_pool
 from pipeline import gemini_tts
 from pipeline import fx as fx_mod
 from pipeline import commentary as commentary_mod
+from pipeline import pasteback as pb_mod
 from pipeline import recap as recap_mod
 from pipeline import story as story_mod
 from pipeline import story_render
@@ -73,13 +74,17 @@ app = Flask(__name__, static_folder=None)
 # and other navy-surface controls with dark text on navy;
 # corrective rules inside the same skin block restore light
 # text on dark surfaces (dark text only on gold now).
-BUILD_TAG = "build 293"
+BUILD_TAG = "build 294"
 JOBS = {}  # id -> dict (also persisted to jobs/<id>/job.json)
 
 STEP_LABELS = {
     "download": "ဗီဒီယို ဒေါင်းလုပ်",
     "transcribe": "စကားသံကို စာသားထုတ်",
     "translate": "မြန်မာ ဘာသာပြန်",
+    # Build 294: the Admin-only paste-back mode's own step — the
+    # human translation wait (AI chat), replacing the API
+    # translate step; the job parks here until the admin pastes.
+    "pasteback": "ကိုယ်တိုင် ဘာသာပြန် (paste-back)",
     "script": "Recap စာသား ရေးရန်",
     "render": "Cartoon ဗီဒီယို ဖန်တီး",
     "tts": "မြန်မာ အသံထုတ်",
@@ -89,6 +94,13 @@ STEP_LABELS = {
     # downloaded file is measured, quoted and made ready.
     "save": "ဖိုင် အဆင်သင့် လုပ်ရန်",
 }
+
+# Build 294: the Admin-only paste-back mode's steps — the API
+# translate step is replaced by the human paste-back wait; the
+# rest (download, transcribe, TTS, retime, finalize) is the
+# unchanged dub pipeline in mode "both".
+PASTEBACK_STEPS = ["download", "transcribe", "pasteback",
+                   "tts", "retime", "finalize"]
 
 
 # ---------- durable job state (build 204, audit V10 + V09) ----------
@@ -3129,7 +3141,8 @@ def _job_dispatcher():
                           "captions1": _captions_worker,
                           "captions2": _captions_worker2,
                           "captions_api": _api_captions_worker,
-                          "download1": _download_worker}.get(
+                          "download1": _download_worker,
+                          "pasteback1": _pasteback_worker}.get(
                               kind, _worker)
                 wt = threading.Thread(target=target, args=(job,),
                                       daemon=True)
@@ -8630,7 +8643,7 @@ def _all_jobs():
 RESUME_MAX = 3
 _PHASE2_KINDS = ("rerun", "captions2", "recap2", "commentary2")
 _PHASE1_KINDS = ("main", "captions1", "recap1", "commentary1",
-                 "captions_api", "download1")
+                 "captions_api", "download1", "pasteback1")
 
 
 def _infer_worker_kind(j):
@@ -8654,6 +8667,13 @@ def _infer_worker_kind(j):
         if (wd / "segments_my.json").exists():
             return "commentary2"
         return "commentary1"
+    if t == "pasteback":
+        # Build 294: a pasted translation parks the job at
+        # waiting_review, and the review confirm stamps
+        # edited_count — from there the generic phase-2
+        # worker ("rerun") owns it; before the paste, phase 1
+        # ("pasteback1") owns it.
+        return "rerun" if "edited_count" in j else "pasteback1"
     if t == "story":
         if j.get("story_shots") and (wd / "segments_my.json").exists():
             return "story2"
@@ -10884,6 +10904,257 @@ def captions_frame(jid):
     resp = send_file(frame, mimetype="image/jpeg")
     resp.headers["X-Video-Duration"] = f"{dur:.2f}"
     return resp
+
+
+# ---------- Admin-only paste-back mode (build 294) ----------
+# Owner order 2026-12-03: a version WITHOUT translation — the
+# admin translates himself in an AI chat and pastes the
+# Burmese back; everything else runs on the VPS. Admin-only
+# end to end: the UI card renders only for admins, and every
+# route lives under /api/admin/pasteback, so the session
+# guard (_accounts_guard) 403s a non-admin with "admin ပဲ
+# ရပါတယ်" before any handler runs. NO translation API call
+# happens anywhere in this mode (no OpenAI/Gemini, no
+# TRANSLATE_MODEL, no translation cost), and admin jobs are
+# never charged (_quote_for_job / _charge_for_job both return
+# early for role == "admin"), so this mode is zero-charge.
+# Flow: upload file OR paste link -> transcribe through the
+# server's EXISTING Groq stage (run_recap_phase1: download +
+# transcribe, no translate; the build-293 transcript guard
+# still fails garbage loudly) -> the numbered prompt is
+# written and the job parks at "waiting_translation" -> the
+# admin pastes back (or uploads a .srt, mapped by time
+# overlap) -> segments_my.json is written and the job parks
+# at "waiting_review" -> the EXISTING review UI does the
+# side-by-side check + per-line edit -> confirm queues the
+# generic phase-2 worker ("rerun": Thiha edge-tts dub +
+# retime + cinematic burn, mode "both") -> the normal
+# _finish delivers the video (web download + Telegram
+# auto-send when the admin's account is linked).
+# The prompt builder + parsers are pipeline.pasteback,
+# ported from the local version's proven localdub/
+# translate_io.py.
+
+
+def _pasteback_worker(job):
+    """Phase 1: download -> transcribe -> write the numbered
+    prompt -> park at waiting_translation. No translation, no
+    quote, no charge — the admin pastes the Burmese next."""
+    workdir = JOBS_DIR / job["id"]
+    threading.Thread(target=_heartbeat, args=(job,),
+                     daemon=True).start()
+    with job_context(job["id"]):
+        try:
+            job["status"] = "running"
+            _timing_start(job)  # build 213
+            _save(job)
+            progress = _progress_fn(job)
+            run_job.run_recap_phase1(
+                workdir, job["url"], progress=progress,
+                quality=job.get("quality") or "hd",
+                source_path=job.get("source_path"))
+            if job.get("upload"):
+                # An uploaded source has no download stage
+                # (build 215, same as the dub worker).
+                job.setdefault("timings", {})["download"] = 0
+            # Build 246 resume: a previous attempt's prompt
+            # already landed — the transcribe gate above
+            # skipped re-transcribing, so just re-park.
+            from pipeline.common import load_segments
+            segs_en = load_segments(workdir / "segments_en.json") or []
+            progress("pasteback", "running")
+            prompt = pb_mod.build_prompt(segs_en)
+            (workdir / "prompt.txt").write_text(prompt,
+                                                encoding="utf-8")
+            job["segments"] = len(segs_en)
+            job["status"] = "waiting_translation"
+            job["current"] = None
+            # The human translation wait is not machine time
+            # (build 213, same as recap).
+            _timing_close(job)
+            _save(job)
+        except _ShutdownInterrupt:
+            _shutdown_stop(job)
+        except JobCancelled:
+            _cancelled(job)
+        except Exception as e:
+            if job.get("cancel_requested"):
+                _cancelled(job)
+            else:
+                _fail(job, e)
+
+
+def _pasteback_view(job):
+    view = {k: job.get(k) for k in
+            ("id", "type", "mode", "url", "status", "current", "error",
+             "voice", "voice_style", "voice_label", "quote_minutes",
+             "quote_credits", "charged_minutes",
+             "created_at", "finished_at")}
+    view["timings"] = _timings_of(job)  # build 213
+    view["upload"] = bool(job.get("upload"))  # build 215
+    view["steps"] = job.get("steps") or []
+    if job.get("status") == "queued":
+        waiting = [q for q, _k in _JOB_QUEUE]
+        if job["id"] in waiting:
+            view["queue_pos"] = waiting.index(job["id"]) + 1
+    return view
+
+
+def _pasteback_job_or_404(jid):
+    job = _load_job(jid)
+    if not job or job.get("type") != "pasteback" \
+            or not _owns(_current_user(), job):
+        return None
+    return job
+
+
+@app.post("/api/admin/pasteback")
+def create_pasteback():
+    # Admin gate: _accounts_guard 403s any non-admin on
+    # /api/admin/* before this runs. Voice is fixed to Thiha
+    # (the local version's dub voice) — the admin picks no
+    # translation engine because there is none.
+    me = _current_user()
+    data, upload_file = _request_upload()
+    url = (data.get("url") or "").strip()
+    if upload_file is not None:
+        url = ""
+    elif not url.startswith(("http://", "https://")):
+        return jsonify({"error": "လင့်ခ် မမှန်ပါ"}), 400
+    elif not _public_url_ok(url):
+        return jsonify({"error": "ဒီ လင့်ခ် ကို သုံးလို့ မရပါ"}), 400
+    quality = data.get("quality") if data.get("quality") in \
+        ("hd", "720", "480") else "hd"
+    style = tts.resolve_style("thiha")
+    now = time.time()
+    job = {"id": uuid.uuid4().hex[:12], "type": "pasteback",
+           "url": url, "mode": "both",
+           "voice": style["voice"], "voice_style": style["key"],
+           "font": "noto", "subs": None, "karaoke": False,
+           "voice_rate": style["rate"],
+           "voice_pitch": style["pitch"],
+           "speed_cap": 1.3, "quality": quality,
+           "fx": None, "source_path": None,
+           "status": "queued", "current": None, "error": None,
+           "created_at": now, "updated_at": now,
+           "finished_at": None,
+           "steps": [{"key": k, "label": STEP_LABELS[k],
+                      "state": "pending"} for k in PASTEBACK_STEPS]}
+    if me:
+        # Same admission gates as the other products, in the
+        # same order — both exempt admins (see the gates),
+        # so they pass here by construction.
+        setup_msg = _setup_gate_message(me)
+        if setup_msg:
+            return jsonify({"error": setup_msg}), 400
+        job["user_id"] = me["id"]
+        accounts.mark_has_job(me["id"])
+        limit_msg = _daily_limit_message(me)
+        if limit_msg:
+            return jsonify({"error": limit_msg}), 400
+    if upload_file is not None:
+        uerr = _accept_upload(job, upload_file, me)
+        if uerr:
+            return jsonify({"error": uerr}), 400
+    JOBS[job["id"]] = job
+    _save(job)
+    _enqueue_job(job, kind="pasteback1")
+    return jsonify(_pasteback_view(job))
+
+
+@app.get("/api/admin/pasteback/<jid>")
+def get_pasteback(jid):
+    job = _pasteback_job_or_404(jid)
+    if not job:
+        return jsonify({"error": "job မတွေ့ပါ"}), 404
+    return jsonify(_pasteback_view(job))
+
+
+@app.get("/api/admin/pasteback/<jid>/segments-en")
+def pasteback_segments_en(jid):
+    """Numbered English segments for the paste-back panel —
+    the source side the admin translates from."""
+    job = _pasteback_job_or_404(jid)
+    if not job:
+        return jsonify({"error": "job မတွေ့ပါ"}), 404
+    from pipeline.common import load_segments
+    # The worker records the segment count when phase 1 lands;
+    # before that there is no transcript file to read at all.
+    if not job.get("segments"):
+        return jsonify({"error":
+                        "စာသား မရသေးပါ — စာသားထုတ်နေဆဲ "
+                        "ဖြစ်နိုင်ပါတယ်"}), 409
+    segs = load_segments(JOBS_DIR / jid / "segments_en.json")
+    if not segs:
+        return jsonify({"error":
+                        "စာသား မရသေးပါ — စာသားထုတ်နေဆဲ "
+                        "ဖြစ်နိုင်ပါတယ်"}), 409
+    return jsonify({"status": job["status"], "segments": [
+        {"idx": i, "start": s.get("start"), "end": s.get("end"),
+         "text": s.get("text")} for i, s in enumerate(segs)]})
+
+
+@app.get("/api/admin/pasteback/<jid>/prompt.txt")
+def pasteback_prompt_txt(jid):
+    job = _pasteback_job_or_404(jid)
+    if not job:
+        return jsonify({"error": "job မတွေ့ပါ"}), 404
+    p = JOBS_DIR / jid / "prompt.txt"
+    if not p.exists():
+        return jsonify({"error": "prompt မရသေးပါ"}), 409
+    return send_file(p, as_attachment=True,
+                     download_name="translate-prompt.txt")
+
+
+@app.post("/api/admin/pasteback/<jid>/paste")
+def pasteback_paste(jid):
+    """The paste-back itself: pasted Burmese text (JSON
+    {"text"}) or an uploaded .srt file (multipart "srtfile",
+    mapped by time overlap). Writes segments_my.json + the
+    subs SRT, parks the job at waiting_review for the
+    side-by-side check in the existing review UI, and marks
+    the pasteback step done. Only a job parked at
+    waiting_translation can be pasted into — a second paste
+    would overwrite the review edits."""
+    job = _pasteback_job_or_404(jid)
+    if not job:
+        return jsonify({"error": "job မတွေ့ပါ"}), 404
+    if job["status"] != "waiting_translation":
+        return jsonify({"error":
+                        "ဒီ job က ဘာသာပြန် စောင့်နေတဲ့ အဆင့် "
+                        "မဟုတ်ပါ"}), 409
+    from pipeline.common import load_segments, save_segments
+    from pipeline import cue_timing
+    segs_en = load_segments(JOBS_DIR / jid / "segments_en.json")
+    if not segs_en:
+        return jsonify({"error": "စာသား မရသေးပါ"}), 409
+    srt_file = request.files.get("srtfile")
+    if srt_file and srt_file.filename:
+        text = srt_file.read().decode("utf-8", errors="replace")
+        texts, warnings = pb_mod.parse_srt(text, segs_en)
+        source = "srt"
+    else:
+        data = request.get_json(force=True, silent=True) or {}
+        texts, warnings = pb_mod.parse_pasteback(
+            data.get("text") or "", len(segs_en))
+        source = "paste"
+    segs_my = pb_mod.segments_to_my(segs_en, texts)
+    save_segments(segs_my, JOBS_DIR / jid / "segments_my.json")
+    cue_timing.write_subs_srt(JOBS_DIR / jid, segs_my,
+                              JOBS_DIR / jid / "subs_my.srt")
+    for s in job.get("steps") or []:
+        if s.get("key") == "pasteback":
+            s["state"] = "done"
+    job["status"] = "waiting_review"
+    job["current"] = None
+    job["pasteback_source"] = source
+    _save(job)
+    missing = [i + 1 for i, t in enumerate(texts)
+               if not (t or "").strip()]
+    return jsonify({"ok": True, "source": source,
+                    "warnings": warnings,
+                    "translated": len(texts) - len(missing),
+                    "total": len(texts), "missing": missing})
 
 
 # ---------- Download-only product (build 234) ----------
