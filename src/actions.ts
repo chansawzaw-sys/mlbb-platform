@@ -355,6 +355,35 @@ const DEFAULT_SETTINGS: Record<string, string> = {
   home_art_tile_wallet_key: "",
   home_art_tile_team: "",
   home_art_tile_team_key: "",
+  // Batch 31: page art slots — the other pages' backgrounds + banner,
+  // admin-replaceable exactly like the home art. Empty = the bundled
+  // image is the default; the _key fields are server-side only (never
+  // exposed). Slots: challenge_bg = match-room background, tournament_bg
+  // = tournament page, diamond_banner/diamond_bg = Diamond shop banner
+  // + background, wallet_bg = Wallet page, chat_bg = Chat + DM thread,
+  // leaderboard_bg = More-tab leaderboard backdrop, leaderboard_frame_bg
+  // = leaderboard board background image.
+  page_art_challenge_bg: "",
+  page_art_challenge_bg_key: "",
+  page_art_tournament_bg: "",
+  page_art_tournament_bg_key: "",
+  page_art_diamond_banner: "",
+  page_art_diamond_banner_key: "",
+  page_art_diamond_bg: "",
+  page_art_diamond_bg_key: "",
+  page_art_wallet_bg: "",
+  page_art_wallet_bg_key: "",
+  page_art_chat_bg: "",
+  page_art_chat_bg_key: "",
+  page_art_leaderboard_bg: "",
+  page_art_leaderboard_bg_key: "",
+  page_art_leaderboard_frame_bg: "",
+  page_art_leaderboard_frame_bg_key: "",
+  // Batch 31: leaderboard board frame color — a validated hex (#rrggbb)
+  // or "" for the current default frame. Changed only through the
+  // dedicated setLeaderboardFrameColor action (Owner/Admin +
+  // confirmation + TOTP).
+  leaderboard_frame_color: "",
 };
 
 /** Batch 16 — settings key classification for the updateSettings split.
@@ -501,6 +530,27 @@ const SETTINGS_KEYS_OWNER_ONLY: string[] = [
   "home_art_tile_wallet_key",
   "home_art_tile_team",
   "home_art_tile_team_key",
+  // Batch 31: page art slots change only through the dedicated
+  // upload/delete actions (Owner/Admin), like the home art keys.
+  "page_art_challenge_bg",
+  "page_art_challenge_bg_key",
+  "page_art_tournament_bg",
+  "page_art_tournament_bg_key",
+  "page_art_diamond_banner",
+  "page_art_diamond_banner_key",
+  "page_art_diamond_bg",
+  "page_art_diamond_bg_key",
+  "page_art_wallet_bg",
+  "page_art_wallet_bg_key",
+  "page_art_chat_bg",
+  "page_art_chat_bg_key",
+  "page_art_leaderboard_bg",
+  "page_art_leaderboard_bg_key",
+  "page_art_leaderboard_frame_bg",
+  "page_art_leaderboard_frame_bg_key",
+  // Batch 31: leaderboard frame color changes only through the
+  // dedicated setLeaderboardFrameColor action (Owner/Admin).
+  "leaderboard_frame_color",
 ];
 const SETTINGS_KEYS_ADMIN_OK = new Set<string>([
   ...SETTINGS_KEYS_CONTENT,
@@ -4685,6 +4735,19 @@ const settingsShape = z.object({
   home_art_tile_diamond: z.string(),
   home_art_tile_wallet: z.string(),
   home_art_tile_team: z.string(),
+  // Page art slots (Batch 31): URL only, same treatment — the other
+  // pages' backgrounds + banner, plus the leaderboard board's
+  // background image. The _key fields stay server-side.
+  page_art_challenge_bg: z.string(),
+  page_art_tournament_bg: z.string(),
+  page_art_diamond_banner: z.string(),
+  page_art_diamond_bg: z.string(),
+  page_art_wallet_bg: z.string(),
+  page_art_chat_bg: z.string(),
+  page_art_leaderboard_bg: z.string(),
+  page_art_leaderboard_frame_bg: z.string(),
+  // Batch 31: leaderboard board frame color (#rrggbb, or "" = default).
+  leaderboard_frame_color: z.string(),
   // Feature batch: Cashback + VIP fee settings (numbers).
   cashback_percent: z.number(),
   cashback_winner_share_percent: z.number(),
@@ -4829,6 +4892,19 @@ function settingsOut(s: Record<string, string>, adminView = false) {
     home_art_tile_diamond: s["home_art_tile_diamond"] ?? "",
     home_art_tile_wallet: s["home_art_tile_wallet"] ?? "",
     home_art_tile_team: s["home_art_tile_team"] ?? "",
+    // Page art (Batch 31): players need the URLs to render the other
+    // pages, so they ship in every view — the blob keys stay server-side.
+    page_art_challenge_bg: s["page_art_challenge_bg"] ?? "",
+    page_art_tournament_bg: s["page_art_tournament_bg"] ?? "",
+    page_art_diamond_banner: s["page_art_diamond_banner"] ?? "",
+    page_art_diamond_bg: s["page_art_diamond_bg"] ?? "",
+    page_art_wallet_bg: s["page_art_wallet_bg"] ?? "",
+    page_art_chat_bg: s["page_art_chat_bg"] ?? "",
+    page_art_leaderboard_bg: s["page_art_leaderboard_bg"] ?? "",
+    page_art_leaderboard_frame_bg: s["page_art_leaderboard_frame_bg"] ?? "",
+    // Batch 31: leaderboard board frame color ships in every view so
+    // the board renders its admin-chosen frame color.
+    leaderboard_frame_color: s["leaderboard_frame_color"] ?? "",
     cashback_percent: numSetting(s, "cashback_percent", 10),
     cashback_winner_share_percent: numSetting(s, "cashback_winner_share_percent", 50),
     vip_pro_matches: numSetting(s, "vip_pro_matches", 5),
@@ -9577,6 +9653,136 @@ export const Actions = {
       await logAct(db, auth.actor.name, `Home art removed (slot ${args.slot}) — default restored`);
       ctx.invalidateQueries();
       return { ok: true, error: "" };
+    },
+  }),
+
+  /* Batch 31: page art — the other pages' backgrounds + banner, and the
+   * leaderboard board's background image. Same gate and discipline as
+   * uploadHomeArt / deleteHomeArt: Owner/Admin + security confirmation
+   * + TOTP, validateImage, blob storage with old-blob cleanup. Empty
+   * slot = the bundled default image. */
+  uploadPageArt: defineAction({
+    description: "Staff action: upload replacement art for a page slot (challenge / tournament / diamond / wallet / chat / leaderboard backgrounds + banner).",
+    request: z.object({
+      actor_player_id: z.number().default(0),
+      session_token: z.string().default(""),
+      slot: z.enum([
+        "challenge_bg",
+        "tournament_bg",
+        "diamond_banner",
+        "diamond_bg",
+        "wallet_bg",
+        "chat_bg",
+        "leaderboard_bg",
+        "leaderboard_frame_bg",
+      ]),
+      image_base64: z.string().max(12_000_000).default(""),
+      image_mime: z.string().max(60).default(""),
+      confirmed: z.boolean().default(false),
+      totp_code: z.string().default(""),
+    }),
+    response: z.object({ ok: z.boolean(), error: z.string(), image_url: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const fail = (error: string) => ({ ok: false, error, image_url: "" });
+      const auth = await requireOwnerOrAdmin(db, args.actor_player_id, args.session_token);
+      if (auth.error || !auth.actor) return fail(auth.error ?? AUTH_ERR);
+      if (!args.confirmed) return fail("Page ပုံ ပြောင်းရန် security confirmation လိုပါတယ်");
+      const err2fa = await checkAdmin2fa(db, auth.actor.id, args.totp_code);
+      if (err2fa) return fail(err2fa);
+      const v = validateImage(args.image_base64, args.image_mime);
+      if (v.error || !v.bytes) return fail(v.error || "ပုံ မမှန်ပါ");
+      const s = await getSettingsMap(db);
+      const keyField = `page_art_${args.slot}_key`;
+      const urlField = `page_art_${args.slot}`;
+      const oldKey = s[keyField] ?? "";
+      const key = `page-art/${args.slot}-${Date.now()}.${v.ext}`;
+      try {
+        await ctx.blobs.put(key, v.bytes, { contentType: v.mime });
+      } catch {
+        return fail("ပုံ သိမ်းလို့ မရပါ — ပြန်ကြိုးစားပါ");
+      }
+      const url = await blobUrlSafe(ctx, key);
+      await setSetting(db, urlField, url);
+      await setSetting(db, keyField, key);
+      if (oldKey && oldKey !== key) {
+        try { await ctx.blobs.delete(oldKey); } catch { /* best-effort */ }
+      }
+      await logAct(db, auth.actor.name, `Page art updated (slot ${args.slot})`);
+      ctx.invalidateQueries();
+      return { ok: true, error: "", image_url: url };
+    },
+  }),
+
+  deletePageArt: defineAction({
+    description: "Staff action: remove uploaded page art, restoring the bundled default image.",
+    request: z.object({
+      actor_player_id: z.number().default(0),
+      session_token: z.string().default(""),
+      slot: z.enum([
+        "challenge_bg",
+        "tournament_bg",
+        "diamond_banner",
+        "diamond_bg",
+        "wallet_bg",
+        "chat_bg",
+        "leaderboard_bg",
+        "leaderboard_frame_bg",
+      ]),
+      confirmed: z.boolean().default(false),
+      totp_code: z.string().default(""),
+    }),
+    response: z.object({ ok: z.boolean(), error: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const auth = await requireOwnerOrAdmin(db, args.actor_player_id, args.session_token);
+      if (auth.error || !auth.actor) return { ok: false, error: auth.error ?? AUTH_ERR };
+      if (!args.confirmed) return { ok: false, error: "Page ပုံ ဖျက်ရန် security confirmation လိုပါတယ်" };
+      const err2fa = await checkAdmin2fa(db, auth.actor.id, args.totp_code);
+      if (err2fa) return { ok: false, error: err2fa };
+      const s = await getSettingsMap(db);
+      const keyField = `page_art_${args.slot}_key`;
+      const urlField = `page_art_${args.slot}`;
+      const oldKey = s[keyField] ?? "";
+      await setSetting(db, urlField, "");
+      await setSetting(db, keyField, "");
+      if (oldKey) {
+        try { await ctx.blobs.delete(oldKey); } catch { /* best-effort */ }
+      }
+      await logAct(db, auth.actor.name, `Page art removed (slot ${args.slot}) — default restored`);
+      ctx.invalidateQueries();
+      return { ok: true, error: "" };
+    },
+  }),
+
+  /* Batch 31: leaderboard board frame color. Same gate as the art
+   * actions: Owner/Admin + security confirmation + TOTP. The color is
+   * a #rrggbb hex string; "" clears it back to the default frame. */
+  setLeaderboardFrameColor: defineAction({
+    description: "Staff action: set the leaderboard board frame color (#rrggbb hex, empty = default frame).",
+    request: z.object({
+      actor_player_id: z.number().default(0),
+      session_token: z.string().default(""),
+      color: z.string().max(20).default(""),
+      confirmed: z.boolean().default(false),
+      totp_code: z.string().default(""),
+    }),
+    response: z.object({ ok: z.boolean(), error: z.string(), color: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const fail = (error: string) => ({ ok: false, error, color: "" });
+      const auth = await requireOwnerOrAdmin(db, args.actor_player_id, args.session_token);
+      if (auth.error || !auth.actor) return fail(auth.error ?? AUTH_ERR);
+      if (!args.confirmed) return fail("Leaderboard ဘောင် အရောင် ပြောင်းရန် security confirmation လိုပါတယ်");
+      const err2fa = await checkAdmin2fa(db, auth.actor.id, args.totp_code);
+      if (err2fa) return fail(err2fa);
+      const color = args.color.trim();
+      if (color !== "" && !/^#[0-9a-fA-F]{6}$/.test(color))
+        return fail("အရောင် ပုံစံ မမှန်ပါ — #rrggbb ပုံစံနဲ့ ထည့်ပါ (ဥပမာ #e9c767)");
+      await setSetting(db, "leaderboard_frame_color", color);
+      await logAct(db, auth.actor.name, `Leaderboard frame color set to ${color || "default"}`);
+      ctx.invalidateQueries();
+      return { ok: true, error: "", color };
     },
   }),
 
