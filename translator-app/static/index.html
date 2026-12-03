@@ -1434,16 +1434,13 @@
     <div id="cvDub"></div>
   </div>
 
-  <div class="card show" id="jobsCard">
-    <h3 style="margin-top:0"><span data-i18n="k228">📋 အလုပ်များ</span> <button class="ghost" id="notifyBtn" style="float:right"><span data-i18n="k229">🔔 ပြီးရင် အသိပေး</span></button></h3>
-    <div id="jobsList"><p class="hint">…</p></div>
-  </div>
-
-  <!-- Build 294: Admin-only paste-back mode — no translation API.
-       The card renders only for admins (loadMe toggles it); the
-       routes live under /api/admin/pasteback, so a non-admin
+  <!-- Build 294/295: Admin-only paste-back mode — no translation API.
+       The card renders only for admins: loadMe toggles the `show`
+       class (the .card stylesheet hides every card unless it has
+       `show` — an inline style.display toggle can NOT reveal it).
+       The routes live under /api/admin/pasteback, so a non-admin
        can never reach them. -->
-  <div class="card" id="pbCard" style="display:none">
+  <div class="card" id="pbCard">
     <h3 style="margin-top:0">✍️ ကိုယ်တိုင် ဘာသာပြန် (Admin သီးသန့်)</h3>
     <p class="hint">ဘာသာပြန် API မသုံးပါ — server က စာသားပဲ ထုတ်ပေးမယ်, AI chat မှာ ကိုယ်တိုင် မြန်မာလို ပြန်ပြီး ဒီမှာ paste လုပ်ပါ, ကျန်တာ (အသံထပ် + စာတန်း + ဗီဒီယို) VPS မှာ run မယ်။ Admin မို့ credit လုံးဝ မဖြတ်ပါ။</p>
     <label>ဗီဒီယိုလင့်ခ်
@@ -1455,6 +1452,11 @@
     </label>
     <p class="err" id="pbErr"></p>
     <button id="pbGo">🎙️ စာသားထုတ်မယ်</button>
+  </div>
+
+  <div class="card show" id="jobsCard">
+    <h3 style="margin-top:0"><span data-i18n="k228">📋 အလုပ်များ</span> <button class="ghost" id="notifyBtn" style="float:right"><span data-i18n="k229">🔔 ပြီးရင် အသိပေး</span></button></h3>
+    <div id="jobsList"><p class="hint">…</p></div>
   </div>
 
   <div class="card" id="reviewCard">
@@ -7632,10 +7634,13 @@ async function loadMe() {
         $("setupUser").value = ME.username || "";
     }
     $("adminCard").classList.toggle("show", !!(ME && ME.role === "admin"));
-    // Build 294: the paste-back card is admin-only — a
-    // customer never sees that this mode exists.
-    if ($("pbCard")) $("pbCard").style.display =
-      (ME && ME.role === "admin") ? "" : "none";
+    // Build 294/295: the paste-back card is admin-only — a
+    // customer never sees that this mode exists. Build 295:
+    // reveal it with the `show` class like every other card —
+    // the .card stylesheet hides cards without `show`, so an
+    // inline style.display toggle could never reveal it.
+    if ($("pbCard")) $("pbCard").classList.toggle("show",
+      !!(ME && ME.role === "admin"));
     // Build 283: the API Token block is admin-only — a
     // customer never sees that a programmatic API exists.
     if ($("apiBlock")) $("apiBlock").style.display =
@@ -8153,6 +8158,6 @@ if ("serviceWorker" in navigator) {
 })();
 </script>
 <p class="brand-foot">LegendDub</p>
-<p class="hint" id="buildTag" data-build="build 294" style="display:none"></p>
+<p class="hint" id="buildTag" data-build="build 295" style="display:none"></p>
 </body>
 </html>
