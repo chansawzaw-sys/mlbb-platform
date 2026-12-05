@@ -1,5 +1,5 @@
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { and, asc, desc, eq, gte, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNull, or, sql } from "drizzle-orm";
 import * as schema from "./schema";
 
 function getDb(ctx: Ctx) {
@@ -13876,6 +13876,270 @@ export const Actions = {
             eq(schema.pushSubscriptions.endpoint, args.endpoint),
           ),
         );
+      ctx.invalidateQueries();
+      return { ok: true, error: "" };
+    },
+  }),
+
+  /* ---------- Batch 32: admin account lookup + delete ----------
+   * lookupPlayer: Owner/Admin search by player name (partial,
+   * case-insensitive, up to 10 matches) or numeric ID (exact). Returns
+   * the admin detail card — Gmail / Google link, role, status, coins,
+   * points, TOTP, push subscription COUNT (never endpoints/keys),
+   * created + last seen. totpSecret / googleSub / push endpoints are
+   * never in any response. Moderators keep adminSearchPlayers; this
+   * action is Owner/Admin only.
+   *
+   * deletePlayer: PERMANENTLY delete a player account (Owner/Admin +
+   * security confirmation + TOTP). This is NOT a ban: no status is set
+   * and nothing is added to any ban list — the row is fully removed so
+   * the same Google account can re-register fresh. Balance + points
+   * are forfeited and the deletion is logged with the amounts.
+   * Match / challenge history stays (other players' records must not
+   * break), as do the coin/points ledgers. Guards refuse deletion
+   * while the player has an active match (leader or team participant),
+   * an open/matched challenge, locked/held coins, pending money
+   * requests, or a team they lead. */
+  lookupPlayer: defineAction({
+    description: "Staff action (Batch 32): look up a player account by name (partial, case-insensitive) or numeric ID (exact) — admin detail incl. Gmail, TOTP, push subscription count, last seen. Owner/Admin only.",
+    request: z.object({
+      query: z.string().max(60).default(""),
+      actor_player_id: z.number().default(0),
+      session_token: z.string().default(""),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string(),
+      players: z.array(
+        playerShape.extend({
+          strikes: z.number(),
+          strikes_detail: z.array(
+            z.object({ source: z.string(), created_at: z.string(), expires_at: z.string() }),
+          ),
+          push_count: z.number(),
+          last_seen_at: z.string().nullable(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const auth = await requireOwnerOrAdmin(db, args.actor_player_id, args.session_token);
+      if (auth.error || !auth.actor)
+        return { ok: false, error: auth.error ?? AUTH_ERR, players: [] };
+      const q = args.query.trim();
+      if (!q) return { ok: false, error: "နာမည် ဒါမှမဟုတ် ID ထည့်ပါ", players: [] };
+      const allDigits = /^\d+$/.test(q);
+      const ql = q.toLowerCase();
+      const all = await db.select().from(schema.players);
+      const matched = all
+        .filter((p) =>
+          allDigits
+            ? p.id === Number(q) || p.mlbbId.includes(q)
+            : p.name.toLowerCase().includes(ql) || p.gameName.toLowerCase().includes(ql),
+        )
+        .sort((a, b) => a.id - b.id)
+        .slice(0, 10);
+      const out = [];
+      for (const p of matched) {
+        const strikes = await activeStrikes(db, p.id);
+        const subs = await db
+          .select({ id: schema.pushSubscriptions.id })
+          .from(schema.pushSubscriptions)
+          .where(eq(schema.pushSubscriptions.playerId, p.id));
+        out.push({
+          ...(await playerOutAsync(ctx, p)),
+          role: effectiveRole(p),
+          strikes: strikes.length,
+          strikes_detail: strikes.map((st) => ({
+            source: st.source,
+            created_at: iso(st.createdAt) ?? "",
+            expires_at: st.expiresAt.toISOString(),
+          })),
+          push_count: subs.length,
+          last_seen_at: iso(p.lastSeenAt),
+        });
+      }
+      return { ok: true, error: "", players: out };
+    },
+  }),
+
+  deletePlayer: defineAction({
+    description: "Staff action (Batch 32): permanently delete a player account (NOT a ban — the same Google account can re-register). Owner/Admin + security confirmation + TOTP. Balance/points are forfeited and logged.",
+    request: z.object({
+      player_id: z.number(),
+      actor_player_id: z.number().default(0),
+      session_token: z.string().default(""),
+      confirmed: z.boolean().default(false),
+      totp_code: z.string().default(""),
+    }),
+    response: z.object({ ok: z.boolean(), error: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const auth = await requireOwnerOrAdmin(db, args.actor_player_id, args.session_token);
+      if (auth.error || !auth.actor) return { ok: false, error: auth.error ?? AUTH_ERR };
+      if (!args.confirmed) return { ok: false, error: "အကောင့် ဖျက်ရန် security confirmation လိုပါတယ်" };
+      const err2fa = await checkAdmin2fa(db, auth.actor.id, args.totp_code);
+      if (err2fa) return { ok: false, error: err2fa };
+      const target = await getPlayer(db, args.player_id);
+      if (!target) return { ok: false, error: "အကောင့် မတွေ့ပါ" };
+      if (target.id === auth.actor.id) return { ok: false, error: "ကိုယ့်အကောင့်ကို ဖျက်လို့ မရပါ" };
+      if (effectiveRole(target) === "owner" || isFixedAdminEmail(target.email))
+        return { ok: false, error: "Owner အကောင့်ကို ဖျက်လို့ မရပါ" };
+      if ((target.lockedCoins ?? 0) > 0 || (target.heldCoins ?? 0) > 0)
+        return {
+          ok: false,
+          error: `Coin ${target.lockedCoins ?? 0} လော့ခ်ကျနေပြီး ${target.heldCoins ?? 0} ဆိုင်းငံ့ထားဆဲ ဖြစ်လို့ အကောင့် ဖျက်လို့ မရပါ — အရင် ရှင်းပြီးမှ ပြန်ဖျက်ပါ`,
+        };
+      // Active match — as a room leader OR as a team participant.
+      const ACTIVE_MATCH = ["ready_check", "live", "result_pending", "disputed"];
+      const asLeader = await db
+        .select()
+        .from(schema.matches)
+        .where(
+          or(
+            eq(schema.matches.playerAId, target.id),
+            eq(schema.matches.playerBId, target.id),
+          ),
+        );
+      const activeLeader = asLeader.find((m) => ACTIVE_MATCH.includes(m.status));
+      if (activeLeader)
+        return {
+          ok: false,
+          error: `ပွဲ #${activeLeader.id} ဆက်လက်နေဆဲ ဖြစ်လို့ အကောင့် ဖျက်လို့ မရပါ — ပွဲ ပြီးမှ ပြန်ဖျက်ပါ`,
+        };
+      const parts = await db
+        .select()
+        .from(schema.matchParticipants)
+        .where(eq(schema.matchParticipants.playerId, target.id));
+      if (parts.length > 0) {
+        const pMatchIds = [...new Set(parts.map((p) => p.matchId))];
+        const pMatches = await db
+          .select()
+          .from(schema.matches)
+          .where(inArray(schema.matches.id, pMatchIds));
+        const activePart = pMatches.find((m) => ACTIVE_MATCH.includes(m.status));
+        if (activePart)
+          return {
+            ok: false,
+            error: `ပွဲ #${activePart.id} (အဖွဲ့လိုက်) ဆက်လက်နေဆဲ ဖြစ်လို့ အကောင့် ဖျက်လို့ မရပါ — ပွဲ ပြီးမှ ပြန်ဖျက်ပါ`,
+          };
+      }
+      // Open / matched challenge — as creator or as the invited player.
+      const openCh = await db
+        .select()
+        .from(schema.challenges)
+        .where(
+          or(
+            eq(schema.challenges.creatorId, target.id),
+            eq(schema.challenges.invitedPlayerId, target.id),
+          ),
+        );
+      const blocking = openCh.find((c) => c.status === "open" || c.status === "matched");
+      if (blocking)
+        return {
+          ok: false,
+          error: `Challenge #${blocking.id} ဖွင့်ထားဆဲ ဖြစ်လို့ အကောင့် ဖျက်လို့ မရပါ — challenge ပိတ်ပြီးမှ ပြန်ဖျက်ပါ`,
+        };
+      // Pending money requests — never delete an account with money
+      // in flight (a top-up waiting approval, a withdrawal, or a
+      // diamond order not yet decided).
+      const pendTop = await db
+        .select()
+        .from(schema.purchaseRequests)
+        .where(
+          and(
+            eq(schema.purchaseRequests.playerId, target.id),
+            eq(schema.purchaseRequests.status, "pending"),
+          ),
+        )
+        .limit(1);
+      if (pendTop[0])
+        return { ok: false, error: "ငွေဖြည့် တောင်းဆိုမှု စောင့်နေဆဲ ဖြစ်လို့ အကောင့် ဖျက်လို့ မရပါ — အရင် ဆုံးဖြတ်ပြီးမှ ပြန်ဖျက်ပါ" };
+      const pendWd = await db
+        .select()
+        .from(schema.withdrawRequests)
+        .where(
+          and(
+            eq(schema.withdrawRequests.playerId, target.id),
+            eq(schema.withdrawRequests.status, "pending"),
+          ),
+        )
+        .limit(1);
+      if (pendWd[0])
+        return { ok: false, error: "ငွေထုတ် တောင်းဆိုမှု စောင့်နေဆဲ ဖြစ်လို့ အကောင့် ဖျက်လို့ မရပါ — အရင် ဆုံးဖြတ်ပြီးမှ ပြန်ဖျက်ပါ" };
+      const pendDia = await db
+        .select()
+        .from(schema.diamondOrders)
+        .where(
+          and(
+            eq(schema.diamondOrders.playerId, target.id),
+            eq(schema.diamondOrders.status, "pending"),
+          ),
+        )
+        .limit(1);
+      if (pendDia[0])
+        return { ok: false, error: "Diamond order စောင့်နေဆဲ ဖြစ်လို့ အကောင့် ဖျက်လို့ မရပါ — အရင် ဆုံးဖြတ်ပြီးမှ ပြန်ဖျက်ပါ" };
+      // Team leader — deleting would orphan the team for its members.
+      const led = await db
+        .select()
+        .from(schema.teams)
+        .where(eq(schema.teams.leaderId, target.id))
+        .limit(1);
+      if (led[0])
+        return {
+          ok: false,
+          error: `အဖွဲ့ "${led[0].name}" ရဲ့ ခေါင်းဆောင် ဖြစ်နေလို့ အကောင့် ဖျက်လို့ မရပါ — ခေါင်းဆောင်ကို အရင် လွှဲပြောင်းပြီးမှ ပြန်ဖျက်ပါ`,
+        };
+      const balance = target.balance ?? 0;
+      const points = target.points ?? 0;
+      // Remove the account's own rows. Match / challenge history,
+      // chat, DMs and the coin/points ledgers stay — other players'
+      // records must not break.
+      await db
+        .delete(schema.pushSubscriptions)
+        .where(eq(schema.pushSubscriptions.playerId, target.id));
+      const notifs = await db
+        .select({ id: schema.notifications.id })
+        .from(schema.notifications)
+        .where(eq(schema.notifications.playerId, target.id));
+      if (notifs.length > 0) {
+        await db
+          .delete(schema.notificationReads)
+          .where(
+            inArray(
+              schema.notificationReads.notificationId,
+              notifs.map((n) => n.id),
+            ),
+          );
+      }
+      await db
+        .delete(schema.notifications)
+        .where(eq(schema.notifications.playerId, target.id));
+      await db
+        .delete(schema.notificationReads)
+        .where(eq(schema.notificationReads.playerId, target.id));
+      await db.delete(schema.sessions).where(eq(schema.sessions.playerId, target.id));
+      await db
+        .delete(schema.playerStrikes)
+        .where(eq(schema.playerStrikes.playerId, target.id));
+      await db
+        .delete(schema.friends)
+        .where(
+          or(
+            eq(schema.friends.playerId, target.id),
+            eq(schema.friends.friendId, target.id),
+          ),
+        );
+      await db
+        .delete(schema.teamMembers)
+        .where(eq(schema.teamMembers.playerId, target.id));
+      await db.delete(schema.dmReads).where(eq(schema.dmReads.playerId, target.id));
+      await db.delete(schema.players).where(eq(schema.players.id, target.id));
+      await logAct(
+        db,
+        auth.actor.name,
+        `အကောင့် ဖျက်ပြီး (${target.name} #${target.id}) — coin ${balance} + point ${points} ပျက် (ban မဟုတ်ပါ)`,
+      );
       ctx.invalidateQueries();
       return { ok: true, error: "" };
     },
