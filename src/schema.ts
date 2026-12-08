@@ -68,6 +68,12 @@ export const players = sqliteTable("players", {
   /** Batch 33: client IP at registration ("" when unavailable — the
    *  managed runtime does not always provide one). */
   registerIp: text("register_ip").notNull().default(""),
+  /** Batch 36: 1 once the player has answered "ဖတ်ပြီးပြီ" (already
+   *  read) on the room-creation rules prompt. The prompt replaces the
+   *  full rules at lobby creation; once set, neither the prompt nor
+   *  the rules are shown at creation again for this player, and
+   *  createChallenge requires it. */
+  rulesAck: integer("rules_ack").notNull().default(0),
   lastSeenAt: ts("last_seen_at"),
   createdAt: ts("created_at"),
 });

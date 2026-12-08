@@ -1554,6 +1554,10 @@ function playerOut(p: PlayerRow, avatarUrl = "") {
     // Batch 33: the player themself sees this (banner + Profile edit);
     // playerPublicOut forces it false for every other viewer.
     mlbb_flagged: p.mlbbFlaggedAt != null,
+    // Batch 36: the player themself sees whether they have answered
+    // the room-creation rules prompt; playerPublicOut forces it false
+    // for every other viewer.
+    rules_ack: p.rulesAck === 1,
     created_at: iso(p.createdAt) ?? "",
   };
 }
@@ -1578,6 +1582,8 @@ function playerPublicOut(p: PlayerRow, viewerId: number | null, avatarUrl = "") 
     suspicious_reason: "",
     // Batch 33: another player's flagged status is never public.
     mlbb_flagged: false,
+    // Batch 36: another player's rules-prompt state is never public.
+    rules_ack: false,
     role: effectiveRole(p),
   };
 }
@@ -1627,6 +1633,7 @@ const playerShape = z.object({
   suspicious: z.boolean(),
   suspicious_reason: z.string(),
   mlbb_flagged: z.boolean(),
+  rules_ack: z.boolean(),
   created_at: z.string(),
 });
 
@@ -4606,6 +4613,7 @@ async function matchOut(
     mlbbVerifiedAt: null,
     mlbbFlaggedAt: null,
     registerIp: "",
+    rulesAck: 0,
     // Unknown/deleted player placeholder is never "online".
     lastSeenAt: new Date(0),
     createdAt: new Date(),
@@ -6490,6 +6498,25 @@ export const Actions = {
     },
   }),
 
+  acknowledgeRules: defineAction({
+    description: "Record that the signed-in player answered 'already read' on the room-creation rules prompt, so it is never shown to them at lobby creation again.",
+    request: z.object({ player_id: z.number(), session_token: z.string().default("") }),
+    response: z.object({ ok: z.boolean(), error: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const me = await playerBySession(db, args.player_id, args.session_token);
+      if (!me) return { ok: false, error: AUTH_ERR };
+      // Idempotent: re-answering simply keeps the flag set.
+      if (me.rulesAck !== 1) {
+        await db
+          .update(schema.players)
+          .set({ rulesAck: 1 })
+          .where(eq(schema.players.id, args.player_id));
+      }
+      return { ok: true, error: "" };
+    },
+  }),
+
   logout: defineAction({
     description: "Sign out: delete the caller's own current session so its token stops working immediately.",
     request: z.object({ player_id: z.number(), session_token: z.string().default("") }),
@@ -6795,6 +6822,11 @@ export const Actions = {
       // room copies — one single source.
       if (!idsComplete(p))
         return { ok: false, error: IDS_GATE_ERR, challenge_id: 0 };
+      // Batch 36: the room-creation rules prompt must have been
+      // answered "ဖတ်ပြီးပြီ" once (acknowledgeRules) before a lobby
+      // can be created — enforced here so no client can skip it.
+      if (p.rulesAck !== 1)
+        return { ok: false, error: "စည်းကမ်းတွေ ဖတ်ပြီးကြောင်း အရင် အတည်ပြုပါ — 'ဖတ်ပြီးပြီ' နှိပ်ပြီးမှ lobby ထောင်လို့ရပါမယ် (Confirm you have read the rules first)", challenge_id: 0 };
       // Arena ↔ size matrix (FINAL 2026-10-28): same rule the wizard and
       // the board filters enforce — a combo outside the 7 allowed ones
       // can never be created, so the fixed rules stamped below always
@@ -7839,7 +7871,7 @@ export const Actions = {
   }),
 
   submitDispute: defineAction({
-    description: "File a dispute from the match-room result flow with 1–10 screenshots; flips the match to disputed for admin resolution.",
+    description: "Attach a side's dispute evidence (1–10 screenshots) to a match that mismatched results already flipped to disputed; a dispute can no longer be opened directly from the result step (Batch 36).",
     request: z.object({
       match_id: z.number(),
       player_id: z.number(),
@@ -7872,8 +7904,13 @@ export const Actions = {
       if (!m.startedAt) return { ok: false, error: "Match မစသေးပါ" };
       if (Date.now() - m.startedAt.getTime() < RESULT_UNLOCK_MS)
         return { ok: false, error: "Dispute တင်ခွင့် မပွင့်သေးပါ — ပွဲစပြီး ၆ မိနစ် ပြည့်မှ တင်နိုင်ပါတယ်" };
-      if (!["live", "result_pending", "disputed"].includes(m.status))
-        return { ok: false, error: "ဒီ match ကို Dispute တင်လို့ မရတော့ပါ" };
+      // Batch 36: a dispute opens ONLY when the two sides' submitted
+      // results differ (submitResult flips the match to "disputed").
+      // This action now only attaches a side's evidence to an
+      // ALREADY-open dispute — it can no longer open one from a live
+      // or result-pending match.
+      if (m.status !== "disputed")
+        return { ok: false, error: "Dispute က ရလဒ် မတူမှသာ ပွင့်ပါတယ် — အရင် အနိုင်/အရှုံး ရလဒ် တင်ပါ (A dispute opens only when both sides submit different results — submit your win/loss result first)" };
       if (args.images.length < 1 || args.images.length > 10)
         return { ok: false, error: "Dispute အတွက် Screenshot ၁ ပုံ မှ ၁၀ ပုံ အထိ တင်ရပါမယ် (1–10 screenshots)" };
       // One filing per player per match — a second side may file its
