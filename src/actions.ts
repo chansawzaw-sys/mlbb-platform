@@ -1,5 +1,5 @@
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { and, asc, desc, eq, gte, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNull, lt, or, sql } from "drizzle-orm";
 import * as schema from "./schema";
 
 function getDb(ctx: Ctx) {
@@ -216,6 +216,12 @@ const DEFAULT_SETTINGS: Record<string, string> = {
   turn_url: "",
   turn_username: "",
   turn_credential: "",
+  // Security batch (2026-12-08, M1): REST secret for time-limited TURN
+  // credentials (coturn use-auth-secret style). Seeded once by migration
+  // 0024 with a random 32-byte hex value; server-side ONLY — never in
+  // settingsOut, never returned to any client. Empty = fall back to the
+  // static turn_username / turn_credential pair above.
+  turn_rest_secret: "",
   google_client_id: "",
   google_enabled: "0",
   google_pending_client_id: "",
@@ -460,6 +466,7 @@ const SETTINGS_KEYS_OWNER_ONLY: string[] = [
   "turn_url",
   "turn_username",
   "turn_credential",
+  "turn_rest_secret",
   "google_client_id",
   "google_enabled",
   "google_pending_client_id",
@@ -2698,12 +2705,20 @@ async function totpValid(secret: string, code: string): Promise<boolean> {
 
 /* ---------- Session auth (server-side authorization) ---------- */
 
+/** M4 (2026-12-08): sessions live 7 days (was 30). playerBySession
+ *  applies a sliding refresh — when less than 3 days remain, the expiry
+ *  is extended back to a full 7 days, so active players stay signed in
+ *  while idle sessions still die in a week. The refresh writes ONLY in
+ *  that <3-days window, never on every action. */
+const SESSION_TTL_MS = 7 * 24 * 3600 * 1000;
+const SESSION_REFRESH_BELOW_MS = 3 * 24 * 3600 * 1000;
+
 async function createSession(db: Db, playerId: number): Promise<string> {
   const token = newSessionToken();
   await db.insert(schema.sessions).values({
     token,
     playerId,
-    expiresAt: new Date(Date.now() + 30 * 24 * 3600 * 1000),
+    expiresAt: new Date(Date.now() + SESSION_TTL_MS),
   });
   return token;
 }
@@ -2721,7 +2736,16 @@ async function playerBySession(
     .limit(1);
   const sess = rows[0];
   if (!sess || sess.playerId !== playerId) return null;
-  if (sess.expiresAt.getTime() < Date.now()) return null;
+  const now = Date.now();
+  if (sess.expiresAt.getTime() < now) return null;
+  if (sess.expiresAt.getTime() - now < SESSION_REFRESH_BELOW_MS) {
+    try {
+      await db
+        .update(schema.sessions)
+        .set({ expiresAt: new Date(now + SESSION_TTL_MS) })
+        .where(eq(schema.sessions.id, sess.id));
+    } catch { /* refresh is best-effort — the session is still valid */ }
+  }
   const p = await getPlayer(db, playerId);
   if (!p || p.status === "perm_banned") return null;
   return p;
@@ -3279,24 +3303,67 @@ async function checkAdmin2fa(
   // 2FA is enforced whenever the acting admin has it enabled — a valid TOTP
   // code is genuinely verified server-side; there is no bypass flag.
   if (actor.totpEnabled !== 1 || !actor.totpSecret) return null;
-  if (!(await totpValid(actor.totpSecret, totpCodeInput)))
+  // H3 (2026-12-08): brute-force throttling. Failures are recorded in
+  // rate_events under `totp-fail:<playerId>`; 5 failures inside 15
+  // minutes lock the admin out of TOTP-gated actions for 15 minutes
+  // (the failures age out of the window). A correct code clears the
+  // failure record immediately.
+  const failKey = `totp-fail:${actor.id}`;
+  const LOCK_WINDOW_MS = 15 * 60 * 1000;
+  const MAX_FAILS = 5;
+  const fails = await countRateEvents(db, failKey, LOCK_WINDOW_MS);
+  if (fails >= MAX_FAILS)
+    return "2FA code အကြိမ်များစွာ မှားယွင်းနေပါတယ် — ၁၅ မိနစ် စောင့်ပြီးမှ ပြန်ကြိုးစားပါ (too many wrong 2FA codes — locked out for 15 minutes)";
+  if (!(await totpValid(actor.totpSecret, totpCodeInput))) {
+    await db.insert(schema.rateEvents).values({ key: failKey });
+    if (fails + 1 >= MAX_FAILS)
+      await logAct(db, actor.name, `2FA LOCKOUT: ${MAX_FAILS} wrong TOTP codes in 15 minutes — TOTP-gated actions locked for 15 minutes`);
     return "Admin 2FA code မှားနေပါတယ် — Authenticator app ထဲက ၆ လုံး code ထည့်ပါ";
+  }
+  if (fails > 0) await clearRateEvents(db, failKey);
   return null;
 }
 
-/** Simple DB-backed rate limit. Returns an error string when over the limit. */
+/** Count rate_events rows for one key inside a window WITHOUT recording
+ *  a new event — the read half shared by rateLimit and the TOTP-failure
+ *  lockout (H3). Uses the (key, created_at) index from migration 0024
+ *  instead of the old full-table scan (H6). */
+async function countRateEvents(db: Db, key: string, windowMs: number): Promise<number> {
+  const since = new Date(Date.now() - windowMs);
+  const rows = await db
+    .select({ id: schema.rateEvents.id })
+    .from(schema.rateEvents)
+    .where(and(eq(schema.rateEvents.key, key), gte(schema.rateEvents.createdAt, since)));
+  return rows.length;
+}
+
+/** Delete every rate_events row for one key (e.g. clearing a TOTP
+ *  failure record after a successful code). */
+async function clearRateEvents(db: Db, key: string): Promise<void> {
+  await db.delete(schema.rateEvents).where(eq(schema.rateEvents.key, key));
+}
+
+/** Simple DB-backed rate limit. Returns an error string when over the limit.
+ *  H6 (2026-12-08): the count is an indexed (key, created_at >= since)
+ *  query — no more full-table SELECT + in-memory filter — and rows older
+ *  than 24h are pruned on every call so the table stays bounded. */
 async function rateLimit(
   db: Db,
   key: string,
   limit: number,
   windowMs: number,
 ): Promise<string | null> {
-  const since = new Date(Date.now() - windowMs);
-  const rows = await db.select().from(schema.rateEvents);
-  const recent = rows.filter((r) => r.key === key && r.createdAt >= since);
-  if (recent.length >= limit)
+  const recentCount = await countRateEvents(db, key, windowMs);
+  if (recentCount >= limit)
     return "ခဏခဏ လုပ်ဆောင်နေပါတယ် — ခဏစောင့်ပြီး ပြန်ကြိုးစားပါ (spam protection)";
   await db.insert(schema.rateEvents).values({ key });
+  // Housekeeping: nothing reads rate_events older than 24h (the longest
+  // window in use is 1h), so drop them to keep the table small.
+  try {
+    await db
+      .delete(schema.rateEvents)
+      .where(lt(schema.rateEvents.createdAt, new Date(Date.now() - 24 * 3600 * 1000)));
+  } catch { /* housekeeping only — never fail the caller's action */ }
   return null;
 }
 
@@ -4621,11 +4688,44 @@ async function matchOut(
   };
 }
 
+/** base64(HMAC-SHA1(secret, message)) — the coturn REST / time-limited
+ *  credential signature (M1). Uses WebCrypto like totpCode above. */
+async function hmacSha1Base64(secret: string, message: string): Promise<string> {
+  const subtle = crypto.subtle as unknown as {
+    importKey: (f: string, d: unknown, a: unknown, e: boolean, u: string[]) => Promise<CryptoKey>;
+    sign: (a: unknown, k: CryptoKey, d: unknown) => Promise<ArrayBuffer>;
+  };
+  const enc = new TextEncoder();
+  const key = await subtle.importKey(
+    "raw",
+    enc.encode(secret),
+    { name: "HMAC", hash: "SHA-1" },
+    false,
+    ["sign"],
+  );
+  const sig = new Uint8Array(await subtle.sign("HMAC", key, enc.encode(message)));
+  let bin = "";
+  for (const b of sig) bin += String.fromCharCode(b);
+  return btoa(bin);
+}
+
 /** ICE servers for voice: public STUN for everyone; the admin-configured
  *  TURN relay ONLY for match participants/staff (priv) — TURN is what lets
  *  two phones behind symmetric/carrier-grade NAT actually connect, and its
- *  credential is handed out only to the two players in the room. */
-function iceServersFor(s: Record<string, string>, priv: boolean) {
+ *  credential is handed out only to the two players in the room.
+ *  M1 (2026-12-08): when the OWNER_ONLY `turn_rest_secret` setting exists,
+ *  priv callers get a TIME-LIMITED credential instead of the shared static
+ *  one — username `<expiryEpoch>:m<matchId>p<playerId>` (expiry = now +
+ *  2h), credential = base64(HMAC-SHA1(secret, username)), the coturn
+ *  use-auth-secret scheme. When no secret is configured, the static
+ *  turn_username / turn_credential pair is used exactly as before — the
+ *  static path is kept as a permanent fallback so voice never breaks. */
+async function iceServersFor(
+  s: Record<string, string>,
+  priv: boolean,
+  matchId?: number,
+  playerId?: number,
+) {
   const list: { urls: string[]; username: string; credential: string }[] = [
     {
       urls: [
@@ -4642,6 +4742,21 @@ function iceServersFor(s: Record<string, string>, priv: boolean) {
   ];
   const turnUrl = (s["turn_url"] ?? "").trim();
   if (priv && turnUrl) {
+    const restSecret = (s["turn_rest_secret"] ?? "").trim();
+    if (restSecret) {
+      const expiry = Math.floor(Date.now() / 1000) + 2 * 3600;
+      const username = `${expiry}:m${matchId ?? 0}p${playerId ?? 0}`;
+      let credential = "";
+      try {
+        credential = await hmacSha1Base64(restSecret, username);
+      } catch { credential = ""; }
+      if (credential) {
+        list.push({ urls: [turnUrl], username, credential });
+        return list;
+      }
+      // Signing failed (should not happen) — fall through to the static
+      // credential rather than handing out a broken one.
+    }
     list.push({
       urls: [turnUrl],
       username: (s["turn_username"] ?? "").trim(),
@@ -6254,6 +6369,43 @@ export const Actions = {
     },
   }),
 
+  logout: defineAction({
+    description: "Sign out: delete the caller's own current session so its token stops working immediately.",
+    request: z.object({ player_id: z.number(), session_token: z.string().default("") }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      // Delete by (token, player) pair — a caller can only ever kill a
+      // session that is genuinely theirs; an unknown/expired token is a
+      // no-op success so the client can always finish signing out.
+      if (args.session_token && args.player_id) {
+        await db
+          .delete(schema.sessions)
+          .where(
+            and(
+              eq(schema.sessions.token, args.session_token),
+              eq(schema.sessions.playerId, args.player_id),
+            ),
+          );
+      }
+      return { ok: true };
+    },
+  }),
+
+  logoutAll: defineAction({
+    description: "Sign out everywhere: delete ALL of the caller's sessions (every device) after verifying the current one.",
+    request: z.object({ player_id: z.number(), session_token: z.string().default("") }),
+    response: z.object({ ok: z.boolean(), error: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const me = await playerBySession(db, args.player_id, args.session_token);
+      if (!me) return { ok: false, error: AUTH_ERR };
+      await db.delete(schema.sessions).where(eq(schema.sessions.playerId, me.id));
+      await logAct(db, me.name, "Logged out of ALL sessions (logoutAll)");
+      return { ok: true, error: "" };
+    },
+  }),
+
   searchAll: defineAction({
     description: "Search players, teams, and tournaments by name or ID for the global search box.",
     request: z.object({
@@ -7159,7 +7311,7 @@ export const Actions = {
         .limit(1);
       const m = rows[0];
       if (!m)
-        return { match: null, chat: [], result_unlocked: false, unlock_at: null, disputes: [], viewer_join_side: null, friend_states: {}, heroes: heroesFor(""), ice_servers: iceServersFor(s, false) };
+        return { match: null, chat: [], result_unlocked: false, unlock_at: null, disputes: [], viewer_join_side: null, friend_states: {}, heroes: heroesFor(""), ice_servers: await iceServersFor(s, false) };
       // Privacy gate (M3): chat history and evidence URLs go ONLY to the
       // match's participants or staff. Match ids are sequential, so an
       // ungated read would leak every room's chat + screenshots to anyone.
@@ -7178,7 +7330,7 @@ export const Actions = {
       // — a non-participant (including a logged-out caller) gets no match
       // payload at all, so finished rooms can't be enumerated by id.
       if (m.status === "completed" && !priv)
-        return { match: null, chat: [], result_unlocked: false, unlock_at: null, disputes: [], viewer_join_side: null, friend_states: {}, heroes: heroesFor(m.bannedHeroes), ice_servers: iceServersFor(s, false) };
+        return { match: null, chat: [], result_unlocked: false, unlock_at: null, disputes: [], viewer_join_side: null, friend_states: {}, heroes: heroesFor(m.bannedHeroes), ice_servers: await iceServersFor(s, false) };
       const chat = priv
         ? await db
             .select()
@@ -7227,7 +7379,7 @@ export const Actions = {
         unlock_at: unlockAt ? unlockAt.toISOString() : null,
         disputes: priv ? await disputesForMatch(ctx, db, m.id) : [],
         viewer_join_side: viewer ? await joinableSideFor(db, m, viewer.id) : null,
-        ice_servers: iceServersFor(s, priv),
+        ice_servers: await iceServersFor(s, priv, m.id, viewer?.id ?? 0),
       };
     },
   }),
@@ -7627,7 +7779,12 @@ export const Actions = {
       const keys: string[] = [];
       try {
         for (let i = 0; i < validated.length; i++) {
-          const key = `dispute/${m.id}/${args.player_id}-${i}-${Date.now()}.${validated[i]!.ext}`;
+          // H2 (2026-12-08): random suffix (>= 8 hex chars from 8 random
+          // bytes) so dispute evidence keys cannot be guessed from the
+          // timestamp alone — the old key was matchId/playerId/index/time
+          // only, all enumerable.
+          const randHex = Array.from(cryptoRandomBytes(8), (b) => b.toString(16).padStart(2, "0")).join("");
+          const key = `dispute/${m.id}/${args.player_id}-${i}-${Date.now()}-${randHex}.${validated[i]!.ext}`;
           await ctx.blobs.put(key, validated[i]!.bytes, { contentType: validated[i]!.mime });
           keys.push(key);
         }
@@ -12580,6 +12737,27 @@ export const Actions = {
       }
       const changed = Object.keys(args.values).join(", ");
       await logAct(db, actorName, `Settings updated: ${changed}`);
+      // M5 (2026-12-08): alert the Owner chat on Telegram whenever a
+      // PRICING key actually changes value — who changed it, which key,
+      // old value → new value. Uses the existing telegramSend route,
+      // which targets the telegram_chat_id (owner chat) setting. Only
+      // real changes alert: a key re-saved with its existing value is
+      // silent. Fail-soft like every other Telegram dispatch.
+      {
+        const pricingChanges = SETTINGS_KEYS_PRICING.filter(
+          (k) => args.values[k] !== undefined && (before[k] ?? "") !== args.values[k],
+        );
+        if (pricingChanges.length > 0) {
+          const lines = pricingChanges.map(
+            (k) => `• ${k}: ${before[k] ?? ""} → ${args.values[k]}`,
+          );
+          const afterMap = await getSettingsMap(db);
+          await telegramSend(
+            afterMap,
+            `💰 Fight for Legendary — ဈေးနှုန်း setting ပြောင်းလဲမှု\nပြောင်းသူ: ${actorName}\n${lines.join("\n")}`,
+          ).catch(() => ({ sent: false, error: "" }));
+        }
+      }
       if (args.values["announcement_my"] || args.values["announcement_en"]) {
         const body = args.values["announcement_my"] || args.values["announcement_en"] || "";
         await notify(db, {
@@ -13241,6 +13419,9 @@ export const Actions = {
       player_id: z.number(),
       session_token: z.string().default(""),
       code: z.string().default(""),
+      // M7 (2026-12-08): a RE-setup (a secret already exists) requires
+      // confirmed=true plus a valid code from the EXISTING secret.
+      confirmed: z.boolean().default(false),
     }),
     response: z.object({
       ok: z.boolean(),
@@ -13260,13 +13441,39 @@ export const Actions = {
         return fail("2FA ကို admin role ရှိသူတွေပဲ သုံးနိုင်ပါတယ်");
       if (args.action === "setup") {
         if (p.totpEnabled === 1) return fail("2FA ဖွင့်ထားပြီးသားပါ — အရင် ပိတ်ပြီးမှ အသစ် setup လုပ်ပါ");
+        // M7 (2026-12-08): setup attempts are rate-limited per player
+        // (5/hour) so the endpoint cannot be used to churn secrets.
+        const rlSetup = await rateLimit(db, `totp-setup:${p.id}`, 5, 60 * 60 * 1000);
+        if (rlSetup) return fail(rlSetup);
+        // M7: RE-setup — a secret already exists (e.g. setup started but
+        // never enabled, or a secret left over from a disabled cycle
+        // that kept one). Replacing it requires the security
+        // confirmation PLUS a currently-valid code from the EXISTING
+        // secret, so a hijacked session alone cannot silently swap in
+        // an attacker-controlled authenticator.
+        const isReSetup = (p.totpSecret ?? "") !== "";
+        if (isReSetup) {
+          if (!args.confirmed)
+            return fail("2FA secret အသစ် ပြန်ထုတ်ရန် security confirmation လိုပါတယ် — အရင် secret ရှိပြီးသားပါ (re-setup needs confirmation)");
+          if (!(await totpValid(p.totpSecret, args.code)))
+            return fail("လက်ရှိ 2FA code မှန်ရပါမယ် — အရင် Authenticator ထဲက ၆ လုံး code ထည့်ပါ (re-setup needs a valid code from the existing secret)");
+        }
         const secret = randomBase32Secret();
         await db
           .update(schema.players)
           .set({ totpSecret: secret })
           .where(eq(schema.players.id, p.id));
         const url = `otpauth://totp/MLBB%20Platform:${encodeURIComponent(p.name)}?secret=${secret}&issuer=MLBB%20Platform`;
-        await logAct(db, p.name, "2FA setup started");
+        await logAct(db, p.name, isReSetup ? "2FA RE-SETUP: existing secret replaced (confirmed + valid current code)" : "2FA setup started");
+        if (isReSetup) {
+          // Alert the Owner chat — a re-setup is exactly the moment an
+          // account takeover would try to lock the real owner out.
+          const sMap = await getSettingsMap(db);
+          await telegramSend(
+            sMap,
+            `🔐 Fight for Legendary — 2FA re-setup သတိပေးချက်\n${p.name} က 2FA secret အသစ် ပြန်ထုတ်ပါတယ် (အရင် secret အစားထိုးပြီး)။ သင် မဟုတ်ရင် ချက်ချင်း စစ်ဆေးပါ။`,
+          ).catch(() => ({ sent: false, error: "" }));
+        }
         return { ok: true, error: "", secret, otpauth_url: url, enabled: false };
       }
       if (args.action === "enable") {
@@ -13493,7 +13700,7 @@ export const Actions = {
         lastSeenAt: iso(p.lastSeenAt),
       }));
       tables["settings"] = (await db.select().from(schema.settings)).map((r) =>
-        r.key === "telegram_bot_token" || r.key === "turn_credential" ? { ...r, value: "***" } : r,
+        r.key === "telegram_bot_token" || r.key === "turn_credential" || r.key === "turn_rest_secret" ? { ...r, value: "***" } : r,
       );
       tables["challenges"] = (await db.select().from(schema.challenges)).map((r) => ({ ...r, createdAt: iso(r.createdAt) }));
       tables["matches"] = (await db.select().from(schema.matches)).map((r) => ({

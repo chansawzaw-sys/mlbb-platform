@@ -24,7 +24,7 @@ import { drizzle } from "drizzle-orm/bun-sqlite";
 import { eq } from "drizzle-orm";
 import { migrate } from "drizzle-orm/bun-sqlite/migrator";
 import { isAction } from "@hatch/space-sdk";
-import { Actions } from "./src/actions";
+import { Actions, FIXED_ADMIN_EMAIL } from "./src/actions";
 import * as schema from "./src/schema";
 import { LocalBlobStore } from "./src/blobs";
 
@@ -313,6 +313,92 @@ function buildCtx(internal = false, clientIp?: string | null) {
   };
 }
 
+// --- H5: global per-IP rate limit (spam/flood protection) ------------------
+// Applies to POST /actions only; /health and static assets are not counted.
+// googleLogin gets a stricter bucket because it triggers an outbound Google
+// tokeninfo fetch (amplification). Buckets are in-memory, one 60s window
+// per key; stale entries are pruned when the map grows.
+const GLOBAL_RATE_LIMIT = 300; // requests/min per client IP
+const GOOGLE_LOGIN_RATE_LIMIT = 10; // googleLogin calls/min per client IP
+const RATE_WINDOW_MS = 60_000;
+const ipRateBuckets = new Map<string, { count: number; windowStart: number }>();
+function rateLimited(bucketKey: string, limit: number): boolean {
+  const now = Date.now();
+  const b = ipRateBuckets.get(bucketKey);
+  if (!b || now - b.windowStart >= RATE_WINDOW_MS) {
+    ipRateBuckets.set(bucketKey, { count: 1, windowStart: now });
+    if (ipRateBuckets.size > 20000) {
+      for (const [k, v] of ipRateBuckets) {
+        if (now - v.windowStart >= RATE_WINDOW_MS) ipRateBuckets.delete(k);
+      }
+    }
+    return false;
+  }
+  b.count += 1;
+  return b.count > limit;
+}
+
+// --- H2: private-blob authorization ---------------------------------------
+// Keys under dispute/ (dispute screenshots) and proofs/ (payment proofs)
+// are private. Everything else the app stores (avatars, art, slides, BGM,
+// payment QR) is public by design and needs no session. A private blob may
+// be fetched only by:
+//   - dispute/<matchId>/... : a participant of that match, or staff
+//   - proofs/p<playerId>/...: that player, or staff
+//   - anything else private: staff only
+// Staff = effective owner/admin role (same rule as the actions: fixed admin
+// Gmail is owner, a stored "owner" role on any other account is demoted).
+function effectiveStaffRole(email: string, storedRole: string): string {
+  if ((email ?? "").trim().toLowerCase() === FIXED_ADMIN_EMAIL) return "owner";
+  if (storedRole === "owner") return "player";
+  return storedRole;
+}
+
+async function authorizePrivateBlob(
+  key: string,
+  playerId: number,
+  sessionToken: string,
+): Promise<boolean> {
+  if (!playerId || !sessionToken) return false;
+  const sess = await db
+    .select()
+    .from(schema.sessions)
+    .where(eq(schema.sessions.token, sessionToken))
+    .limit(1);
+  const s = sess[0];
+  if (!s || s.playerId !== playerId) return false;
+  if (s.expiresAt.getTime() < Date.now()) return false;
+  const players = await db
+    .select()
+    .from(schema.players)
+    .where(eq(schema.players.id, playerId))
+    .limit(1);
+  const p = players[0];
+  if (!p || p.status === "perm_banned") return false;
+  const role = effectiveStaffRole(p.email ?? "", (p as { role?: string }).role ?? "player");
+  if (role === "owner" || role === "admin") return true;
+  const parts = key.split("/");
+  if (parts[0] === "dispute" && parts[1]) {
+    const matchId = Number(parts[1]);
+    if (Number.isInteger(matchId) && matchId > 0) {
+      const m = await db
+        .select()
+        .from(schema.matches)
+        .where(eq(schema.matches.id, matchId))
+        .limit(1);
+      const row = m[0];
+      if (row && (row.playerAId === playerId || row.playerBId === playerId)) return true;
+    }
+    return false;
+  }
+  if (parts[0] === "proofs" && parts[1]) {
+    const m = /^p(\d+)$/.exec(parts[1]);
+    if (m && Number(m[1]) === playerId) return true;
+    return false;
+  }
+  return false;
+}
+
 function json(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
     status,
@@ -328,6 +414,13 @@ async function handleAction(req: Request, clientIp: string | null): Promise<Resp
     return json({ error: "invalid JSON body" }, 400);
   }
   const actionName = typeof body.action === "string" ? body.action : "";
+  // H5: googleLogin triggers an outbound Google fetch, so it gets its own
+  // stricter per-IP bucket on top of the global /actions bucket.
+  if (slugifyActionName(actionName) === "google_login") {
+    if (rateLimited(`googlelogin:${clientIp ?? "unknown"}`, GOOGLE_LOGIN_RATE_LIMIT)) {
+      return json({ error: "Login ကို ခဏခဏ ကြိုးစားနေပါတယ် — ခဏစောင့်ပြီး ပြန်ကြိုးစားပါ" }, 429);
+    }
+  }
   const definition = actionsByName.get(actionName) ?? actionsByName.get(slugifyActionName(actionName));
   if (!definition) {
     return json({ error: `action '${actionName}' is not defined` }, 404);
@@ -467,6 +560,12 @@ async function handleTelegramTextCommand(
       await reply(`Package #${id} မတွေ့ပါ`);
       return;
     }
+    // M6: log every Telegram price change (the reply below is the
+    // confirmation summary back to the admin chat).
+    await db.insert(schema.activityLog).values({
+      actor: "telegram-admin",
+      action: `Diamond package #${id} (${upd[0]!.name}, 💎 ${upd[0]!.diamonds.toLocaleString()}) price set to 🪙 ${coins.toLocaleString()} coins (via Telegram /diamond_price)`,
+    });
     await reply(`✅ Package #${id} (${upd[0]!.name}, 💎 ${upd[0]!.diamonds.toLocaleString()}) ဈေးနှုန်း → 🪙 ${coins.toLocaleString()} coins`);
     return;
   }
@@ -491,6 +590,11 @@ async function handleTelegramTextCommand(
       .update(schema.diamondPackages)
       .set({ enabled: next })
       .where(eq(schema.diamondPackages.id, id));
+    // M6: log every Telegram toggle (the reply below is the confirmation).
+    await db.insert(schema.activityLog).values({
+      actor: "telegram-admin",
+      action: `Diamond package #${id} (${pk.name}) ${next === 1 ? "enabled" : "disabled"} (via Telegram /diamond_toggle)`,
+    });
     await reply(`${next === 1 ? "✅ ဖွင့်လိုက်ပါပြီ" : "❌ ပိတ်လိုက်ပါပြီ"} — Package #${id} (${pk.name})`);
   }
 }
@@ -628,17 +732,41 @@ const server = Bun.serve({
     }
     if (req.method === "POST" && (path === "/actions" || path.endsWith("/actions"))) {
       const peer = server.requestIP(req)?.address ?? "";
-      return handleAction(req, clientSourceFor(req, peer));
+      const clientIp = clientSourceFor(req, peer);
+      // H5: global per-IP rate limit (300 req/min). Heartbeat and every
+      // other action count toward the same bucket.
+      if (rateLimited(`global:${clientIp ?? "unknown"}`, GLOBAL_RATE_LIMIT)) {
+        return json({ error: "ခဏခဏ တောင်းဆိုနေပါတယ် — ခဏစောင့်ပြီး ပြန်ကြိုးစားပါ (rate limit)" }, 429);
+      }
+      return handleAction(req, clientIp);
     }
     if (req.method === "GET" && path.startsWith("/blobs/")) {
       const found = await blobs.fileForToken(decodeURIComponent(path.slice("/blobs/".length)));
       if (!found) return new Response("not found", { status: 404 });
-      // Blob tokens are unique per upload (a replacement gets a NEW
-      // URL), so blobs are immutable at a given URL — cache for 30 days.
+      if (found.visibility === "public") {
+        // Public blobs (avatars, art, slides, BGM, payment QR) are
+        // immutable at a given URL — cache for 30 days.
+        return new Response(found.file, {
+          headers: {
+            "content-type": found.contentType,
+            "cache-control": "public, max-age=2592000, immutable",
+          },
+        });
+      }
+      // H2: private blobs (dispute screenshots, payment proofs) need a
+      // valid player session (?s=token&p=playerId, appended by the client)
+      // and authorization for the underlying resource. No long cache.
+      const url = new URL(req.url);
+      const ok = await authorizePrivateBlob(
+        found.key,
+        Number(url.searchParams.get("p") ?? 0),
+        url.searchParams.get("s") ?? "",
+      );
+      if (!ok) return new Response("forbidden", { status: 403 });
       return new Response(found.file, {
         headers: {
           "content-type": found.contentType,
-          "cache-control": "public, max-age=2592000, immutable",
+          "cache-control": "private, no-store",
         },
       });
     }

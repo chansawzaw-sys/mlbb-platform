@@ -229,14 +229,15 @@ export class LocalBlobStore {
     return new Uint8Array(await file.arrayBuffer());
   }
 
-  /** Serve helper for GET /blobs/<token>: returns file + content type. */
-  async fileForToken(token: string): Promise<{ file: ReturnType<typeof Bun.file>; contentType: string } | null> {
+  /** Serve helper for GET /blobs/<token>: returns file + content type, plus
+   *  the key and visibility so the server can authorize private blobs (H2). */
+  async fileForToken(token: string): Promise<{ file: ReturnType<typeof Bun.file>; contentType: string; key: string; visibility: "private" | "public" } | null> {
     const key = decodeBlobKeyToken(token);
     if (!key) return null;
     const row = this.row(key);
     if (!row) return null;
     const file = Bun.file(this.objectPathForId(row.object_id));
     if (!(await file.exists())) return null;
-    return { file, contentType: row.content_type };
+    return { file, contentType: row.content_type, key, visibility: row.visibility === "public" ? "public" : "private" };
   }
 }

@@ -122,7 +122,7 @@ docker run -d \
   --restart unless-stopped \
   -e PORT="$CONTAINER_PORT" \
   -v "$DATA_DIR_HOST":/data \
-  -p "$HOST_PORT":"$CONTAINER_PORT" \
+  -p "127.0.0.1:$HOST_PORT":"$CONTAINER_PORT" \
   "$IMAGE_TAG"
 
 # --- 8. health check -------------------------------------------------------------------
@@ -179,7 +179,7 @@ chmod 600 "$TURN_CONF"
 ufw allow "${TURN_PORT}/tcp" || true
 ufw allow "${TURN_PORT}/udp" || true
 ufw allow "${TURN_MIN_PORT}:${TURN_MAX_PORT}/udp" || true
-docker pull coturn/coturn:latest
+docker pull coturn/coturn:latest@sha256:ccdbc51e6f072130b0fc9eebda21f8d026d0a25581746c52557e887818011a3f
 if docker ps -a --format '{{.Names}}' | grep -qx 'coturn'; then
   docker rm -f coturn
 fi
@@ -188,7 +188,7 @@ docker run -d \
   --restart unless-stopped \
   --network host \
   -v "$TURN_CONF":/etc/coturn/turnserver.conf:ro \
-  coturn/coturn:latest \
+  coturn/coturn:latest@sha256:ccdbc51e6f072130b0fc9eebda21f8d026d0a25581746c52557e887818011a3f \
   -c /etc/coturn/turnserver.conf
 sleep 2
 docker ps --filter name=coturn --format 'coturn: {{.Status}}'
