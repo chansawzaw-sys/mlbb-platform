@@ -339,11 +339,12 @@ function rateLimited(bucketKey: string, limit: number): boolean {
 }
 
 // --- H2: private-blob authorization ---------------------------------------
-// Keys under dispute/ (dispute screenshots) and proofs/ (payment proofs)
-// are private. Everything else the app stores (avatars, art, slides, BGM,
-// payment QR) is public by design and needs no session. A private blob may
-// be fetched only by:
+// Public by key prefix (see isPublicBlobKey in src/blobs.ts): avatars/,
+// team-logos/, home-art/, page-art/, slides/, wizard-art/, bgm/,
+// payments/ — no session needed. Private: dispute/, proofs/, evidence/,
+// report-evidence/, and anything else. A private blob may be fetched only by:
 //   - dispute/<matchId>/... : a participant of that match, or staff
+//   - evidence/<matchId>/...: a participant of that match, or staff
 //   - proofs/p<playerId>/...: that player, or staff
 //   - anything else private: staff only
 // Staff = effective owner/admin role (same rule as the actions: fixed admin
@@ -391,6 +392,23 @@ async function authorizePrivateBlob(
     }
     return false;
   }
+  // H2 fix (2026-12-08): match result evidence has the same shape as a
+  // dispute key (evidence/<matchId>/...) and the same audience — the two
+  // players in the match, or staff. Without this branch it fell through
+  // to staff-only and players saw broken result images.
+  if (parts[0] === "evidence" && parts[1]) {
+    const matchId = Number(parts[1]);
+    if (Number.isInteger(matchId) && matchId > 0) {
+      const m = await db
+        .select()
+        .from(schema.matches)
+        .where(eq(schema.matches.id, matchId))
+        .limit(1);
+      const row = m[0];
+      if (row && (row.playerAId === playerId || row.playerBId === playerId)) return true;
+    }
+    return false;
+  }
   if (parts[0] === "proofs" && parts[1]) {
     const m = /^p(\d+)$/.exec(parts[1]);
     if (m && Number(m[1]) === playerId) return true;
@@ -416,7 +434,11 @@ async function handleAction(req: Request, clientIp: string | null): Promise<Resp
   const actionName = typeof body.action === "string" ? body.action : "";
   // H5: googleLogin triggers an outbound Google fetch, so it gets its own
   // stricter per-IP bucket on top of the global /actions bucket.
-  if (slugifyActionName(actionName) === "google_login") {
+  // NOTE: slugifyActionName("googleLogin") is "googlelogin" (the slugifier
+  // only inserts "_" at non-alphanumeric separators, and "googleLogin" has
+  // none) — comparing against "google_login" made this bucket dead code
+  // until the 2026-12-08 fix.
+  if (slugifyActionName(actionName) === "googlelogin") {
     if (rateLimited(`googlelogin:${clientIp ?? "unknown"}`, GOOGLE_LOGIN_RATE_LIMIT)) {
       return json({ error: "Login ကို ခဏခဏ ကြိုးစားနေပါတယ် — ခဏစောင့်ပြီး ပြန်ကြိုးစားပါ" }, 429);
     }

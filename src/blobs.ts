@@ -34,6 +34,28 @@ export interface BlobMetadata {
 
 const DEFAULT_CONTENT_TYPE = "application/octet-stream";
 
+// H2 (2026-12-08): which blob keys are public by design. The app never
+// passes `public: true` at put() time, so the stored visibility flag is
+// unreliable (everything lands as "private"); the key prefix is the
+// source of truth. Public: avatars, team logos, all art/slides, BGM,
+// payment QRs. Private: dispute + payment proofs + match evidence +
+// report evidence (authorized per-key in server.ts authorizePrivateBlob).
+// Any future/unknown prefix fails closed to private.
+export const PUBLIC_BLOB_PREFIXES = [
+  "avatars/",
+  "team-logos/",
+  "home-art/",
+  "page-art/",
+  "slides/",
+  "wizard-art/",
+  "bgm/",
+  "payments/",
+] as const;
+
+export function isPublicBlobKey(key: string): boolean {
+  return PUBLIC_BLOB_PREFIXES.some((p) => key.startsWith(p));
+}
+
 function validateKey(key: string): string {
   const trimmed = key.trim();
   if (!trimmed) throw new Error("ctx.blobs requires a non-empty key");
@@ -176,7 +198,7 @@ export class LocalBlobStore {
         options?.contentType?.trim() || DEFAULT_CONTENT_TYPE,
         size,
         etagForBytes(bytes),
-        options?.public ? "public" : "private",
+        (options?.public ?? isPublicBlobKey(normalizedKey)) ? "public" : "private",
         existing?.created_at_ms ?? nowMs,
         nowMs,
         objectId,
@@ -238,6 +260,9 @@ export class LocalBlobStore {
     if (!row) return null;
     const file = Bun.file(this.objectPathForId(row.object_id));
     if (!(await file.exists())) return null;
-    return { file, contentType: row.content_type, key, visibility: row.visibility === "public" ? "public" : "private" };
+    // H2: visibility is derived from the key prefix, not the stored flag
+    // (nothing ever passes `public: true` at put time, so the stored flag
+    // says "private" for public art too). See isPublicBlobKey above.
+    return { file, contentType: row.content_type, key, visibility: isPublicBlobKey(key) ? "public" : "private" };
   }
 }
