@@ -9305,6 +9305,13 @@ export const Actions = {
         return fail(`အနည်းဆုံး ${minCoins.toLocaleString()} coins မှ ထုတ်လို့ရပါတယ် (Minimum withdrawal is ${minCoins.toLocaleString()} coins)`);
       if (p.balance < args.coins)
         return fail(`Balance မလုံလောက်ပါ — သုံးနိုင်သော coin: ${p.balance.toLocaleString()} (Insufficient balance)`);
+      // Batch 41 (owner rule): after a withdrawal the account must keep
+      // at least the withdraw_min_coins amount — max withdrawable is
+      // balance − minCoins, so the account can no longer be emptied to
+      // 0. Uses the same p.balance figure as the check above, so
+      // locked/held coins are handled consistently.
+      if (p.balance - args.coins < minCoins)
+        return fail(`အနည်းဆုံး ${minCoins.toLocaleString()} coin အကောင့်ထဲ ချန်ထားရပါမယ် — ထုတ်ပြီးနောက် လက်ကျန် ${minCoins.toLocaleString()} coin ရှိရပါမယ် (Keep at least ${minCoins.toLocaleString()} coins in your account — your balance after withdrawing must stay at ${minCoins.toLocaleString()} or more)`);
       // Daily cap: today's pending + paid withdrawals (UTC day) count
       // against it; rejected/expired ones do not.
       const dailyCap = numSetting(s, "withdraw_max_coins_per_day", 100000);
