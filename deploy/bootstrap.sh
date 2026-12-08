@@ -176,6 +176,19 @@ denied-peer-ip=172.16.0.0-172.31.255.255
 denied-peer-ip=192.168.0.0-192.168.255.255
 EOF
 chmod 600 "$TURN_CONF"
+# M1 (security batch): time-limited TURN credentials. The app generates
+# per-match credentials from the turn_rest_secret setting (seeded by
+# migration 0027); coturn validates them with static-auth-secret. The
+# static lt-cred-mech user above stays as fallback. If the secret is not
+# in the DB yet (pre-migration), skip silently — voice keeps working.
+apt-get install -y sqlite3 >/dev/null 2>&1 || true
+if command -v sqlite3 >/dev/null 2>&1 && [ -f "$DATA_DIR_HOST/app.db" ]; then
+  REST_SECRET="$(sqlite3 "$DATA_DIR_HOST/app.db" "SELECT value FROM settings WHERE key='turn_rest_secret';" 2>/dev/null || echo '')"
+  if [ -n "$REST_SECRET" ]; then
+    printf 'use-auth-secret\nstatic-auth-secret=%s\ntotal-quota=100\nbps-cap=256000\n' "$REST_SECRET" >> "$TURN_CONF"
+    echo "TURN REST auth-secret configured (time-limited credentials)."
+  fi
+fi
 ufw allow "${TURN_PORT}/tcp" || true
 ufw allow "${TURN_PORT}/udp" || true
 ufw allow "${TURN_MIN_PORT}:${TURN_MAX_PORT}/udp" || true
