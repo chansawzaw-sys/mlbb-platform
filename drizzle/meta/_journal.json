@@ -1,174 +1,195 @@
 {
-  "version": "7",
-  "dialect": "sqlite",
-  "entries": [
-    {
-      "idx": 0,
-      "version": "6",
-      "when": 1792749425283,
-      "tag": "0001_initial",
-      "breakpoints": true
-    },
-    {
-      "idx": 1,
-      "version": "6",
-      "when": 1792749425283,
-      "tag": "0002_platform_schema",
-      "breakpoints": true
-    },
-    {
-      "idx": 2,
-      "version": "6",
-      "when": 1792750406035,
-      "tag": "0003_integrations_2fa_voice_backup",
-      "breakpoints": true
-    },
-    {
-      "idx": 3,
-      "version": "6",
-      "when": 1792751523224,
-      "tag": "0004_security_fixed_admin_sessions_purchases",
-      "breakpoints": true
-    },
-    {
-      "idx": 4,
-      "version": "6",
-      "when": 1792809551603,
-      "tag": "0005_add_avatar_and_team_logo_blobs",
-      "breakpoints": true
-    },
-    {
-      "idx": 5,
-      "version": "6",
-      "when": 1793110000000,
-      "tag": "0006_money_topups_withdrawals",
-      "breakpoints": true
-    },
-    {
-      "idx": 6,
-      "version": "6",
-      "when": 1793200000000,
-      "tag": "0007_diamond_shop",
-      "breakpoints": true
-    },
-    {
-      "idx": 7,
-      "version": "6",
-      "when": 1793300000000,
-      "tag": "0008_security_constraints",
-      "breakpoints": true
-    },
-    {
-      "idx": 8,
-      "version": "6",
-      "when": 1793400000000,
-      "tag": "0009_add_first_result_at_to_matches",
-      "breakpoints": true
-    },
-    {
-      "idx": 9,
-      "version": "6",
-      "when": 1793500000000,
-      "tag": "0010_add_sender_name_to_purchase_requests",
-      "breakpoints": true
-    },
-    {
-      "idx": 10,
-      "version": "6",
-      "when": 1793600000000,
-      "tag": "0011_batch6_payout_account_name_and_game_name",
-      "breakpoints": true
-    },
-    {
-      "idx": 11,
-      "version": "6",
-      "when": 1793700000000,
-      "tag": "0012_add_match_participants",
-      "breakpoints": true
-    },
-    {
-      "idx": 12,
-      "version": "6",
-      "when": 1793800000000,
-      "tag": "0013_add_dm_messages_and_reads",
-      "breakpoints": true
-    },
-    {
-      "idx": 13,
-      "version": "6",
-      "when": 1793900000000,
-      "tag": "0014_batch13_challenge_invites",
-      "breakpoints": true
-    },
-    {
-      "idx": 14,
-      "version": "6",
-      "when": 1794000000000,
-      "tag": "0015_add_invited_player_id_to_challenges",
-      "breakpoints": true
-    },
-    {
-      "idx": 15,
-      "version": "6",
-      "when": 1794100000000,
-      "tag": "0016_batch14_game_name_lock_google_pending_pair_unique",
-      "breakpoints": true
-    },
-    {
-      "idx": 16,
-      "version": "6",
-      "when": 1794200000000,
-      "tag": "0017_remove_duplicate_pair_accounts_40_42",
-      "breakpoints": true
-    },
-    {
-      "idx": 17,
-      "version": "6",
-      "when": 1794300000000,
-      "tag": "0018_staff_grants",
-      "breakpoints": true
-    },
-    {
-      "idx": 18,
-      "version": "6",
-      "when": 1794400000000,
-      "tag": "0019_push_notifications",
-      "breakpoints": true
-    },
-    {
-      "idx": 19,
-      "version": "6",
-      "when": 1794500000000,
-      "tag": "0020_batch27_forfeit_recovery_history",
-      "breakpoints": true
-    },
-    {
-      "idx": 20,
-      "version": "6",
-      "when": 1794600000000,
-      "tag": "0021_batch28_report_holds",
-      "breakpoints": true
-    },
-    {
-      "idx": 21,
-      "version": "6",
-      "when": 1794666401481,
-      "tag": "0022_add_screenshot_key_to_reports",
-      "breakpoints": true
-    },
-    {
-      "idx": 22,
-      "version": "6",
-      "when": 1796014998060,
-      "tag": "0023_feature_batch_points_strikes_disputes",
-      "breakpoints": true
-    },
-    {
-      "idx": 23,
-      "version": "6",
-      "when": 1796698127522,
-      "tag": "0024_security_batch_rate_index_turn_secret",
-      "breakpoints": true
-    }
-  ]
+ "version": "7",
+ "dialect": "sqlite",
+ "entries": [
+  {
+   "idx": 0,
+   "version": "6",
+   "when": 1792749425283,
+   "tag": "0001_initial",
+   "breakpoints": true
+  },
+  {
+   "idx": 1,
+   "version": "6",
+   "when": 1792749425283,
+   "tag": "0002_platform_schema",
+   "breakpoints": true
+  },
+  {
+   "idx": 2,
+   "version": "6",
+   "when": 1792750406035,
+   "tag": "0003_integrations_2fa_voice_backup",
+   "breakpoints": true
+  },
+  {
+   "idx": 3,
+   "version": "6",
+   "when": 1792751523224,
+   "tag": "0004_security_fixed_admin_sessions_purchases",
+   "breakpoints": true
+  },
+  {
+   "idx": 4,
+   "version": "6",
+   "when": 1792809551603,
+   "tag": "0005_add_avatar_and_team_logo_blobs",
+   "breakpoints": true
+  },
+  {
+   "idx": 5,
+   "version": "6",
+   "when": 1793110000000,
+   "tag": "0006_money_topups_withdrawals",
+   "breakpoints": true
+  },
+  {
+   "idx": 6,
+   "version": "6",
+   "when": 1793200000000,
+   "tag": "0007_diamond_shop",
+   "breakpoints": true
+  },
+  {
+   "idx": 7,
+   "version": "6",
+   "when": 1793300000000,
+   "tag": "0008_security_constraints",
+   "breakpoints": true
+  },
+  {
+   "idx": 8,
+   "version": "6",
+   "when": 1793400000000,
+   "tag": "0009_add_first_result_at_to_matches",
+   "breakpoints": true
+  },
+  {
+   "idx": 9,
+   "version": "6",
+   "when": 1793500000000,
+   "tag": "0010_add_sender_name_to_purchase_requests",
+   "breakpoints": true
+  },
+  {
+   "idx": 10,
+   "version": "6",
+   "when": 1793600000000,
+   "tag": "0011_batch6_payout_account_name_and_game_name",
+   "breakpoints": true
+  },
+  {
+   "idx": 11,
+   "version": "6",
+   "when": 1793700000000,
+   "tag": "0012_purge_non_owner_players",
+   "breakpoints": true
+  },
+  {
+   "idx": 12,
+   "version": "6",
+   "when": 1793800000000,
+   "tag": "0013_add_match_participants",
+   "breakpoints": true
+  },
+  {
+   "idx": 13,
+   "version": "6",
+   "when": 1793900000000,
+   "tag": "0014_add_dm_messages_and_reads",
+   "breakpoints": true
+  },
+  {
+   "idx": 14,
+   "version": "6",
+   "when": 1794000000000,
+   "tag": "0015_batch13_challenge_invites",
+   "breakpoints": true
+  },
+  {
+   "idx": 15,
+   "version": "6",
+   "when": 1795000000000,
+   "tag": "0016_add_invited_player_id_to_challenges",
+   "breakpoints": true
+  },
+  {
+   "idx": 16,
+   "version": "6",
+   "when": 1795100000000,
+   "tag": "0017_batch14_game_name_lock_google_pending_pair_unique",
+   "breakpoints": true
+  },
+  {
+   "idx": 17,
+   "version": "6",
+   "when": 1795200000000,
+   "tag": "0018_remove_duplicate_pair_accounts_40_42",
+   "breakpoints": true
+  },
+  {
+   "idx": 18,
+   "version": "6",
+   "when": 1795300000000,
+   "tag": "0019_staff_grants",
+   "breakpoints": true
+  },
+  {
+   "idx": 19,
+   "version": "6",
+   "when": 1795400000000,
+   "tag": "0020_push_notifications",
+   "breakpoints": true
+  },
+  {
+   "idx": 20,
+   "version": "6",
+   "when": 1795400001000,
+   "tag": "0021_batch27_forfeit_recovery_history",
+   "breakpoints": true
+  },
+  {
+   "idx": 21,
+   "version": "6",
+   "when": 1795400002000,
+   "tag": "0022_batch28_report_holds",
+   "breakpoints": true
+  },
+  {
+   "idx": 22,
+   "version": "6",
+   "when": 1795400102000,
+   "tag": "0023_add_screenshot_key_to_reports",
+   "breakpoints": true
+  },
+  {
+   "idx": 23,
+   "version": "6",
+   "when": 1795400202000,
+   "tag": "0024_transactions_code_unique",
+   "breakpoints": true
+  },
+  {
+   "idx": 24,
+   "version": "6",
+   "when": 1795400302000,
+   "tag": "0025_dashboard_indexes",
+   "breakpoints": true
+  },
+  {
+   "idx": 25,
+   "version": "6",
+   "when": 1796014998060,
+   "tag": "0026_feature_batch_points_strikes_disputes",
+   "breakpoints": true
+  },
+  {
+   "idx": 26,
+   "version": "6",
+   "when": 1796699984729,
+   "tag": "0027_security_batch_rate_index_turn_secret",
+   "breakpoints": true
+  }
+ ]
 }
