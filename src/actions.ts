@@ -1444,6 +1444,68 @@ async function lobbyBlockReason(
   return null;
 }
 
+/** Batch 45 (corrected): duplicate-placement guards — SPLIT by path.
+ *  STRICT version (`matchPlacementBlock`): used by the AUTOMATIC
+ *  kick-refill and by inviteToMatch, where NO choice is being made by
+ *  the player being placed, so ambiguity is not acceptable:
+ *   - "IN_MATCH": the player is either side's leader (playerAId /
+ *     playerBId) OR already holds a participant row on EITHER side of
+ *     this match (any state). The leader-vs-participant overlap is
+ *     exactly how a player once ended up shown on BOTH teams.
+ *   - "BOTH_TEAMS": the player is a member of BOTH leaders' team
+ *     pools — placing them on one side would still leave them in the
+ *     other side's pool.
+ *  OPEN version (`matchPlacementBlockOpen`): used by SELF-joins
+ *  (joinMatchSlot) where the player CHOOSES the side — only the
+ *  IN_MATCH duplicate check applies; being in both leaders' teams no
+ *  longer blocks, because the chosen side removes the ambiguity.
+ *  acceptChallenge needs no call here: it builds both rosters itself
+ *  and already rejects any player appearing on both sides before the
+ *  match exists. swapTeamSlot moves the caller's OWN single row, so
+ *  it can never duplicate (it asserts that invariant inline). */
+async function matchPlacementBlock(
+  db: Db,
+  m: MatchRow,
+  playerId: number,
+): Promise<"IN_MATCH" | "BOTH_TEAMS" | null> {
+  if (playerId === m.playerAId || playerId === m.playerBId) return "IN_MATCH";
+  const parts = await participantsFor(db, m.id);
+  if (parts.some((pt) => pt.playerId === playerId)) return "IN_MATCH";
+  if (m.teamSize >= 2) {
+    const poolA = await teamPoolFor(db, m.playerAId);
+    const poolB = await teamPoolFor(db, m.playerBId);
+    if (
+      poolA.some((e) => e.player.id === playerId) &&
+      poolB.some((e) => e.player.id === playerId)
+    )
+      return "BOTH_TEAMS";
+  }
+  return null;
+}
+
+/** Batch 45 (corrected): OPEN self-join guard — duplicate check ONLY.
+ *  Rejects a player who is already a leader of either side or already
+ *  a participant on EITHER side of this match. Deliberately does NOT
+ *  check team-pool membership at all: open joins need no team, and a
+ *  player in both leaders' teams may join once, on the side they
+ *  choose. */
+async function matchPlacementBlockOpen(
+  db: Db,
+  m: MatchRow,
+  playerId: number,
+): Promise<"IN_MATCH" | null> {
+  if (playerId === m.playerAId || playerId === m.playerBId) return "IN_MATCH";
+  const parts = await participantsFor(db, m.id);
+  if (parts.some((pt) => pt.playerId === playerId)) return "IN_MATCH";
+  return null;
+}
+
+/** Batch 45: polite Burmese wordings for matchPlacementBlock reasons,
+ *  for the paths whose caller is not the player being placed (invite /
+ *  refill). joinMatchSlot keeps its own first-person wordings. */
+const PLACEMENT_IN_MATCH_ERR = "ဒီ player က ဒီ match ထဲမှာ ပါဝင်ပြီးသားပါ — တစ်ပွဲထဲ နှစ်ခါ ဝင်လို့ မရပါ (This player is already in this match)";
+const PLACEMENT_BOTH_TEAMS_ERR = "ဒီ player က နှစ်ဖက်လုံးရဲ့ အဖွဲ့ထဲမှာ ပါနေပါတယ် — တစ်ဖက်တည်းမှာ ရှိနေမှ ဝင်လို့ရပါမယ် (This player is in both leaders' teams)";
+
 /** Refund EVERY still-locked participant of a snapshot match (balance
  *  +stake, locked −stake, refund txn, participant state → refunded) and
  *  cancel the match's pending referral rows. Used by refundMatch's team
@@ -2945,32 +3007,41 @@ async function teamRosterFor(
   return (await teamPoolFor(db, playerId)).slice(0, teamSize);
 }
 
-/** Which side (if any) `viewerId` may still join in this match under the
- *  progressive-fill rules (Batch 11, item 5): a ready_check team match,
- *  the viewer not already a leader or snapshot participant, the viewer in
- *  exactly ONE leader's (uncapped) team pool, and that side still holding
- *  an empty slot (locked participant count < team_size). getMatch ships
- *  this as viewer_join_side; joinMatchSlot re-checks the same rules with
- *  per-reason errors before locking the stake. */
+/** Batch 45 (corrected): OPEN join — which sides `viewerId` may still
+ *  join in this match: a ready_check team match (2v2–5v5), the viewer
+ *  not already a leader or snapshot participant on EITHER side, and
+ *  the side still holding an empty slot (locked participant count <
+ *  team_size). NO team-pool membership is required any more — any
+ *  signed-in player may take any open slot and chooses the side.
+ *  getMatch ships this as viewer_join_sides (plus viewer_join_side =
+ *  the first entry, for older clients); joinMatchSlot re-checks the
+ *  same rules with per-reason errors before locking the stake. */
+async function joinableSidesFor(
+  db: Db,
+  m: MatchRow,
+  viewerId: number,
+): Promise<("A" | "B")[]> {
+  if (m.teamSize < 2 || m.status !== "ready_check") return [];
+  if (viewerId === m.playerAId || viewerId === m.playerBId) return [];
+  const parts = await participantsFor(db, m.id);
+  if (parts.some((pt) => pt.playerId === viewerId)) return [];
+  const out: ("A" | "B")[] = [];
+  for (const side of ["A", "B"] as const) {
+    const count = parts.filter(
+      (pt) => pt.side === side && pt.state === "locked",
+    ).length;
+    if (count < m.teamSize) out.push(side);
+  }
+  return out;
+}
+
 async function joinableSideFor(
   db: Db,
   m: MatchRow,
   viewerId: number,
 ): Promise<"A" | "B" | null> {
-  if (m.teamSize < 2 || m.status !== "ready_check") return null;
-  if (viewerId === m.playerAId || viewerId === m.playerBId) return null;
-  const parts = await participantsFor(db, m.id);
-  if (parts.some((pt) => pt.playerId === viewerId)) return null;
-  const poolA = await teamPoolFor(db, m.playerAId);
-  const poolB = await teamPoolFor(db, m.playerBId);
-  const inA = poolA.some((e) => e.player.id === viewerId);
-  const inB = poolB.some((e) => e.player.id === viewerId);
-  if (inA === inB) return null;
-  const side = inA ? ("A" as const) : ("B" as const);
-  const count = parts.filter(
-    (pt) => pt.side === side && pt.state === "locked",
-  ).length;
-  return count < m.teamSize ? side : null;
+  const sides = await joinableSidesFor(db, m, viewerId);
+  return sides[0] ?? null;
 }
 
 /** FIXED result-timing rules (Owner decision, in code — not admin settings):
@@ -6249,6 +6320,24 @@ export const Actions = {
         .select()
         .from(schema.challenges)
         .where(eq(schema.challenges.status, "open"));
+      // Batch 45 (corrected): the Active count covers EVERY findable
+      // open lobby — open challenges PLUS ready_check team matches
+      // (2v2–5v5) that still hold an empty slot on either side. A
+      // matched challenge drops off the open board, but its lobby is
+      // still open for joins until it is full or started, and the
+      // count (and the board, via listChallenges) must say so.
+      let openLobbyCount = openCh.length;
+      {
+        const readyTeam = allMatches.filter(
+          (m) => m.status === "ready_check" && m.teamSize >= 2,
+        );
+        for (const m of readyTeam) {
+          const parts = await participantsFor(db, m.id);
+          const cA = parts.filter((pt) => pt.side === "A" && pt.state === "locked").length;
+          const cB = parts.filter((pt) => pt.side === "B" && pt.state === "locked").length;
+          if (cA < m.teamSize || cB < m.teamSize) openLobbyCount++;
+        }
+      }
       const tours = await db
         .select()
         .from(schema.tournaments)
@@ -6302,7 +6391,7 @@ export const Actions = {
               // Batch 27 (Job 7 clarification): PERSISTENT counter, not a
               // match-row count — the 7-day sweep must never shrink it.
               completed_matches: await completedMatchesTotal(db),
-              open_challenges: openCh.length,
+              open_challenges: openLobbyCount,
             }
           : {
               online_players: 0,
@@ -6853,7 +6942,7 @@ export const Actions = {
   }),
 
   listChallenges: defineAction({
-    description: "List open challenges visible to the signed-in player, including friend-directed invites.",
+    description: "List open challenges and still-filling team lobbies visible to the signed-in player, including friend-directed invites.",
     request: z.object({
       player_id: z.number().default(0),
       actor_player_id: z.number().default(0),
@@ -6885,6 +6974,29 @@ export const Actions = {
           // Batch 13 Add.3 (Item 10): directed-challenge target (null
           // for public challenges) — the client badges directed cards.
           invited_player_id: z.number().nullable(),
+          // Batch 45: live occupancy for team challenges — the
+          // creator's side as it stands NOW (creator first, then their
+          // qualifying team roster, capped at team_size): exactly the
+          // players acceptChallenge would snapshot onto side A. The
+          // board card + lobby overlay render names + filled counts
+          // from this; side B is empty by definition while the
+          // challenge is open. [] for 1v1 (creator only).
+          team_a_roster: z.array(
+            z.object({ player: playerShape, ready: z.boolean() }),
+          ),
+          // Batch 45 (corrected): lobby discoverability — entries for
+          // a still-filling MATCH lobby (challenge already matched,
+          // match in ready_check with an empty slot) carry the match
+          // id, both sides' live rosters from the participant
+          // snapshot, and is_match_lobby=true. Plain open challenges
+          // carry match_id=null, team_b_roster=[] and false. The
+          // board renders per-side Join buttons (joinMatchSlot) for
+          // match lobbies and the accept button for open challenges.
+          team_b_roster: z.array(
+            z.object({ player: playerShape, ready: z.boolean() }),
+          ),
+          match_id: z.number().nullable(),
+          is_match_lobby: z.boolean(),
         }),
       ),
     }),
@@ -6948,6 +7060,16 @@ export const Actions = {
         const calc = payoutCalc(c.stake, c.teamSize, 0);
         const { fee, label } = feeFor(s, c.arena, calc.pot);
         const calcF = payoutCalc(c.stake, c.teamSize, fee);
+        // Batch 45: side-A occupancy for the board card — the same
+        // leader-first roster acceptChallenge snapshots (creator
+        // always present, even with no Team-section team at all).
+        let teamARoster: { player: PlayerRow; ready: boolean }[] = [];
+        if (c.teamSize >= 2) {
+          const r = await teamRosterFor(db, creator.id, c.teamSize);
+          teamARoster = r.some((e) => e.player.id === creator.id)
+            ? r
+            : [{ player: creator, ready: false }, ...r].slice(0, c.teamSize);
+        }
         out.push({
           id: c.id,
           creator: await playerPublicOutAsync(ctx, creator, null),
@@ -6971,7 +7093,97 @@ export const Actions = {
                 : "none"
             : "none") as "friend" | "added_you" | "none",
           invited_player_id: c.invitedPlayerId ?? null,
+          team_a_roster: await Promise.all(
+            teamARoster.map(async (e) => ({
+              player: await playerPublicOutAsync(ctx, e.player, lcViewer?.id ?? null),
+              ready: e.ready,
+            })),
+          ),
+          team_b_roster: [],
+          match_id: null,
+          is_match_lobby: false,
         });
+      }
+      // Batch 45 (corrected): LOBBY DISCOVERABILITY — a matched
+      // challenge used to vanish from this list the moment someone
+      // accepted it, so a 2v2–5v5 lobby that was still filling could
+      // only be reached through the participants' own "my matches".
+      // Every ready_check team match that still holds an empty slot
+      // on either side is listed here as a match lobby, visible to
+      // ALL signed-in players until it is full or started, with live
+      // occupancy (both rosters from the participant snapshot) and a
+      // match_id the board's per-side Join buttons use. Directed
+      // (1v1) challenges never reach this path (team_size >= 2 only),
+      // and the anonymous gate above already returned for signed-out
+      // callers, so the Batch 38 gate is unchanged.
+      {
+        const readyMatches = await db
+          .select()
+          .from(schema.matches)
+          .where(eq(schema.matches.status, "ready_check"))
+          .orderBy(desc(schema.matches.id));
+        for (const m of readyMatches) {
+          if (m.teamSize < 2) continue;
+          if (args.arena !== "all" && m.arena !== args.arena) continue;
+          if (args.hero_rule !== "all") {
+            const sameMatchM = args.hero_rule === "same" &&
+              (m.heroRule === "same" || m.heroRule === "same_hero" || m.heroRule.startsWith("same:"));
+            if (!sameMatchM && m.heroRule !== args.hero_rule) continue;
+          }
+          if (args.max_stake > 0 && m.stake > args.max_stake) continue;
+          if (args.team_size > 0 && m.teamSize !== args.team_size) continue;
+          const partsM = await participantsFor(db, m.id);
+          const lockedM = partsM.filter((pt) => pt.state === "locked");
+          const cA = lockedM.filter((pt) => pt.side === "A").length;
+          const cB = lockedM.filter((pt) => pt.side === "B").length;
+          // Batch 45 (20:22): a FULL lobby leaves the board entirely —
+          // board lobby entries are only for still-filling lobbies;
+          // the full match is listed under current/live matches
+          // (getLiveMatches) from the moment it stops accepting joins.
+          if (cA >= m.teamSize && cB >= m.teamSize) continue;
+          const creatorM = all.find((p) => p.id === m.playerAId);
+          if (!creatorM) continue;
+          if (effectiveRole(creatorM) === "owner") continue;
+          const rosterFor = async (side: "A" | "B") => {
+            const outR: { player: Awaited<ReturnType<typeof playerPublicOutAsync>>; ready: boolean }[] = [];
+            for (const pt of lockedM.filter((x) => x.side === side)) {
+              const pp = all.find((x) => x.id === pt.playerId);
+              if (!pp) continue;
+              outR.push({
+                player: await playerPublicOutAsync(ctx, pp, lcViewer?.id ?? null),
+                ready: pt.ready === 1,
+              });
+            }
+            return outR;
+          };
+          const calcM = payoutCalc(m.stake, m.teamSize, m.feeAmount);
+          out.push({
+            id: m.challengeId,
+            creator: await playerPublicOutAsync(ctx, creatorM, null),
+            arena: m.arena,
+            team_size: m.teamSize,
+            hero_rule: m.heroRule,
+            rank_restriction: "",
+            custom_rules: m.customRules,
+            stake: m.stake,
+            fee_amount: m.feeAmount,
+            fee_label: m.feeLabel,
+            pot: calcM.pot,
+            payout_preview: calcM.share,
+            status: "ready_check",
+            created_at: iso(m.createdAt) ?? "",
+            creator_friend_state: (lcMyFriendIds.has(creatorM.id)
+              ? "friend"
+              : lcAddedMeIds.has(creatorM.id)
+                ? "added_you"
+                : "none") as "friend" | "added_you" | "none",
+            invited_player_id: null,
+            team_a_roster: await rosterFor("A"),
+            team_b_roster: await rosterFor("B"),
+            match_id: m.id,
+            is_match_lobby: true,
+          });
+        }
       }
       return { challenges: out };
     },
@@ -7592,8 +7804,23 @@ export const Actions = {
         .from(schema.matches)
         .orderBy(desc(schema.matches.id))
         .limit(100);
+      // Batch 45 (corrected): "my matches" also covers matches the
+      // player joined as a SLOT participant (open join) — not only the
+      // two leaders — so a joiner can always find their lobby again
+      // from the Challenge tab sections and the rejoin ball.
+      const myPartMatchIds = new Set(
+        (
+          await db
+            .select()
+            .from(schema.matchParticipants)
+            .where(eq(schema.matchParticipants.playerId, args.player_id))
+        ).map((pt) => pt.matchId),
+      );
       const mine = rows.filter(
-        (m) => m.playerAId === args.player_id || m.playerBId === args.player_id,
+        (m) =>
+          m.playerAId === args.player_id ||
+          m.playerBId === args.player_id ||
+          myPartMatchIds.has(m.id),
       );
       const out = [];
       for (const m of mine) out.push(await matchOut(ctx, db, m, args.player_id, true));
@@ -7629,6 +7856,11 @@ export const Actions = {
       // Batch 11: the side the session viewer may still join via
       // joinMatchSlot right now (progressive fill), or null.
       viewer_join_side: z.enum(["A", "B"]).nullable(),
+      // Batch 45 (corrected): ALL sides the viewer may join (open
+      // joins — the viewer picks the side; per-side Join buttons in
+      // the room read this). viewer_join_side stays as the first
+      // entry for older clients.
+      viewer_join_sides: z.array(z.enum(["A", "B"])),
       friend_states: z.record(z.string(), z.enum(["friend", "added_you", "none"])),
       heroes: z.array(z.object({ name: z.string(), role: z.string(), banned: z.boolean() })),
       ice_servers: z.array(
@@ -7655,13 +7887,13 @@ export const Actions = {
         .limit(1);
       const m = rows[0];
       if (!m)
-        return { match: null, chat: [], result_unlocked: false, unlock_at: null, disputes: [], viewer_join_side: null, friend_states: {}, heroes: heroesFor(""), ice_servers: await iceServersFor(s, false) };
+        return { match: null, chat: [], result_unlocked: false, unlock_at: null, disputes: [], viewer_join_side: null, viewer_join_sides: [], friend_states: {}, heroes: heroesFor(""), ice_servers: await iceServersFor(s, false) };
       // Batch 38-fix: anonymous callers get NO match payload at any
       // status — a match room (players, stake, state) is internal data
       // behind the login gate. Signed-in non-participants keep the
       // existing spectator behaviour below.
       if (!viewer)
-        return { match: null, chat: [], result_unlocked: false, unlock_at: null, disputes: [], viewer_join_side: null, friend_states: {}, heroes: heroesFor(m.bannedHeroes), ice_servers: await iceServersFor(s, false) };
+        return { match: null, chat: [], result_unlocked: false, unlock_at: null, disputes: [], viewer_join_side: null, viewer_join_sides: [], friend_states: {}, heroes: heroesFor(m.bannedHeroes), ice_servers: await iceServersFor(s, false) };
       // Privacy gate (M3): chat history and evidence URLs go ONLY to the
       // match's participants or staff. Match ids are sequential, so an
       // ungated read would leak every room's chat + screenshots to anyone.
@@ -7680,7 +7912,7 @@ export const Actions = {
       // — a non-participant (including a logged-out caller) gets no match
       // payload at all, so finished rooms can't be enumerated by id.
       if (m.status === "completed" && !priv)
-        return { match: null, chat: [], result_unlocked: false, unlock_at: null, disputes: [], viewer_join_side: null, friend_states: {}, heroes: heroesFor(m.bannedHeroes), ice_servers: await iceServersFor(s, false) };
+        return { match: null, chat: [], result_unlocked: false, unlock_at: null, disputes: [], viewer_join_side: null, viewer_join_sides: [], friend_states: {}, heroes: heroesFor(m.bannedHeroes), ice_servers: await iceServersFor(s, false) };
       const chat = priv
         ? await db
             .select()
@@ -7729,6 +7961,7 @@ export const Actions = {
         unlock_at: unlockAt ? unlockAt.toISOString() : null,
         disputes: priv ? await disputesForMatch(ctx, db, m.id) : [],
         viewer_join_side: viewer ? await joinableSideFor(db, m, viewer.id) : null,
+        viewer_join_sides: viewer ? await joinableSidesFor(db, m, viewer.id) : [],
         ice_servers: await iceServersFor(s, priv, m.id, viewer?.id ?? 0),
       };
     },
@@ -7800,10 +8033,55 @@ export const Actions = {
         return { ok: false, error: "Match က ready အဆင့် မဟုတ်တော့ပါ", started: false };
       const isA = m.playerAId === args.player_id;
       const isB = m.playerBId === args.player_id;
-      if (!isA && !isB) return { ok: false, error: "ဒီ match မှာ မပါဝင်ပါ", started: false };
-      // Batch 27 (Job 6): a leader pressing Ready starts the forfeit
-      // countdown — stamp first_ready_at before any gate can return.
+      // Batch 45 (corrected): a NON-LEADER locked participant (an open
+      // slot joiner — they may have no Team-section team at all) readies
+      // through this same action: it marks THEIR participant row ready
+      // and re-evaluates the start below. Leaders keep the flow after.
+      const myPartRows = await participantsFor(db, m.id);
+      const myPart = myPartRows.find(
+        (pt) => pt.playerId === args.player_id && pt.state === "locked",
+      );
+      if (!isA && !isB && !myPart) return { ok: false, error: "ဒီ match မှာ မပါဝင်ပါ", started: false };
+      // Batch 27 (Job 6): any participant pressing Ready starts the
+      // forfeit countdown — stamp first_ready_at before any gate can return.
       await stampFirstReady(db, m.id);
+      if (myPart && myPart.ready !== 1) {
+        await db
+          .update(schema.matchParticipants)
+          .set({ ready: 1 })
+          .where(eq(schema.matchParticipants.id, myPart.id));
+      }
+      if (!isA && !isB) {
+        // Non-leader participant: the start still needs BOTH leaders'
+        // room Ready + a full lobby + every participant ready. If all
+        // of that already holds, this Ready was the last one — flip
+        // the match live exactly like the leaders' flow does.
+        const freshParts = await participantsFor(db, m.id);
+        const lockedN = (side: "A" | "B") =>
+          freshParts.filter((pt) => pt.side === side && pt.state === "locked").length;
+        const full = m.teamSize <= 1 || (lockedN("A") === m.teamSize && lockedN("B") === m.teamSize);
+        const allReady = freshParts.every(
+          (pt) => pt.playerId === m.playerAId || pt.playerId === m.playerBId || pt.ready === 1,
+        );
+        const canStart = m.aReady === 1 && m.bReady === 1 && full && allReady;
+        if (canStart) {
+          await db
+            .update(schema.matches)
+            .set({ status: "live", startedAt: new Date() })
+            .where(eq(schema.matches.id, m.id));
+          for (const pid of [m.playerAId, m.playerBId]) {
+            await notify(db, {
+              playerId: pid,
+              type: "ready",
+              title: "Match စပါပြီ 🎮",
+              body: `${m.code} စတင်ပါပြီ။ ရလဒ်ကို ပွဲစပြီး သတ်မှတ်ချိန်ကျော်မှ တင်နိုင်ပါတယ်။`,
+              matchId: m.id,
+            });
+          }
+        }
+        ctx.invalidateQueries();
+        return { ok: true, error: "", started: canStart };
+      }
       const aReady = isA ? 1 : m.aReady;
       const bReady = isB ? 1 : m.bReady;
       // TEAM READY GATE: in 2v2-5v5 every team member must be ready (Team
@@ -7812,37 +8090,18 @@ export const Actions = {
       if (m.teamSize > 1) {
         // Batch 8 snapshot matches: the start gate reads the FROZEN
         // participant rows (ready state synced from the Team section by
-        // teamMemberAction; the two leaders are covered by this room's
-        // own Ready flow). The LIVE team membership must still match
-        // the snapshot — if a roster changed since accept, the start
-        // is rejected with a clear error instead of starting a match
-        // whose locks no longer match its players.
+        // teamMemberAction, or set directly in this room by setReady
+        // for open joiners; the two leaders are covered by this room's
+        // own Ready flow).
         const gateParts = await participantsFor(db, m.id);
         if (gateParts.length > 0) {
-          // Membership invariant (Batch 11, relaxed to its protective
-          // core): every snapshotted player must still belong to AT
-          // LEAST ONE of the two leaders' full (uncapped) team pools —
-          // the union of both pools. swapTeamSlot lets a participant
-          // change sides, so per-side membership is no longer the
-          // invariant; a player who left BOTH teams still blocks the
-          // start with the membership-changed error below.
-          const poolUnion = new Set<number>();
-          for (const e of await teamPoolFor(db, m.playerAId)) poolUnion.add(e.player.id);
-          for (const e of await teamPoolFor(db, m.playerBId)) poolUnion.add(e.player.id);
-          poolUnion.add(m.playerAId);
-          poolUnion.add(m.playerBId);
-          if (!gateParts.every((pt) => poolUnion.has(pt.playerId))) {
-            await db
-              .update(schema.matches)
-              .set({ aReady, bReady })
-              .where(eq(schema.matches.id, m.id));
-            ctx.invalidateQueries();
-            return {
-              ok: false,
-              error: "အသင်းသား စာရင်း ပြောင်းသွားပါတယ် — ပွဲလက်ခံတုန်းက အဖွဲ့နဲ့ အခု အဖွဲ့ မတူတော့ပါ။ Team section မှာ အဖွဲ့ကို ပြန်စစ်ပြီးမှ Ready နှိပ်ပါ (Team membership changed since accept — check your team first)",
-              started: false,
-            };
-          }
+          // Batch 45 (corrected): there is NO team-membership invariant
+          // at start any more. Open joins mean a locked participant
+          // may belong to NEITHER leader's team — the participant row
+          // (and its stake lock) IS the commitment, so team membership
+          // changes after joining can never block or alter the start.
+          // The fullness + everyone-ready gates below are the start
+          // conditions now.
           // FULLNESS GATE (Batch 11 item 5d): progressive filling means
           // a snapshot may still be short at Ready time — the match may
           // only go live once EACH side's locked participant count
@@ -7863,7 +8122,7 @@ export const Actions = {
               pt.playerId === m.playerAId || pt.playerId === m.playerBId || pt.ready === 1,
           );
           if (!allMembersReady) {
-            gateNote = "အဖွဲ့လိုက် ပွဲမှာ အဖွဲ့သား အားလုံး Team section မှာ Ready ဖြစ်မှ ပွဲစနိုင်ပါတယ် — အဖွဲ့သားတွေကို Ready နှိပ်ခိုင်းပါ။";
+            gateNote = "အဖွဲ့လိုက် ပွဲမှာ အဖွဲ့သား အားလုံး Ready ဖြစ်မှ ပွဲစနိုင်ပါတယ် — အဖွဲ့သားတွေကို Match Room (သို့) Team section မှာ Ready နှိပ်ခိုင်းပါ။";
             await db
               .update(schema.matches)
               .set({ aReady, bReady })
@@ -8223,6 +8482,15 @@ export const Actions = {
         return { ok: false, error: "ပြီးဆုံးပြီး match ပါ" };
       if (m.playerAId !== args.player_id && m.playerBId !== args.player_id)
         return { ok: false, error: "ဒီ match မှာ မပါဝင်ပါ" };
+      // HOST-ONLY CANCEL (Batch 45, owner 20:30 — ALL sizes, lobby
+      // phase only): while the match is still filling (ready_check),
+      // ONLY the challenge creator (host = playerA) may cancel/delete
+      // it. The other leader and every participant are rejected here;
+      // their exit is Leave (leaveMatchSlot — full refund, slot
+      // reopens). Live matches are NOT touched by this rule: the
+      // pre-result live cancel below keeps its existing behaviour.
+      if (m.status === "ready_check" && args.player_id !== m.playerAId)
+        return { ok: false, error: "ပွဲကို ဖျက်ခွင့် ပွဲထောင်သူ (host) မှာပဲ ရှိပါတယ် — ကိုယ် ထွက်ချင်ရင် Lobby မှ ထွက်ပါ (Only the host can cancel this match — use Leave to exit)" };
       // READY = COMMITMENT (Owner rule): once EITHER player has pressed
       // Ready, the match must be played — participant cancel is closed.
       // The only remaining exit is the ready-timeout sweep (opponent never
@@ -8240,6 +8508,23 @@ export const Actions = {
         return { ok: false, error: "ရလဒ် တင်ပြီးသား match ကို player က cancel လို့ မရပါ — Admin ပဲ ဆုံးဖြတ်နိုင်ပါတယ် (A match with a submitted result can only be resolved by an admin)" };
       const refunded = await refundMatch(db, m, "Match cancel — refund");
       if (!refunded) return { ok: false, error: "ပြီးဆုံးပြီး match ပါ" };
+      // Batch 45 (20:30): a HOST cancel in the lobby phase handles the
+      // challenge exactly like the kick-void path — every lock has been
+      // refunded by refundMatch above, and the challenge returns to
+      // "open" so the lobby can form again. Logged like the kick path.
+      // Live cancels never reopen (the match had already started).
+      if (m.status === "ready_check") {
+        await db
+          .update(schema.challenges)
+          .set({ status: "open" })
+          .where(
+            and(
+              eq(schema.challenges.id, m.challengeId),
+              eq(schema.challenges.status, "matched"),
+            ),
+          );
+        await logAct(db, meCan.name, `Host-cancelled ${m.code} in the lobby; all locks refunded, challenge reopened`);
+      }
       // Reputation hit for the cancelling side when match had started.
       if (m.status === "live") {
         const p = await getPlayer(db, args.player_id);
@@ -8431,12 +8716,19 @@ export const Actions = {
             ),
           );
       }
-      const inMatch = new Set(
-        kickParts.filter((pt) => pt.id !== targetPart.id).map((pt) => pt.playerId),
-      );
-      const candidates = (await teamRosterFor(db, sideLeaderId, 5)).filter(
-        (e) => !inMatch.has(e.player.id) && e.player.id !== target.id,
-      );
+      // Batch 45: refill candidates go through THE shared placement
+      // guard (matchPlacementBlock) — the old filter excluded only
+      // current participants + the kicked target, so a refill could
+      // pull the OPPOSING side's leader (or a member of both teams)
+      // into the slot and show one player on both teams. Blocked
+      // candidates are skipped, never errors: the first CLEAN
+      // candidate refills; if none is clean the void path below runs.
+      const candidates: { player: PlayerRow; ready: boolean }[] = [];
+      for (const e of await teamRosterFor(db, sideLeaderId, 5)) {
+        if (e.player.id === target.id) continue;
+        if (await matchPlacementBlock(db, m, e.player.id)) continue;
+        candidates.push(e);
+      }
       let refilled = false;
       for (const cand of candidates) {
         const lock = await db
@@ -8614,6 +8906,15 @@ export const Actions = {
         return { ok: false, error: "ကိုယ့်ကိုယ်ကို ဖိတ်လို့ မရပါ" };
       if (args.friend_id === m.playerAId || args.friend_id === m.playerBId)
         return { ok: false, error: "ဒီ player က match ထဲမှာ ရှိနှင့်ပြီးသားပါ" };
+      // Batch 45: the shared placement guard — a friend who already
+      // holds a participant slot on either side, or who sits in BOTH
+      // leaders' teams, cannot be invited into this match (the invite
+      // would only lead to a join that joinMatchSlot must reject).
+      const blockInv = await matchPlacementBlock(db, m, args.friend_id);
+      if (blockInv === "IN_MATCH")
+        return { ok: false, error: PLACEMENT_IN_MATCH_ERR };
+      if (blockInv === "BOTH_TEAMS")
+        return { ok: false, error: PLACEMENT_BOTH_TEAMS_ERR };
       const target = await getPlayer(db, args.friend_id);
       if (!target) return { ok: false, error: "Player မတွေ့ပါ" };
       if (effectiveRole(target) === "owner")
@@ -8646,18 +8947,24 @@ export const Actions = {
     },
   }),
 
-  // Batch 11 item 5b: PROGRESSIVE FILL — a member of one leader's team
-  // pool takes an EMPTY snapshot slot of a ready_check team match after
-  // accept (accept no longer requires full rosters). The caller locks
-  // the match stake with the same guarded atomic update acceptChallenge
-  // uses; a failed lock changes nothing. Referral pending rows mirror
-  // acceptChallenge exactly, and both leaders are notified.
+  // Batch 11 item 5b + Batch 45 (corrected) OPEN JOIN: ANY signed-in
+  // player takes an EMPTY snapshot slot of a ready_check team match
+  // (2v2–5v5) — no team-pool membership is required any more, and the
+  // caller CHOOSES the side (`side` arg; the room and the board render
+  // per-side Join buttons). Without a side the first non-full side is
+  // taken (older clients). The caller locks the match stake with the
+  // same guarded atomic update acceptChallenge uses; a failed lock
+  // changes nothing. Referral pending rows mirror acceptChallenge
+  // exactly, and both leaders are notified.
   joinMatchSlot: defineAction({
-    description: "Join an open slot in a match room the player was invited to.",
+    description: "Join an open slot on a chosen side of a team match room (any signed-in player, no team membership required).",
     request: z.object({
       match_id: z.number(),
       player_id: z.number(),
       session_token: z.string().default(""),
+      // Batch 45 (corrected): the side the player chooses to join.
+      // Optional for older clients — omitted = first non-full side.
+      side: z.enum(["A", "B"]).optional(),
     }),
     response: z.object({ ok: z.boolean(), error: z.string() }),
     async handler(ctx, args) {
@@ -8693,27 +9000,41 @@ export const Actions = {
       if (m.status !== "ready_check")
         return { ok: false, error: "ဒီ match က slot ဝင်လို့ရတဲ့ အဆင့် မဟုတ်တော့ပါ — Ready အဆင့်မှာပဲ ဝင်လို့ရပါတယ်" };
       const parts = await participantsFor(db, m.id);
-      if (
-        me.id === m.playerAId ||
-        me.id === m.playerBId ||
-        parts.some((pt) => pt.playerId === me.id)
-      )
-        return { ok: false, error: "သင် ဒီ match မှာ ပါဝင်ပြီးသားပါ" };
-      const poolA = await teamPoolFor(db, m.playerAId);
-      const poolB = await teamPoolFor(db, m.playerBId);
-      const inA = poolA.find((e) => e.player.id === me.id);
-      const inB = poolB.find((e) => e.player.id === me.id);
-      if (inA && inB)
-        return { ok: false, error: "သင် နှစ်ဖက်လုံးရဲ့ အဖွဲ့ထဲမှာ ပါနေပါတယ် — တစ်ဖက်တည်းမှာ ရှိနေမှ slot ဝင်လို့ရပါမယ် (You are in both leaders' teams — stay in exactly one)" };
-      if (!inA && !inB)
-        return { ok: false, error: "ဒီ match ရဲ့ အဖွဲ့ နှစ်ဖက်လုံးထဲမှာ သင် မပါဝင်ပါ — အရင် Team section မှာ leader တစ်ယောက်ရဲ့ အဖွဲ့ထဲ ဝင်ပြီးမှ slot ယူလို့ရပါမယ် (Join one of the two leaders' teams first)" };
-      const side: "A" | "B" = inA ? "A" : "B";
-      const myPoolEntry = inA ?? inB;
+      // Batch 45 (corrected): SELF-joins use the OPEN guard only —
+      // already a leader of either side, or already a participant on
+      // EITHER side, rejects with the polite first-person wording.
+      // There is NO team-membership gate and NO both-teams rejection
+      // here: the player picks the side, so a player who happens to
+      // be in both leaders' teams joins once, on the side they chose.
+      const blockP = await matchPlacementBlockOpen(db, m, me.id);
+      if (blockP === "IN_MATCH")
+        return { ok: false, error: "သင် ဒီ match မှာ ပါဝင်ပြီးသားပါ — တစ်ပွဲထဲ နှစ်ခါ ဝင်လို့ မရပါ (You are already in this match)" };
+      // The chosen side (per-side Join buttons pass it). No side =
+      // first non-full side, A then B (older clients).
+      let side: "A" | "B";
+      if (args.side) {
+        side = args.side;
+      } else {
+        const cA = parts.filter((pt) => pt.side === "A" && pt.state === "locked").length;
+        const cB = parts.filter((pt) => pt.side === "B" && pt.state === "locked").length;
+        if (cA < m.teamSize) side = "A";
+        else if (cB < m.teamSize) side = "B";
+        else return { ok: false, error: "နှစ်ဖက်လုံး လူ ပြည့်နေပါပြီ — slot မလွတ်တော့ပါ (Both sides are full)" };
+      }
       const sideCount = parts.filter(
         (pt) => pt.side === side && pt.state === "locked",
       ).length;
       if (sideCount >= m.teamSize)
         return { ok: false, error: `Team ${side} မှာ လူ ပြည့်နေပါပြီ — slot မလွတ်တော့ပါ` };
+      // Ready seed: if the joiner happens to be in the CHOSEN side
+      // leader's team pool, keep their Team-section ready flag (the
+      // pre-open-join behaviour for team members); an open joiner
+      // with no team simply starts unready. Membership is never
+      // required — this only preserves a flag that already exists.
+      const sideLeaderId = side === "A" ? m.playerAId : m.playerBId;
+      const myPoolEntry = (await teamPoolFor(db, sideLeaderId)).find(
+        (e) => e.player.id === me.id,
+      );
       // Guarded stake lock: balance and locked move together, only
       // while the CURRENT balance still covers the stake.
       const lock = await db
@@ -8788,6 +9109,165 @@ export const Actions = {
     },
   }),
 
+  // Batch 45 (20:20 refinement, widened 20:30): LEAVE a filling lobby —
+  // any participant of a ready_check match (1v1 through 5v5) may leave
+  // before the match starts. A NON-LEADER participant's stake lock is released IN FULL
+  // (the exact writes the roster-kick path makes: balance +stake,
+  // locked −stake, refund txn, participant row deleted, their pending
+  // referral row cancelled) and the freed slot reopens for anyone —
+  // the lobby stays on the board. A LEADER leaving follows the
+  // leader-kick void pattern exactly: atomic ready_check → cancelled
+  // claim, EVERY lock refunded, challenge reopened. No punishment state
+  // is ever written. (cancelMatch is not this: it is leader-only,
+  // whole-match, and closes once anyone readies.)
+  leaveMatchSlot: defineAction({
+    description: "Leave a still-filling lobby before it starts (any size, 1v1 included): a participant's stake is refunded in full and the slot reopens; a leader leaving voids the match and reopens the challenge.",
+    request: z.object({
+      match_id: z.number(),
+      player_id: z.number(),
+      session_token: z.string().default(""),
+    }),
+    response: z.object({ ok: z.boolean(), error: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const me = await playerBySession(db, args.player_id, args.session_token);
+      if (!me) return { ok: false, error: AUTH_ERR };
+      const obL = ownerPlayerBlock(me);
+      if (obL) return { ok: false, error: obL };
+      if (me.status === "temp_banned") return { ok: false, error: TEMP_BAN_ERR };
+      const rows = await db
+        .select()
+        .from(schema.matches)
+        .where(eq(schema.matches.id, args.match_id))
+        .limit(1);
+      const m = rows[0];
+      if (!m) return { ok: false, error: "Match မတွေ့ပါ" };
+      // Batch 45 (20:30 widening): leave applies to ALL sizes — in a
+      // 1v1 both players are leaders, so the leader-void branch below
+      // handles it; in team matches non-leader participants take the
+      // refund-and-reopen-slot branch.
+      if (m.status !== "ready_check")
+        return { ok: false, error: "ထွက်လို့ရတာကို Ready အဆင့် (ပွဲ မစသေး) မှာပဲ လုပ်လို့ရပါတယ် — ပွဲစပြီးရင် မရပါ" };
+      const parts = await participantsFor(db, m.id);
+      const myPart = parts.find((pt) => pt.playerId === me.id && pt.state === "locked");
+      const isLeader = me.id === m.playerAId || me.id === m.playerBId;
+      if (!isLeader && !myPart)
+        return { ok: false, error: "သင် ဒီ match မှာ မပါဝင်ပါ" };
+      // ── LEADER LEAVE → void + reopen (leader-kick pattern) ──────
+      if (isLeader) {
+        const claim = await db
+          .update(schema.matches)
+          .set({ status: "cancelled" })
+          .where(
+            and(
+              eq(schema.matches.id, m.id),
+              eq(schema.matches.status, "ready_check"),
+            ),
+          )
+          .returning({ id: schema.matches.id });
+        if (claim.length === 0)
+          return { ok: false, error: "Match အခြေအနေ ပြောင်းသွားပါပြီ — ပြန်စစ်ပါ" };
+        if (parts.length > 0) {
+          await refundAllParticipants(db, m, "Leave — lobby reopened, lock released", []);
+        } else {
+          for (const pid of [m.playerAId, m.playerBId]) {
+            const p = await getPlayer(db, pid);
+            if (!p) continue;
+            const nb = p.balance + m.stake;
+            await db
+              .update(schema.players)
+              .set({
+                balance: nb,
+                lockedCoins: Math.max(0, p.lockedCoins - m.stake),
+              })
+              .where(eq(schema.players.id, pid));
+            await addTxn(db, {
+              playerId: pid,
+              type: "refund",
+              amount: m.stake,
+              balanceAfter: nb,
+              note: `Leave — lobby reopened, lock released — ${m.code}`,
+              matchId: m.id,
+            });
+          }
+          await db
+            .update(schema.referralCommissions)
+            .set({ status: "cancelled" })
+            .where(
+              and(
+                eq(schema.referralCommissions.matchId, m.id),
+                eq(schema.referralCommissions.status, "pending"),
+              ),
+            );
+        }
+        await db
+          .update(schema.challenges)
+          .set({ status: "open" })
+          .where(
+            and(
+              eq(schema.challenges.id, m.challengeId),
+              eq(schema.challenges.status, "matched"),
+            ),
+          );
+        const otherLeaderId = me.id === m.playerAId ? m.playerBId : m.playerAId;
+        await notify(db, {
+          playerId: otherLeaderId,
+          type: "match",
+          title: "🚪 Leader ထွက်သွားပါတယ် — Lobby ပြန်ပွင့်ပါပြီ",
+          body: `${me.name} က ${m.code} lobby မှ ထွက်သွားပါတယ် — lock ထားတဲ့ coin အားလုံး ပြန်အမ်းပြီး lobby ပြန်ပွင့်နေပါတယ်။`,
+        });
+        await logAct(db, me.name, `Left ${m.code} as leader; locks released, lobby reopened`);
+        ctx.invalidateQueries();
+        return { ok: true, error: "" };
+      }
+      // ── PARTICIPANT LEAVE → full refund, slot reopens ───────────
+      if (!myPart) return { ok: false, error: "သင် ဒီ match မှာ မပါဝင်ပါ" };
+      {
+        const nb = me.balance + myPart.stake;
+        await db
+          .update(schema.players)
+          .set({
+            balance: nb,
+            lockedCoins: Math.max(0, me.lockedCoins - myPart.stake),
+          })
+          .where(eq(schema.players.id, me.id));
+        await addTxn(db, {
+          playerId: me.id,
+          type: "refund",
+          amount: myPart.stake,
+          balanceAfter: nb,
+          note: `Leave — lock released — ${m.code}`,
+          matchId: m.id,
+        });
+        await db
+          .delete(schema.matchParticipants)
+          .where(eq(schema.matchParticipants.id, myPart.id));
+        await db
+          .update(schema.referralCommissions)
+          .set({ status: "cancelled" })
+          .where(
+            and(
+              eq(schema.referralCommissions.matchId, m.id),
+              eq(schema.referralCommissions.status, "pending"),
+              eq(schema.referralCommissions.referredId, me.id),
+            ),
+          );
+      }
+      for (const lid of [m.playerAId, m.playerBId]) {
+        await notify(db, {
+          playerId: lid,
+          type: "match",
+          title: "🚪 Slot တစ်ခု လွတ်သွားပါပြီ",
+          body: `${m.code} — ${me.name} က Team ${myPart.side} မှ ထွက်သွားပါတယ် — slot ပြန်လွတ်နေပါပြီ။`,
+          matchId: m.id,
+        });
+      }
+      await logAct(db, me.name, `Left slot in ${m.code} (Team ${myPart.side}); lock released`);
+      ctx.invalidateQueries();
+      return { ok: true, error: "" };
+    },
+  }),
+
   // Batch 11 item 10: TEAM SWAP — a locked snapshot participant (either
   // leader included) moves to an EMPTY slot on the OPPOSING side during
   // ready_check. Only the participant row's side flips and its ready
@@ -8827,6 +9307,17 @@ export const Actions = {
       );
       if (!mine)
         return { ok: false, error: "သင် ဒီ match မှာ slot မရှိပါ — participant တွေပဲ ဘက် ပြောင်းလို့ရပါတယ်" };
+      // Batch 45: a swap MOVES the caller's one row (the update below
+      // rewrites that row's side in place — no insert), so it can
+      // never duplicate. Assert the invariant anyway: a SECOND locked
+      // row for the same player would mean corrupt state, and swapping
+      // on top of it could leave the player on both sides — refuse.
+      if (
+        parts.some(
+          (pt) => pt.id !== mine.id && pt.playerId === me.id && pt.state === "locked",
+        )
+      )
+        return { ok: false, error: "သင် ဒီ match မှာ နှစ်နေရာ ဖြစ်နေပါတယ် — ဘက် မပြောင်းနိုင်ပါ, Admin ကို အကြောင်းကြားပါ (Duplicate slot detected — please contact Admin)" };
       const targetSide: "A" | "B" = mine.side === "A" ? "B" : "A";
       const targetCount = parts.filter(
         (pt) => pt.side === targetSide && pt.state === "locked",
@@ -14620,7 +15111,7 @@ session_token: z.string().default(""),
    *  FIELD in the spectator shapes above: no results, no evidence, no
    *  chat, no private player fields anywhere. No session required. */
   getLiveMatches: defineAction({
-    description: "List matches currently live for the spectator view (signed-in players only; anonymous callers get an empty list).",
+    description: "List matches currently live for the spectator view, plus full team lobbies that just filled and are about to start (signed-in players only; anonymous callers get an empty list).",
     request: z.object({
       // Batch 38-fix: session fields (injected by the client proxy) —
       // live-match player names/ids are internal data behind login.
@@ -14641,7 +15132,20 @@ session_token: z.string().default(""),
         : null;
       if (!lmViewer) return { matches: [], count: 0 };
       const allMatches = await db.select().from(schema.matches);
-      const live = liveMatchRows(allMatches)
+      // Batch 45 (20:22): a FULL team lobby (ready_check, every slot
+      // locked on both sides) has stopped accepting joins and left the
+      // challenge board — it is listed HERE, under current matches,
+      // from that point until it starts (status flips to "live").
+      // liveMatchRows stays the single source for actually-live rows;
+      // this only widens THIS list's placement, never the start flow.
+      const fullLobbies: typeof allMatches = [];
+      for (const m of allMatches) {
+        if (m.status !== "ready_check" || m.teamSize < 2) continue;
+        const partsF = await participantsFor(db, m.id);
+        const lockedF = partsF.filter((pt) => pt.state === "locked").length;
+        if (lockedF >= 2 * m.teamSize) fullLobbies.push(m);
+      }
+      const live = [...liveMatchRows(allMatches), ...fullLobbies]
         .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
         .slice(0, 20);
       const spectatorPlayer = async (p: PlayerRow | null, fallbackId: number) => ({
