@@ -4419,7 +4419,7 @@ async function disputesForMatch(
   ctx: Ctx,
   db: Db,
   matchId: number,
-): Promise<{ id: number; filer_id: number; filer_name: string; side: string; evidence_urls: string[]; created_at: string }[]> {
+): Promise<{ id: number; filer_id: number; filer_name: string; side: string; reason: string; evidence_urls: string[]; created_at: string }[]> {
   const rows = await db
     .select()
     .from(schema.matchDisputes)
@@ -4446,6 +4446,7 @@ async function disputesForMatch(
       filer_id: d.filerId,
       filer_name: filer?.name ?? `#${d.filerId}`,
       side: d.side,
+      reason: d.reason,
       evidence_urls: urls,
       created_at: iso(d.createdAt) ?? "",
     });
@@ -4588,6 +4589,7 @@ const disputeFilingShape = z.object({
   filer_id: z.number(),
   filer_name: z.string(),
   side: z.string(),
+  reason: z.string(),
   evidence_urls: z.array(z.string()),
   created_at: z.string(),
 });
@@ -8066,11 +8068,15 @@ export const Actions = {
   }),
 
   submitDispute: defineAction({
-    description: "Attach a side's dispute evidence (1–10 screenshots) to a match that mismatched results already flipped to disputed; a dispute can no longer be opened directly from the result step (Batch 36).",
+    description: "File a dispute with a required reason and 1–10 screenshots: from the result step (Batch 40 restored the Dispute button) it opens the dispute and flips a live/result-pending match to disputed; on an already-disputed match it attaches this side's filing. One filing per player per match.",
     request: z.object({
       match_id: z.number(),
       player_id: z.number(),
       session_token: z.string().default(""),
+      // Batch 40: the filer's reason — REQUIRED (non-empty after trim)
+      // on every filing; the anti-accidental-tap rule for the
+      // restored result-step Dispute button.
+      reason: z.string().max(500).default(""),
       // 1–10 screenshots, each {base64, mime} — every image goes
       // through validateImage (JPG/PNG/WebP, ≤3MB).
       images: z
@@ -8099,13 +8105,20 @@ export const Actions = {
       if (!m.startedAt) return { ok: false, error: "Match မစသေးပါ" };
       if (Date.now() - m.startedAt.getTime() < RESULT_UNLOCK_MS)
         return { ok: false, error: "Dispute တင်ခွင့် မပွင့်သေးပါ — ပွဲစပြီး ၆ မိနစ် ပြည့်မှ တင်နိုင်ပါတယ်" };
-      // Batch 36: a dispute opens ONLY when the two sides' submitted
-      // results differ (submitResult flips the match to "disputed").
-      // This action now only attaches a side's evidence to an
-      // ALREADY-open dispute — it can no longer open one from a live
-      // or result-pending match.
-      if (m.status !== "disputed")
-        return { ok: false, error: "Dispute က ရလဒ် မတူမှသာ ပွင့်ပါတယ် — အရင် အနိုင်/အရှုံး ရလဒ် တင်ပါ (A dispute opens only when both sides submit different results — submit your win/loss result first)" };
+      // Batch 40: the result-step Dispute button is back — a dispute
+      // may be opened directly from a live / result-pending match
+      // (the guarded flip below then moves it to "disputed"), and a
+      // second side may still file on an already-disputed match.
+      // Mismatched results in submitResult also flip to "disputed"
+      // automatically, unchanged. Completed / cancelled matches are
+      // closed to new filings.
+      if (m.status !== "live" && m.status !== "result_pending" && m.status !== "disputed")
+        return { ok: false, error: "ဒီ match အတွက် Dispute တင်လို့ မရတော့ပါ — ပွဲ မစသေးပါ သို့မဟုတ် ပြီးဆုံးသွားပါပြီ (This match cannot be disputed — it has not started or is already finished)" };
+      // Batch 40: a reason is REQUIRED on every filing — the
+      // owner-agreed guard against accidental Dispute taps.
+      const disputeReason = args.reason.trim();
+      if (!disputeReason)
+        return { ok: false, error: "Dispute အကြောင်းပြချက် ရေးရပါမယ် (A dispute reason is required)" };
       if (args.images.length < 1 || args.images.length > 10)
         return { ok: false, error: "Dispute အတွက် Screenshot ၁ ပုံ မှ ၁၀ ပုံ အထိ တင်ရပါမယ် (1–10 screenshots)" };
       // One filing per player per match — a second side may file its
@@ -8149,6 +8162,7 @@ export const Actions = {
         filerId: args.player_id,
         side: isA ? "A" : "B",
         evidenceKeys: JSON.stringify(keys),
+        reason: disputeReason,
       });
       // Flip to disputed (guarded — a concurrent settle wins and this
       // filing then simply stays on record for the admin). Only the
