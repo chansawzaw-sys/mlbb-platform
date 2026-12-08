@@ -6104,17 +6104,28 @@ export const Actions = {
       const next =
         tours.find((t) => t.status !== "completed") ?? null;
       const liveOut = [];
-      for (const m of active.slice(0, 10)) liveOut.push(await matchOut(ctx, db, m));
+      // Batch 38: anonymous viewers get the zeroed payload below, so
+      // the live-match expansion only runs for a signed-in viewer.
+      if (viewer) {
+        for (const m of active.slice(0, 10)) liveOut.push(await matchOut(ctx, db, m));
+      }
       const current = viewer
         ? (allPlayers.find((p) => p.id === viewer.id) ?? null)
         : null;
       const viewerId = viewer?.id ?? null;
       return {
         settings: settingsOut(s),
+        // Batch 38 (gated signup): with NO valid session the bootstrap
+        // returns the ZEROED payload — settings + public config only,
+        // no players, stats, matches, winners, payouts or shop data.
+        // The app UI sits behind signup/login, so anonymous callers
+        // learn nothing about the inside of the app from this endpoint.
         // Public player lists exclude the admin-only Owner account (it
         // is not a playable opponent / teammate); current_player above
         // still resolves the Owner's own session for the admin shell.
-        players: await playersPublicOutAsync(ctx, allPlayers.filter((p) => effectiveRole(p) !== "owner"), viewerId),
+        players: viewer
+          ? await playersPublicOutAsync(ctx, allPlayers.filter((p) => effectiveRole(p) !== "owner"), viewerId)
+          : [],
         current_player: current ? await playerOutAsync(ctx, current) : null,
         my_vip: current
           ? {
@@ -6122,17 +6133,26 @@ export const Actions = {
               strikes: (await activeStrikes(db, current.id)).length,
             }
           : null,
-        stats: {
-          online_players: online,
-          total_players: allPlayers.length,
-          active_matches: active.length,
-          live_matches: liveMatchRows(allMatches).length,
-          // Batch 27 (Job 7 clarification): PERSISTENT counter, not a
-          // match-row count — the 7-day sweep must never shrink it.
-          completed_matches: await completedMatchesTotal(db),
-          open_challenges: openCh.length,
-        },
-        next_tournament: next
+        stats: viewer
+          ? {
+              online_players: online,
+              total_players: allPlayers.length,
+              active_matches: active.length,
+              live_matches: liveMatchRows(allMatches).length,
+              // Batch 27 (Job 7 clarification): PERSISTENT counter, not a
+              // match-row count — the 7-day sweep must never shrink it.
+              completed_matches: await completedMatchesTotal(db),
+              open_challenges: openCh.length,
+            }
+          : {
+              online_players: 0,
+              total_players: 0,
+              active_matches: 0,
+              live_matches: 0,
+              completed_matches: 0,
+              open_challenges: 0,
+            },
+        next_tournament: viewer && next
           ? {
               id: next.id,
               name: next.name,
@@ -6141,9 +6161,11 @@ export const Actions = {
               status: next.status,
             }
           : null,
-        live_matches: liveOut,
-        top_players: await playersPublicOutAsync(ctx, allPlayers.filter((p) => effectiveRole(p) !== "owner").slice(0, 5), viewerId),
-        recent_payouts: await (async () => {
+        live_matches: viewer ? liveOut : [],
+        top_players: viewer
+          ? await playersPublicOutAsync(ctx, allPlayers.filter((p) => effectiveRole(p) !== "owner").slice(0, 5), viewerId)
+          : [],
+        recent_payouts: !viewer ? [] : await (async () => {
           // Batch 27 (Job 3): last 30 PAID withdrawals with FULL display
           // name + avatar (the Home preview masks client-side; the
           // tap-through list shows full names). Payment method is public
@@ -6168,14 +6190,14 @@ export const Actions = {
           }
           return out;
         })(),
-        total_paid_kyat: await (async () => {
+        total_paid_kyat: !viewer ? 0 : await (async () => {
           const paidAll = await db
             .select()
             .from(schema.withdrawRequests)
             .where(eq(schema.withdrawRequests.status, "paid"));
           return paidAll.reduce((a, w) => a + w.netKyat, 0);
         })(),
-        recent_winners: await (async () => {
+        recent_winners: !viewer ? [] : await (async () => {
           // Batch 27 (Job 5): latest 30 completed matches WITH a winner,
           // newest first (scan up to 120 rows). Snapshot (team) matches:
           // the winning side is the winning LEADER's participant-row side
@@ -6270,9 +6292,11 @@ export const Actions = {
             validRecoveryUsername(s["recovery_telegram_username"] ?? ""),
           username: (s["recovery_telegram_username"] ?? "").trim(),
         },
-        // Diamond shop: enabled packages (sorted) for everyone; the
-        // viewer's own orders only (empty when logged out).
-        diamond_packages: await (async () => {
+        // Diamond shop: enabled packages (sorted) for signed-in
+        // viewers; the viewer's own orders only (empty when logged
+        // out). Batch 38: the catalog is internal content too — the
+        // anonymous bootstrap carries none of it.
+        diamond_packages: !viewer ? [] : await (async () => {
           const pkgs = await db
             .select()
             .from(schema.diamondPackages)
