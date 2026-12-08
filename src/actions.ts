@@ -5928,6 +5928,10 @@ function mlbbAuditCandidates(all: PlayerRow[]) {
  *  snapshot, rosters, results, evidence) plus the pair's Batch 28 hold
  *  figures, so staff decide from ONE view. Staff payload only. */
 const reportSideShape = z.object({
+  // Batch 35: the side leader's player id — the Report detail's winner
+  // buttons pass it as resolveReportWinner's winner_id (the same id
+  // resolveDispute would receive for this side).
+  leader_id: z.number(),
   leader_name: z.string(),
   leader_game_name: z.string(),
   members: z.array(z.object({ name: z.string(), game_name: z.string() })),
@@ -10352,6 +10356,104 @@ export const Actions = {
     },
   }),
 
+  // Batch 35 (Item 4): permanently delete a tournament — Admin could
+  // create but never delete one. Gate: Owner/Admin + explicit security
+  // confirmation + TOTP, and the deletion is written to the activity
+  // log. The caller chooses whether entry fees are refunded: with
+  // refund ON, every entry that actually paid is credited back in the
+  // SAME currency it paid with (coins → balance + coin ledger, Points
+  // → points + points ledger — the diamond-order refund precedent);
+  // entries with no payer account or a zero payment are skipped. With
+  // refund OFF nothing is credited. Bracket rows and entry rows are
+  // removed with the tournament; no other table references them.
+  deleteTournament: defineAction({
+    description: "Owner/Admin action: permanently delete a tournament with its entries and bracket, optionally refunding entry fees to entrants in the currency they paid.",
+    request: z.object({
+      tournament_id: z.number(),
+      refund: z.boolean().default(false),
+      actor: z.string().default("admin"),
+      actor_player_id: z.number().default(0),
+session_token: z.string().default(""),
+      confirmed: z.boolean().default(false),
+      totp_code: z.string().default(""),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string(),
+      refunded_entries: z.number(),
+      refunded_coins: z.number(),
+      refunded_points: z.number(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const fail = { ok: false, refunded_entries: 0, refunded_coins: 0, refunded_points: 0 };
+      const auth = await requireOwnerOrAdmin(db, args.actor_player_id, args.session_token);
+      if (auth.error || !auth.actor) return { ...fail, error: auth.error ?? AUTH_ERR };
+      if (!args.confirmed)
+        return { ...fail, error: "Tournament ဖျက်ရန် security confirmation လိုပါတယ်" };
+      const err2fa = await checkAdmin2fa(db, auth.actor.id, args.totp_code);
+      if (err2fa) return { ...fail, error: err2fa };
+      const t = (await db.select().from(schema.tournaments).where(eq(schema.tournaments.id, args.tournament_id)).limit(1))[0];
+      if (!t) return { ...fail, error: "Tournament မတွေ့ပါ" };
+      const entries = await db
+        .select()
+        .from(schema.tournamentEntries)
+        .where(eq(schema.tournamentEntries.tournamentId, t.id));
+      let refundedEntries = 0;
+      let refundedCoins = 0;
+      let refundedPoints = 0;
+      if (args.refund) {
+        for (const e of entries) {
+          const amt = Math.max(0, e.paidAmount ?? 0);
+          if (e.playerId == null || amt <= 0) continue;
+          const p = await getPlayer(db, e.playerId);
+          if (!p) continue;
+          if (e.paymentType === "points") {
+            const nb = p.points + amt;
+            await db.update(schema.players).set({ points: nb }).where(eq(schema.players.id, p.id));
+            await addPointsTxn(db, {
+              playerId: p.id,
+              type: "tournament_refund",
+              amount: amt,
+              balanceAfter: nb,
+              note: `Tournament deleted — entry fee refund (${t.name})`,
+            });
+            refundedPoints += amt;
+          } else {
+            const nb = p.balance + amt;
+            await db.update(schema.players).set({ balance: nb }).where(eq(schema.players.id, p.id));
+            await addTxn(db, {
+              playerId: p.id,
+              type: "tournament_refund",
+              amount: amt,
+              balanceAfter: nb,
+              note: `Tournament deleted — entry fee refund (${t.name})`,
+              matchId: null,
+            });
+            refundedCoins += amt;
+          }
+          refundedEntries++;
+          await notify(db, {
+            playerId: p.id,
+            type: "tournament",
+            title: "Tournament ဖျက်လိုက်ပါပြီ",
+            body: `${t.name} ကို ဖျက်လိုက်သောကြောင့် ဝင်ကြေး ${amt} ${e.paymentType === "points" ? "Point" : "coin"} ပြန်အမ်းပေးထားပါတယ်။ (Entry fee refunded — the tournament was deleted.)`,
+          });
+        }
+      }
+      await db.delete(schema.bracketMatches).where(eq(schema.bracketMatches.tournamentId, t.id));
+      await db.delete(schema.tournamentEntries).where(eq(schema.tournamentEntries.tournamentId, t.id));
+      await db.delete(schema.tournaments).where(eq(schema.tournaments.id, t.id));
+      await logAct(
+        db,
+        auth.actor.name,
+        `Tournament deleted: ${t.name} (#${t.id}, ${entries.length} entries${args.refund ? `, refunded ${refundedEntries} entries — ${refundedCoins} coins / ${refundedPoints} points` : ", NO refund"})`,
+      );
+      ctx.invalidateQueries();
+      return { ok: true, error: "", refunded_entries: refundedEntries, refunded_coins: refundedCoins, refunded_points: refundedPoints };
+    },
+  }),
+
   listTournaments: defineAction({
     description: "List tournaments with their entries and brackets.",
     request: z.object({}),
@@ -12038,7 +12140,7 @@ export const Actions = {
           const members: { name: string; game_name: string }[] = [];
           if (rowsOnSide.length === 0) members.push(leader);
           else for (const pt of rowsOnSide) members.push(await nameOf(pt.playerId));
-          return { leader_name: leader.name, leader_game_name: leader.game_name, members };
+          return { leader_id: leaderId, leader_name: leader.name, leader_game_name: leader.game_name, members };
         };
         const winner = m.winnerId ? await getPlayer(db, m.winnerId) : null;
         summaryByMatch.set(mid, {
@@ -12233,6 +12335,144 @@ export const Actions = {
       await logAct(db, auth.actor.name, `Report ${r.caseCode} resolved: ${label}`);
       ctx.invalidateQueries();
       return { ok: true };
+    },
+  }),
+
+  // Batch 35 (Item 1): decide the winner of a report's linked match from
+  // inside the Report detail — the choice resolveReport never offered.
+  // winner_id is the winning side's LEADER player id (exactly the value
+  // resolveDispute takes), −1 = draw, 0 = refund both. The gate is the
+  // dispute money gate at Owner/Admin level: requireOwnerOrAdmin +
+  // explicit confirmation + TOTP.
+  //   - Match still "disputed": the decision runs through
+  //     resolveDisputeInternal, so the settle / draw / refund is
+  //     byte-for-byte the Dispute screen's behaviour.
+  //   - Match already "completed" (the normal report case — reports
+  //     only link completed matches): the settlement already happened
+  //     and settleMatch's claim can never fire twice, so the decision
+  //     is stamped onto the match record exactly as a fresh settle
+  //     would record it (winnerId = leader id; draw → winnerId null +
+  //     finishReason "draw"; refund → winnerId null + finishReason
+  //     "refund"). The coin remedy stays with the existing Batch 28
+  //     hold flow, driven below with the matching outcome: awarding
+  //     the win to the side OPPOSITE the reported player counts as
+  //     upholding the case (held coins transfer to the reporter when
+  //     the pair's last case closes); any other decision releases.
+  // Either way the report itself is resolved with the decision as its
+  // action_taken (so it leaves the Admin list immediately) and the
+  // decision is written to the activity log.
+  resolveReportWinner: defineAction({
+    description: "Owner/Admin action: from a report, award the linked match's win to Team A or Team B, or declare a draw or a refund — gated like a dispute resolution.",
+    request: z.object({
+      report_id: z.number(),
+      winner_id: z.number(), // side leader id = win; -1 = draw; 0 = refund both
+      actor: z.string().default("admin"),
+      actor_player_id: z.number().default(0),
+session_token: z.string().default(""),
+      confirmed: z.boolean().default(false),
+      totp_code: z.string().default(""),
+    }),
+    response: z.object({ ok: z.boolean(), error: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const auth = await requireOwnerOrAdmin(db, args.actor_player_id, args.session_token);
+      if (auth.error || !auth.actor) return { ok: false, error: auth.error ?? AUTH_ERR };
+      if (!args.confirmed)
+        return { ok: false, error: "Match အနိုင်ရသူ ဆုံးဖြတ်ရန် security confirmation လိုပါတယ်" };
+      const err2fa = await checkAdmin2fa(db, auth.actor.id, args.totp_code);
+      if (err2fa) return { ok: false, error: err2fa };
+      const r = (await db.select().from(schema.reports).where(eq(schema.reports.id, args.report_id)).limit(1))[0];
+      if (!r) return { ok: false, error: "Report မတွေ့ပါ" };
+      if (r.matchId == null) return { ok: false, error: "ဒီ report မှာ match မချိတ်ထားပါ" };
+      const m = (await db.select().from(schema.matches).where(eq(schema.matches.id, r.matchId)).limit(1))[0];
+      if (!m) return { ok: false, error: "Match မတွေ့ပါ" };
+      if (
+        args.winner_id !== 0 &&
+        args.winner_id !== -1 &&
+        args.winner_id !== m.playerAId &&
+        args.winner_id !== m.playerBId
+      )
+        return { ok: false, error: "Winner က match ထဲက player ဖြစ်ရပါမယ်" };
+      const aName = (await getPlayer(db, m.playerAId))?.name ?? `#${m.playerAId}`;
+      const bName = (await getPlayer(db, m.playerBId))?.name ?? `#${m.playerBId}`;
+      const decisionLabel =
+        args.winner_id === -1
+          ? "🤝 သရေ (Draw)"
+          : args.winner_id === 0
+            ? "↩️ နှစ်ဖက်စလုံး ပြန်အမ်း (Refund)"
+            : `🏆 ${args.winner_id === m.playerAId ? `Team A — ${aName}` : `Team B — ${bName}`} အနိုင်ပေး`;
+      if (m.status === "disputed") {
+        // Still in dispute: settle through the exact dispute path
+        // (claim-guarded settle / draw / refund + its own log line).
+        const res = await resolveDisputeInternal(ctx, db, m.id, args.winner_id, auth.actor.name);
+        if (!res.ok) return { ok: false, error: res.error };
+      } else if (m.status === "completed") {
+        // Already settled: stamp the recorded outcome only — no coin
+        // moves here (the hold flow below is the coin remedy).
+        if (args.winner_id === -1) {
+          await db
+            .update(schema.matches)
+            .set({ winnerId: null, finishReason: "draw" })
+            .where(eq(schema.matches.id, m.id));
+        } else if (args.winner_id === 0) {
+          await db
+            .update(schema.matches)
+            .set({ winnerId: null, finishReason: "refund" })
+            .where(eq(schema.matches.id, m.id));
+        } else {
+          await db
+            .update(schema.matches)
+            .set({
+              winnerId: args.winner_id,
+              ...(m.finishReason === "draw" || m.finishReason === "refund"
+                ? { finishReason: "" }
+                : {}),
+            })
+            .where(eq(schema.matches.id, m.id));
+        }
+      } else {
+        return { ok: false, error: `ဒီ match ကို အခု ဆုံးဖြတ်လို့ မရသေးပါ (status: ${m.status})` };
+      }
+      // Resolve the report with the decision, then drive the pair hold
+      // exactly like resolveReport does (same target derivation).
+      await db
+        .update(schema.reports)
+        .set({ status: "resolved", actionTaken: decisionLabel })
+        .where(eq(schema.reports.id, r.id));
+      let pairTargetId = r.targetId ?? null;
+      if (pairTargetId == null) {
+        const allP = await db.select().from(schema.players);
+        pairTargetId =
+          allP.find((p) => p.name.toLowerCase() === r.targetName.toLowerCase())?.id ?? null;
+      }
+      if (pairTargetId != null) {
+        // Sides come from the frozen participant rows when they exist
+        // (a leader may have swapped sides mid-lobby — settleMatch
+        // reads the winning side the same way); leader columns are
+        // the fallback.
+        const parts = await participantsFor(db, m.id);
+        const sideOfPlayer = (pid: number): "A" | "B" | null => {
+          const row = parts.find((pt) => pt.playerId === pid);
+          if (row) return row.side;
+          return pid === m.playerAId ? "A" : pid === m.playerBId ? "B" : null;
+        };
+        const targetSide = sideOfPlayer(pairTargetId);
+        const winnerSide = args.winner_id > 0 ? sideOfPlayer(args.winner_id) : null;
+        const upheld = targetSide != null && winnerSide != null && winnerSide !== targetSide;
+        await resolvePairHold(db, {
+          matchId: m.id,
+          targetId: pairTargetId,
+          caseCode: r.caseCode,
+          decidedCase: { id: r.id, reporterId: r.reporterId, action: upheld ? "uphold" : "none" },
+        });
+      }
+      await logAct(
+        db,
+        auth.actor.name,
+        `Report ${r.caseCode} — match ${m.code} winner decided from report: ${decisionLabel}`,
+      );
+      ctx.invalidateQueries();
+      return { ok: true, error: "" };
     },
   }),
 
