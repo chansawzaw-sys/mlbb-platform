@@ -1551,6 +1551,9 @@ function playerOut(p: PlayerRow, avatarUrl = "") {
     totp_enabled: p.totpEnabled === 1,
     suspicious: p.suspicious === 1,
     suspicious_reason: p.suspiciousReason,
+    // Batch 33: the player themself sees this (banner + Profile edit);
+    // playerPublicOut forces it false for every other viewer.
+    mlbb_flagged: p.mlbbFlaggedAt != null,
     created_at: iso(p.createdAt) ?? "",
   };
 }
@@ -1573,6 +1576,8 @@ function playerPublicOut(p: PlayerRow, viewerId: number | null, avatarUrl = "") 
     // the suspicious reason and the 2FA flag are self-view / staff-only.
     totp_enabled: false,
     suspicious_reason: "",
+    // Batch 33: another player's flagged status is never public.
+    mlbb_flagged: false,
     role: effectiveRole(p),
   };
 }
@@ -1621,6 +1626,7 @@ const playerShape = z.object({
   totp_enabled: z.boolean(),
   suspicious: z.boolean(),
   suspicious_reason: z.string(),
+  mlbb_flagged: z.boolean(),
   created_at: z.string(),
 });
 
@@ -3390,6 +3396,19 @@ async function registerRateLimit(db: Db, ctx: Ctx): Promise<string | null> {
   // 10 per 10 minutes).
   const src = clientSource(ctx);
   if (src !== null) {
+    // Batch 33: at most 3 new accounts per IP per day. A daily cap, not
+    // a ban — carrier CGNAT shares one public IP across many real
+    // players, so the cap is per-day and the error says so. Checked
+    // FIRST so a fake-account run stops before the hourly buckets.
+    // countRateEvents is the read half (no generic spam error — this
+    // limit gets its own polite message); the event row below is what
+    // makes the count grow. Null source (no client IP) skips this
+    // bucket entirely and falls through to the backstops below.
+    const ipKey = "register:ip:" + src;
+    const ipCount = await countRateEvents(db, ipKey, 24 * 3600 * 1000);
+    if (ipCount >= 3)
+      return "ဒီ IP ကနေ ဒီနေ့ အကောင့် 3 ခု ဖွင့်ပြီးပါပြီ — မနက်ဖြန် ပြန်ကြိုးစားပါ (3 accounts per IP per day)";
+    await db.insert(schema.rateEvents).values({ key: ipKey });
     const srcErr = await rateLimit(db, "register:src:" + src, 40, 60 * 60 * 1000);
     if (srcErr) return srcErr;
   }
@@ -4583,6 +4602,10 @@ async function matchOut(
     totpEnabled: 0,
     suspicious: 0,
     suspiciousReason: "",
+    mlbbVerified: 0,
+    mlbbVerifiedAt: null,
+    mlbbFlaggedAt: null,
+    registerIp: "",
     // Unknown/deleted player placeholder is never "online".
     lastSeenAt: new Date(0),
     createdAt: new Date(),
@@ -5836,6 +5859,70 @@ const dmConversationShape = z.object({
   unread: z.number(),
 });
 
+/* ---------- Batch 33: MLBB ID verification audit ----------
+ * getMlbbAudit / runMlbbAudit / listDeletedAccounts share these shapes.
+ * The flagged list is admin-only; players never see each other's
+ * verification status (their own flag rides on playerOut.mlbb_flagged).
+ * Nothing here auto-deletes anyone — deletion stays the existing
+ * deletePlayer action, driven by hand from the admin list. */
+const mlbbFlaggedShape = z.object({
+  id: z.number(),
+  name: z.string(),
+  game_name: z.string(),
+  mlbb_id: z.string(),
+  server_id: z.string(),
+  register_ip: z.string(),
+  created_at: z.string(),
+  flagged_at: z.string(),
+  grace_ends_at: z.string(),
+  balance: z.number(),
+  wins: z.number(),
+  losses: z.number(),
+  status: z.string(),
+});
+
+/** One flagged player as the admin audit list renders it.
+ *  grace_ends_at is flagged_at + 2 days. */
+function mlbbFlaggedOut(p: PlayerRow) {
+  const flaggedAt = p.mlbbFlaggedAt ?? p.createdAt;
+  return {
+    id: p.id,
+    name: p.name,
+    game_name: p.gameName,
+    mlbb_id: p.mlbbId,
+    server_id: p.serverId,
+    register_ip: p.registerIp ?? "",
+    created_at: iso(p.createdAt) ?? "",
+    flagged_at: iso(p.mlbbFlaggedAt) ?? "",
+    grace_ends_at: new Date(flaggedAt.getTime() + 2 * 24 * 3600 * 1000).toISOString(),
+    balance: p.balance ?? 0,
+    wins: p.wins,
+    losses: p.losses,
+    status: p.status,
+  };
+}
+
+/** Flagged list, oldest flag first (nearest grace deadline on top). */
+function mlbbFlaggedList(all: PlayerRow[]) {
+  return all
+    .filter((p) => p.mlbbFlaggedAt != null)
+    .sort((a, b) => (a.mlbbFlaggedAt?.getTime() ?? 0) - (b.mlbbFlaggedAt?.getTime() ?? 0))
+    .map(mlbbFlaggedOut);
+}
+
+/** Audit candidates: a complete MLBB ID + Server ID pair, not verified,
+ *  never an Owner account. Owner accounts and accounts with empty IDs
+ *  are skipped — never flagged. Oldest-unchecked first: never checked
+ *  (no verified_at) before the longest-unchecked, id as tiebreak. */
+function mlbbAuditCandidates(all: PlayerRow[]) {
+  return all
+    .filter((p) => effectiveRole(p) !== "owner" && idsComplete(p) && p.mlbbVerified !== 1)
+    .sort(
+      (a, b) =>
+        (a.mlbbVerifiedAt?.getTime() ?? 0) - (b.mlbbVerifiedAt?.getTime() ?? 0) || a.id - b.id,
+    );
+}
+
 /** Part D (D2): the decision-summary block listReports attaches to a
  *  match-linked report — the match's own frozen facts (stamped rule
  *  snapshot, rosters, results, evidence) plus the pair's Batch 28 hold
@@ -6232,6 +6319,13 @@ export const Actions = {
       // Batch 14 (M5): the looked-up in-game name is AUTHORITATIVE — a
       // successful lookup overrides whatever name was typed.
       const adopt = await resolveMlbbName(db, args.mlbb_id, args.server_id, "ignadopt:new");
+      // Batch 33: verify at signup. A lookup that positively says the
+      // pair does NOT exist blocks registration — no account is created.
+      // A lookup that could not answer (service down / throttled /
+      // malformed) FAILS OPEN: register exactly as before, unverified,
+      // so a lookup outage never blocks every real player.
+      if (adopt.reason === "not_found")
+        return { ok: false, player: null, error: "MLBB ID / Server ID မရှိပါ — MLBB app ထဲမှာ စစ်ပြီး မှန်တဲ့ ID နဲ့ Server ID ထည့်ပါ (ဒီ MLBB အကောင့် မရှိပါ)", session_token: "" };
       const finalGameName = adopt.found ? adopt.name : args.game_name.trim();
       const finalGameNameLocked = adopt.found ? 1 : 0;
       let referredById: number | null = null;
@@ -6266,6 +6360,11 @@ export const Actions = {
           referredById,
           suspicious: suspicion ? 1 : 0,
           suspiciousReason: suspicion,
+          // Batch 33: verified only when the lookup just confirmed the
+          // pair; fail-open registrations stay unverified (0 / NULL).
+          mlbbVerified: adopt.found ? 1 : 0,
+          mlbbVerifiedAt: adopt.found ? new Date() : null,
+          registerIp: clientSource(ctx) ?? "",
         })
         .returning();
       const p = inserted[0];
@@ -6326,11 +6425,28 @@ export const Actions = {
         storedMlbb !== "" && storedServer !== "" ? `${storedMlbb}|${storedServer}` : "";
       let finalGameName = args.game_name.trim();
       let finalLocked = 0;
+      // Batch 33: verification state follows the (changed) pair. A
+      // successful lookup verifies the account AND clears any audit flag
+      // — that is how a flagged player fixes their ID. A lookup that
+      // positively says the pair does not exist is rejected and NOTHING
+      // is saved (the fix must be a real account). An unanswered lookup
+      // (service down / throttled) saves as today, marks unverified,
+      // and leaves any existing flag untouched.
+      let verifyPatch: {
+        mlbbVerified?: number;
+        mlbbVerifiedAt?: Date | null;
+        mlbbFlaggedAt?: Date | null;
+      } = {};
       if (newPair !== "" && (newPair !== storedPair || me.gameName === "")) {
         const adopt = await resolveMlbbName(db, newMlbb, newServer, `ignadopt:${me.id}`);
         if (adopt.found) {
           finalGameName = adopt.name;
           finalLocked = 1;
+          verifyPatch = { mlbbVerified: 1, mlbbVerifiedAt: new Date(), mlbbFlaggedAt: null };
+        } else if (adopt.reason === "not_found") {
+          return { ok: false, error: "MLBB ID / Server ID မရှိပါ — MLBB app ထဲမှာ စစ်ပြီး မှန်တဲ့ ID နဲ့ Server ID ထည့်ပါ (ဒီ MLBB အကောင့် မရှိပါ)" };
+        } else {
+          verifyPatch = { mlbbVerified: 0 };
         }
       } else if (newPair !== "" && newPair === storedPair && me.gameNameLocked === 1) {
         finalGameName = me.gameName;
@@ -6346,6 +6462,7 @@ export const Actions = {
           gameNameLocked: finalLocked,
           // Rank is NOT editable — it is earned from wins (rankFromWins).
           avatarColor: args.avatar_color,
+          ...verifyPatch,
         })
         .where(eq(schema.players.id, args.player_id));
       ctx.invalidateQueries();
@@ -13380,6 +13497,12 @@ export const Actions = {
       });
       // M5 adoption (pair is new): a successful lookup is authoritative.
       const adopt = await resolveMlbbName(db, args.mlbb_id, args.server_id, "ignadopt:new");
+      // Batch 33: same signup verification as registerPlayer — a lookup
+      // that positively says the pair does not exist blocks this Google
+      // signup too (otherwise the block would be trivially bypassable);
+      // an unanswered lookup fails open, unverified.
+      if (adopt.reason === "not_found")
+        return fail("MLBB ID / Server ID မရှိပါ — MLBB app ထဲမှာ စစ်ပြီး မှန်တဲ့ ID နဲ့ Server ID ထည့်ပါ (ဒီ MLBB အကောင့် မရှိပါ)");
       const inserted = await db
         .insert(schema.players)
         .values({
@@ -13397,6 +13520,9 @@ export const Actions = {
           email: pend.email,
           suspicious: suspicion ? 1 : 0,
           suspiciousReason: suspicion,
+          mlbbVerified: adopt.found ? 1 : 0,
+          mlbbVerifiedAt: adopt.found ? new Date() : null,
+          registerIp: clientSource(ctx) ?? "",
         })
         .returning();
       const np = inserted[0];
@@ -14341,6 +14467,21 @@ export const Actions = {
         .delete(schema.teamMembers)
         .where(eq(schema.teamMembers.playerId, target.id));
       await db.delete(schema.dmReads).where(eq(schema.dmReads.playerId, target.id));
+      // Batch 33: record the deletion FIRST (the row itself is about to
+      // be removed) so the admin deleted-accounts list keeps the name /
+      // MLBB ID / register IP / reason / deleter / date. A flagged
+      // account is recorded as an audit deletion, anything else as a
+      // plain admin deletion. Guards above are unchanged.
+      await db.insert(schema.deletedAccounts).values({
+        playerId: target.id,
+        name: target.name,
+        mlbbId: target.mlbbId,
+        serverId: target.serverId,
+        registerIp: target.registerIp ?? "",
+        reason: target.mlbbFlaggedAt != null ? "MLBB ID မရှိ — audit" : "Admin delete",
+        deletedBy: auth.actor.name,
+        deletedAt: new Date(),
+      });
       await db.delete(schema.players).where(eq(schema.players.id, target.id));
       await logAct(
         db,
@@ -14349,6 +14490,175 @@ export const Actions = {
       );
       ctx.invalidateQueries();
       return { ok: true, error: "" };
+    },
+  }),
+
+  /* ---------- Batch 33: MLBB ID verification audit ----------
+   * getMlbbAudit: cheap read, NO lookups — counts + the flagged list.
+   * runMlbbAudit: checks up to 10 accounts per call (oldest-unchecked
+   * first); the client loops until remaining = 0. A found pair verifies
+   * and clears the flag; a not_found pair flags once (one notice, clock
+   * never reset) — an unanswered lookup leaves the account as-is.
+   * listDeletedAccounts: the deleted_accounts record, latest first. */
+  getMlbbAudit: defineAction({
+    description: "Staff action (Batch 33): MLBB ID audit counts (verified / not-yet-checked / flagged) and the flagged-player list. Owner/Admin only, no lookups.",
+    request: z.object({
+      actor_player_id: z.number().default(0),
+      session_token: z.string().default(""),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string(),
+      counts: z.object({
+        total: z.number(),
+        verified: z.number(),
+        unverified: z.number(),
+        flagged: z.number(),
+      }),
+      flagged: z.array(mlbbFlaggedShape),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const auth = await requireOwnerOrAdmin(db, args.actor_player_id, args.session_token);
+      if (auth.error || !auth.actor)
+        return { ok: false, error: auth.error ?? AUTH_ERR, counts: { total: 0, verified: 0, unverified: 0, flagged: 0 }, flagged: [] };
+      const all = await db.select().from(schema.players);
+      const verified = all.filter((p) => p.mlbbVerified === 1).length;
+      const flaggedRows = mlbbFlaggedList(all);
+      // Unverified = checkable (complete pair) but never verified and
+      // never flagged — a count only, never a list, to keep the payload
+      // small. Owner accounts and empty-ID accounts are not checkable
+      // and sit in neither bucket.
+      const unverified = all.filter(
+        (p) => p.mlbbVerified !== 1 && p.mlbbFlaggedAt == null && idsComplete(p),
+      ).length;
+      return {
+        ok: true,
+        error: "",
+        counts: { total: all.length, verified, unverified, flagged: flaggedRows.length },
+        flagged: flaggedRows,
+      };
+    },
+  }),
+
+  runMlbbAudit: defineAction({
+    description: "Staff action (Batch 33): check up to 10 unverified MLBB ID pairs (oldest-unchecked first) against the live lookup; verify found pairs, flag not-found pairs once with a 2-day grace notice, leave unanswered lookups untouched. Owner/Admin only.",
+    request: z.object({
+      actor_player_id: z.number().default(0),
+      session_token: z.string().default(""),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string(),
+      checked: z.number(),
+      verified_now: z.number(),
+      flagged_now: z.number(),
+      remaining: z.number(),
+      flagged: z.array(mlbbFlaggedShape),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const auth = await requireOwnerOrAdmin(db, args.actor_player_id, args.session_token);
+      if (auth.error || !auth.actor)
+        return { ok: false, error: auth.error ?? AUTH_ERR, checked: 0, verified_now: 0, flagged_now: 0, remaining: 0, flagged: [] };
+      const all = await db.select().from(schema.players);
+      const batch = mlbbAuditCandidates(all).slice(0, 10);
+      const now = new Date();
+      let verifiedNow = 0;
+      let flaggedNow = 0;
+      for (const p of batch) {
+        const res = await resolveMlbbName(db, p.mlbbId, p.serverId, `ignadopt:${p.id}`);
+        if (res.found) {
+          await db
+            .update(schema.players)
+            .set({ mlbbVerified: 1, mlbbVerifiedAt: now, mlbbFlaggedAt: null })
+            .where(eq(schema.players.id, p.id));
+          verifiedNow++;
+        } else if (res.reason === "not_found") {
+          if (p.mlbbFlaggedAt == null) {
+            // First flag only: start the 2-day grace clock and send the
+            // one-time in-app notice. A re-audit never resets the clock
+            // and never re-notifies.
+            await db
+              .update(schema.players)
+              .set({ mlbbVerified: 0, mlbbFlaggedAt: now })
+              .where(eq(schema.players.id, p.id));
+            await notify(db, {
+              playerId: p.id,
+              type: "info",
+              title: "MLBB ID စစ်ဆေးမှု",
+              body: "သင့် MLBB ID ကို မတွေ့ပါ — 2 ရက်အတွင်း Profile မှာ မှန်တဲ့ MLBB ID + Server ID ပြင်ပါ, မပြင်ရင် အကောင့် ဖျက်ခံရပါမယ်",
+            });
+            flaggedNow++;
+          } else {
+            await db
+              .update(schema.players)
+              .set({ mlbbVerified: 0 })
+              .where(eq(schema.players.id, p.id));
+          }
+        }
+        // unavailable / rate_limited / invalid → leave the account
+        // exactly as-is (no flag, no clear).
+      }
+      const after = await db.select().from(schema.players);
+      const remaining = mlbbAuditCandidates(after).length;
+      await logAct(
+        db,
+        auth.actor.name,
+        `MLBB ID audit: ${batch.length} ခု စစ် — ${verifiedNow} ခု အတည်, ${flaggedNow} ခု သတိပေး (ကျန် ${remaining} ခု)`,
+      );
+      ctx.invalidateQueries();
+      return { ok: true, error: "", checked: batch.length, verified_now: verifiedNow, flagged_now: flaggedNow, remaining, flagged: mlbbFlaggedList(after) };
+    },
+  }),
+
+  listDeletedAccounts: defineAction({
+    description: "Staff action (Batch 33): deleted-accounts record (name, MLBB ID, register IP, reason, deleted by, date), latest first, limit 100. Owner/Admin only.",
+    request: z.object({
+      actor_player_id: z.number().default(0),
+      session_token: z.string().default(""),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string(),
+      accounts: z.array(
+        z.object({
+          id: z.number(),
+          player_id: z.number().nullable(),
+          name: z.string(),
+          mlbb_id: z.string(),
+          server_id: z.string(),
+          register_ip: z.string(),
+          reason: z.string(),
+          deleted_by: z.string(),
+          deleted_at: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const auth = await requireOwnerOrAdmin(db, args.actor_player_id, args.session_token);
+      if (auth.error || !auth.actor) return { ok: false, error: auth.error ?? AUTH_ERR, accounts: [] };
+      const rows = await db
+        .select()
+        .from(schema.deletedAccounts)
+        .orderBy(desc(schema.deletedAccounts.deletedAt))
+        .limit(100);
+      return {
+        ok: true,
+        error: "",
+        accounts: rows.map((r) => ({
+          id: r.id,
+          player_id: r.playerId ?? null,
+          name: r.name ?? "",
+          mlbb_id: r.mlbbId ?? "",
+          server_id: r.serverId ?? "",
+          register_ip: r.registerIp ?? "",
+          reason: r.reason ?? "",
+          deleted_by: r.deletedBy ?? "",
+          deleted_at: iso(r.deletedAt) ?? "",
+        })),
+      };
     },
   }),
 

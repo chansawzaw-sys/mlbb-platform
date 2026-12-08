@@ -56,6 +56,18 @@ export const players = sqliteTable("players", {
   totpEnabled: integer("totp_enabled").notNull().default(0),
   suspicious: integer("suspicious").notNull().default(0),
   suspiciousReason: text("suspicious_reason").notNull().default(""),
+  /** Batch 33: 1 when a lookup confirmed the MLBB ID + Server ID pair
+   *  exists (verified at signup, re-verified by the admin audit, or
+   *  fixed via Profile edit). 0 = never verified / lookup unavailable. */
+  mlbbVerified: integer("mlbb_verified").notNull().default(0),
+  mlbbVerifiedAt: integer("mlbb_verified_at", { mode: "timestamp_ms" }),
+  /** Batch 33: when the account was first flagged unverified by an
+   *  admin audit — the start of the 2-day grace period. NULL = never
+   *  flagged (the flag clock is never reset by a re-audit). */
+  mlbbFlaggedAt: integer("mlbb_flagged_at", { mode: "timestamp_ms" }),
+  /** Batch 33: client IP at registration ("" when unavailable — the
+   *  managed runtime does not always provide one). */
+  registerIp: text("register_ip").notNull().default(""),
   lastSeenAt: ts("last_seen_at"),
   createdAt: ts("created_at"),
 });
@@ -607,4 +619,20 @@ export const backupSnapshots = sqliteTable("backup_snapshots", {
   sizeBytes: integer("size_bytes").notNull().default(0),
   actor: text("actor").notNull().default("admin"),
   createdAt: ts("created_at"),
+});
+
+/** Batch 33: record of permanently deleted player accounts — written
+ *  by deletePlayer BEFORE the player row is removed, so the admin
+ *  deleted-accounts list (name / MLBB ID / register IP / reason /
+ *  deleted-by / date) survives the deletion itself. */
+export const deletedAccounts = sqliteTable("deleted_accounts", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  playerId: integer("player_id"),
+  name: text("name").notNull().default(""),
+  mlbbId: text("mlbb_id").notNull().default(""),
+  serverId: text("server_id").notNull().default(""),
+  registerIp: text("register_ip").notNull().default(""),
+  reason: text("reason").notNull().default(""),
+  deletedBy: text("deleted_by").notNull().default(""),
+  deletedAt: ts("deleted_at"),
 });
