@@ -74,6 +74,15 @@ export const players = sqliteTable("players", {
    *  the rules are shown at creation again for this player, and
    *  createChallenge requires it. */
   rulesAck: integer("rules_ack").notNull().default(0),
+  /** Batch 43: when the Gmail-link warning was FIRST shown to this
+   *  account — stamped by getBootstrap the first time an unlinked
+   *  account loads the app (login landing / Home), never reset. NULL =
+   *  never warned. An unlinked account whose warning is 7+ days old is
+   *  GATED: it sees only the Gmail-link screen and its data actions
+   *  reject until it links Google (googleLogin link mode /
+   *  completeGoogleProfile), which lifts the gate immediately with no
+   *  data lost. Accounts are NEVER auto-deleted over this. */
+  gmailWarnAt: integer("gmail_warn_at", { mode: "timestamp_ms" }),
   lastSeenAt: ts("last_seen_at"),
   createdAt: ts("created_at"),
 });
@@ -294,6 +303,11 @@ export const matchDisputes = sqliteTable("match_disputes", {
   filerId: integer("filer_id").notNull(),
   side: text("side").notNull().default(""),
   evidenceKeys: text("evidence_keys").notNull().default("[]"),
+  /** Batch 40: the filer's stated reason — REQUIRED on every filing
+   *  (the anti-accidental-tap rule agreed with the owner when the
+   *  result-step Dispute button was restored). "" only on filings
+   *  made before this column existed. */
+  reason: text("reason").notNull().default(""),
   createdAt: ts("created_at"),
 });
 
@@ -625,6 +639,23 @@ export const backupSnapshots = sqliteTable("backup_snapshots", {
   sizeBytes: integer("size_bytes").notNull().default(0),
   actor: text("actor").notNull().default("admin"),
   createdAt: ts("created_at"),
+});
+
+/** Batch 39: Admin monthly summary (လချုပ်) snapshots — one row per
+ *  calendar month (Asia/Yangon), keyed by the "YYYY-MM" month string.
+ *  payload is the JSON summary (new-player list + counts + fee/stake
+ *  totals) computed by getMonthlySummary, which upserts the row on
+ *  every call (refreshing payload + updatedAt, keeping the original
+ *  createdAt). createdAt is the retention clock: an entry may only be
+ *  deleted once it is older than 10 days (deleteMonthlyReport
+ *  enforces it server-side). */
+export const monthlyReports = sqliteTable("monthly_reports", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  month: text("month").notNull().default(""),
+  payload: text("payload").notNull().default("{}"),
+  createdBy: text("created_by").notNull().default(""),
+  createdAt: ts("created_at"),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
 });
 
 /** Batch 33: record of permanently deleted player accounts — written
