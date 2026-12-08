@@ -11003,9 +11003,9 @@ export const Actions = {
   }),
 
   teamMemberAction: defineAction({
-    description: "Manage team membership: invite, accept, leave, kick, and ready flags.",
+    description: "Manage team membership: leader invite/add, self-join an open team slot, leave, kick, disband, and ready flags.",
     request: z.object({
-      action: z.enum(["add", "remove", "ready", "disband"]),
+      action: z.enum(["add", "remove", "ready", "disband", "join"]),
       team_id: z.number(),
       player_id: z.number(),
       actor_player_id: z.number().default(0),
@@ -11017,6 +11017,9 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       // The actor is the session player (injected by the client). Ready can
       // only be set for oneself; add is leader-only; remove is leader-or-self.
+      // Batch 34: "join" is the SELF-JOIN path — any signed-in player may
+      // join a team with an open slot for THEMSELVES only (player_id must
+      // equal the actor). Adding someone else stays LEADER-ONLY via "add".
       const actorTm = await playerBySession(db, args.actor_player_id, args.session_token);
       if (!actorTm) return { ok: false, error: AUTH_ERR };
       const obTm = ownerPlayerBlock(actorTm);
@@ -11027,8 +11030,13 @@ export const Actions = {
       if (!teamRow) return { ok: false, error: "Team မတွေ့ပါ" };
       if (args.action === "ready" && args.player_id !== actorTm.id)
         return { ok: false, error: "ကိုယ့် ready ပဲ ပြောင်းနိုင်ပါတယ်" };
-      // Adding a member is LEADER-ONLY — there is no self-join path: a
-      // non-leader cannot add anyone, not even themselves.
+      // Batch 34: self-join is for oneself only — nobody can join another
+      // player into a team through this path (that stays the leader's
+      // "add" path below).
+      if (args.action === "join" && args.player_id !== actorTm.id)
+        return { ok: false, error: "ကိုယ်တိုင်ပဲ Team ဝင်နိုင်ပါတယ်" };
+      // Adding a member is LEADER-ONLY: a non-leader cannot add anyone
+      // else. (Joining YOURSELF goes through the "join" action above.)
       if (args.action === "add" && teamRow.leaderId !== actorTm.id)
         return { ok: false, error: "Team leader ပဲ member ထည့်နိုင်ပါတယ်" };
       // Removing stays leader-or-self (leaving your own team still works).
@@ -11045,7 +11053,46 @@ export const Actions = {
       // this branch only ever fires for the leader themself.
       if (args.action === "remove" && args.player_id === teamRow.leaderId)
         return { ok: false, error: "Leader က Leave လုပ်လို့ မရပါ — Team ဖျက်ချင်ရင် Disband ကို သုံးပါ" };
-      if (args.action === "add") {
+      if (args.action === "join") {
+        // Batch 34 — SELF-JOIN an open team slot. All guards are
+        // server-enforced here; the client only hides the button.
+        // Banned players are rejected (mirrors joinMatchSlot).
+        if (actorTm.status === "perm_banned" || actorTm.status === "temp_banned")
+          return { ok: false, error: "Account ban ခံထားရပါတယ်" };
+        // Every team this player already belongs to (usually 0 or 1 —
+        // the leader "add" path has no one-team guard, so be exact).
+        const myMemberships = await db
+          .select()
+          .from(schema.teamMembers)
+          .where(eq(schema.teamMembers.playerId, args.player_id));
+        if (myMemberships.some((r) => r.teamId === args.team_id))
+          return { ok: false, error: "သင် ဒီ Team မှာ ဝင်ပြီးသားပါ" };
+        // One-team guard — SELF-JOIN ONLY (never applied to the leader
+        // invite/add path): leave the current team first.
+        if (myMemberships.length > 0)
+          return { ok: false, error: "သင် အခြား Team တစ်ခုမှာ ဝင်ထားပြီးသားပါ — အရင် အဲဒီ Team က ထွက်ပြီးမှ ဒီ Team ကို ဝင်နိုင်ပါမယ်" };
+        const count = await db
+          .select()
+          .from(schema.teamMembers)
+          .where(eq(schema.teamMembers.teamId, args.team_id));
+        if (count.length >= 5) return { ok: false, error: "Team ပြည့်ပါပြီ (အများဆုံး ၅ ယောက်)" };
+        await db.insert(schema.teamMembers).values({
+          teamId: args.team_id,
+          playerId: args.player_id,
+        });
+        // Tell the leader someone took an open slot (mirrors
+        // joinMatchSlot's leader notification).
+        if (teamRow.leaderId !== actorTm.id) {
+          await db.insert(schema.notifications).values({
+            playerId: teamRow.leaderId,
+            type: "info",
+            title: "👥 Team အသစ်ဝင် တစ်ယောက် ဝင်လာပါတယ်",
+            body: `👥 ${actorTm.name} joined your team "${teamRow.name}"`,
+            matchId: null,
+            challengeId: null,
+          });
+        }
+      } else if (args.action === "add") {
         const existing = await db
           .select()
           .from(schema.teamMembers)
