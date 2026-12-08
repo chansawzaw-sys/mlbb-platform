@@ -1558,6 +1558,12 @@ function playerOut(p: PlayerRow, avatarUrl = "") {
     // the room-creation rules prompt; playerPublicOut forces it false
     // for every other viewer.
     rules_ack: p.rulesAck === 1,
+    // Batch 43: the player themself sees when the Gmail-link warning
+    // was first shown ("" = not warned yet) and whether the 7-day
+    // gate is active for them; playerPublicOut forces both off for
+    // every other viewer.
+    gmail_warn_at: iso(p.gmailWarnAt) ?? "",
+    gmail_gated: isGmailGated(p),
     created_at: iso(p.createdAt) ?? "",
   };
 }
@@ -1584,6 +1590,10 @@ function playerPublicOut(p: PlayerRow, viewerId: number | null, avatarUrl = "") 
     mlbb_flagged: false,
     // Batch 36: another player's rules-prompt state is never public.
     rules_ack: false,
+    // Batch 43: another player's Gmail-warning / gate state is never
+    // public either.
+    gmail_warn_at: "",
+    gmail_gated: false,
     role: effectiveRole(p),
   };
 }
@@ -1634,6 +1644,8 @@ const playerShape = z.object({
   suspicious_reason: z.string(),
   mlbb_flagged: z.boolean(),
   rules_ack: z.boolean(),
+  gmail_warn_at: z.string(),
+  gmail_gated: z.boolean(),
   created_at: z.string(),
 });
 
@@ -2740,6 +2752,7 @@ async function playerBySession(
   db: Db,
   playerId: number,
   token: string,
+  opts?: { allowGated?: boolean },
 ): Promise<PlayerRow | null> {
   if (!token || !playerId) return null;
   const rows = await db
@@ -2761,10 +2774,35 @@ async function playerBySession(
   }
   const p = await getPlayer(db, playerId);
   if (!p || p.status === "perm_banned") return null;
+  // Batch 43: Gmail-link gate — a past-grace unlinked account's session
+  // resolves ONLY for the exempt reads (getBootstrap, which renders the
+  // link screen, and the googleLogin / completeGoogleProfile link
+  // paths). Every other action that resolves its actor through here
+  // rejects with the link-required error; the session itself stays
+  // valid, so linking (which needs it as ownership proof) is never a
+  // dead end. The error deliberately does NOT start with the AUTH_ERR
+  // prefix — the client must not treat it as a dead session.
+  if (!opts?.allowGated && isGmailGated(p)) throw new Error(GMAIL_GATE_ERR);
   return p;
 }
 
 const AUTH_ERR = "Login session မမှန်ပါ — ပြန် login ဝင်ပါ (သူများ အကောင့်ကို ပြောင်းသုံးခွင့် မရှိပါ)";
+
+/** Batch 43: Gmail-link enforcement (owner-approved 2026-12-08).
+ *  An account with no Google linked is warned in-app; 7 days after the
+ *  warning was FIRST shown (players.gmail_warn_at, stamped by
+ *  getBootstrap) the account is gated — it can only reach the
+ *  Gmail-link screen until it links. Linking lifts the gate on the
+ *  spot; no account is ever deleted over this. */
+const GMAIL_GRACE_MS = 7 * 24 * 3600 * 1000;
+const GMAIL_GATE_ERR = "Gmail ချိတ်ရန် လိုအပ်ပါတယ် — သတိပေးချက် ရပြီး 7 ရက် ကျော်သွားလို့ app သုံးခွင့် ယာယီ ပိတ်ထားပါတယ်။ Google နဲ့ ဝင်ပြီး Gmail ချိတ်လိုက်ရင် အကောင့် ပြန်ပွင့်ပါမယ် (အချက်အလက် ဘာမှ မပျက်ပါ)";
+function isGmailGated(p: PlayerRow): boolean {
+  return (
+    p.googleSub === "" &&
+    p.gmailWarnAt != null &&
+    Date.now() - p.gmailWarnAt.getTime() >= GMAIL_GRACE_MS
+  );
+}
 const TEMP_BAN_ERR = "Account ကို ယာယီ ban ထားပါတယ် — ban ကာလအတွင်း coin ရွှေ့/ရလဒ် တင်တာတွေ လုပ်လို့ မရပါ (temporarily banned)";
 
 /** Resolve an admin actor from (actor_player_id, session_token) and check
@@ -4614,6 +4652,7 @@ async function matchOut(
     mlbbFlaggedAt: null,
     registerIp: "",
     rulesAck: 0,
+    gmailWarnAt: null,
     // Unknown/deleted player placeholder is never "online".
     lastSeenAt: new Date(0),
     createdAt: new Date(),
@@ -6169,9 +6208,30 @@ export const Actions = {
         .orderBy(desc(schema.players.wins));
       // The viewer is only "logged in" with a valid server session; a bare
       // player_id from the client is never trusted on its own.
-      const viewer = args.player_id
-        ? await playerBySession(db, args.player_id, args.session_token)
+      // Batch 43: allowGated — the bootstrap is the read that renders
+      // the Gmail-link screen for a gated account, so it must resolve
+      // even then (its payload below is zeroed instead).
+      const viewerRaw = args.player_id
+        ? await playerBySession(db, args.player_id, args.session_token, { allowGated: true })
         : null;
+      // Batch 43: the 7-day Gmail-warning clock starts the FIRST time
+      // an unlinked account loads the app (this bootstrap drives both
+      // the post-login landing and Home, where the warning renders).
+      // Stamped once, never reset; linking is what clears the warning.
+      let viewer = viewerRaw;
+      if (viewer && viewer.googleSub === "" && viewer.gmailWarnAt == null) {
+        const warnAt = new Date();
+        await db
+          .update(schema.players)
+          .set({ gmailWarnAt: warnAt })
+          .where(eq(schema.players.id, viewer.id));
+        viewer = { ...viewer, gmailWarnAt: warnAt };
+      }
+      const gmailGated = viewer ? isGmailGated(viewer) : false;
+      // A gated viewer keeps current_player (the link screen needs to
+      // know who they are) but receives the anonymous zeroed payload
+      // for everything else — exactly like Batch 38's signed-out gate.
+      const dataViewer = gmailGated ? null : viewer;
       if (viewer) {
         await db
           .update(schema.players)
@@ -6196,12 +6256,20 @@ export const Actions = {
       const liveOut = [];
       // Batch 38: anonymous viewers get the zeroed payload below, so
       // the live-match expansion only runs for a signed-in viewer.
-      if (viewer) {
+      // Batch 43: a Gmail-gated viewer gets the same zeroed payload.
+      if (dataViewer) {
         for (const m of active.slice(0, 10)) liveOut.push(await matchOut(ctx, db, m));
       }
-      const current = viewer
+      const currentRaw = viewer
         ? (allPlayers.find((p) => p.id === viewer.id) ?? null)
         : null;
+      // Batch 43: allPlayers was loaded before the warn stamp above —
+      // carry the fresh stamp into the current_player row so playerOut
+      // reports the warning (and gate) state of THIS load.
+      const current =
+        currentRaw && viewer && currentRaw.id === viewer.id
+          ? { ...currentRaw, gmailWarnAt: viewer.gmailWarnAt }
+          : currentRaw;
       const viewerId = viewer?.id ?? null;
       return {
         settings: settingsOut(s),
@@ -6213,17 +6281,17 @@ export const Actions = {
         // Public player lists exclude the admin-only Owner account (it
         // is not a playable opponent / teammate); current_player above
         // still resolves the Owner's own session for the admin shell.
-        players: viewer
+        players: dataViewer
           ? await playersPublicOutAsync(ctx, allPlayers.filter((p) => effectiveRole(p) !== "owner"), viewerId)
           : [],
         current_player: current ? await playerOutAsync(ctx, current) : null,
-        my_vip: current
+        my_vip: current && !gmailGated
           ? {
               ...(await vipTierFor(db, current.id, s)),
               strikes: (await activeStrikes(db, current.id)).length,
             }
           : null,
-        stats: viewer
+        stats: dataViewer
           ? {
               online_players: online,
               total_players: allPlayers.length,
@@ -6242,7 +6310,7 @@ export const Actions = {
               completed_matches: 0,
               open_challenges: 0,
             },
-        next_tournament: viewer && next
+        next_tournament: dataViewer && next
           ? {
               id: next.id,
               name: next.name,
@@ -6251,11 +6319,11 @@ export const Actions = {
               status: next.status,
             }
           : null,
-        live_matches: viewer ? liveOut : [],
-        top_players: viewer
+        live_matches: dataViewer ? liveOut : [],
+        top_players: dataViewer
           ? await playersPublicOutAsync(ctx, allPlayers.filter((p) => effectiveRole(p) !== "owner").slice(0, 5), viewerId)
           : [],
-        recent_payouts: !viewer ? [] : await (async () => {
+        recent_payouts: !dataViewer ? [] : await (async () => {
           // Batch 27 (Job 3): last 30 PAID withdrawals with FULL display
           // name + avatar (the Home preview masks client-side; the
           // tap-through list shows full names). Payment method is public
@@ -6280,14 +6348,14 @@ export const Actions = {
           }
           return out;
         })(),
-        total_paid_kyat: !viewer ? 0 : await (async () => {
+        total_paid_kyat: !dataViewer ? 0 : await (async () => {
           const paidAll = await db
             .select()
             .from(schema.withdrawRequests)
             .where(eq(schema.withdrawRequests.status, "paid"));
           return paidAll.reduce((a, w) => a + w.netKyat, 0);
         })(),
-        recent_winners: !viewer ? [] : await (async () => {
+        recent_winners: !dataViewer ? [] : await (async () => {
           // Batch 27 (Job 5): latest 30 completed matches WITH a winner,
           // newest first (scan up to 120 rows). Snapshot (team) matches:
           // the winning side is the winning LEADER's participant-row side
@@ -6386,7 +6454,7 @@ export const Actions = {
         // viewers; the viewer's own orders only (empty when logged
         // out). Batch 38: the catalog is internal content too — the
         // anonymous bootstrap carries none of it.
-        diamond_packages: !viewer ? [] : await (async () => {
+        diamond_packages: !dataViewer ? [] : await (async () => {
           const pkgs = await db
             .select()
             .from(schema.diamondPackages)
@@ -6395,15 +6463,15 @@ export const Actions = {
           return pkgs.map(diamondPackageOut);
         })(),
         diamond_orders: await (async () => {
-          if (!viewer) return [];
+          if (!dataViewer) return [];
           const rows = await db
             .select()
             .from(schema.diamondOrders)
-            .where(eq(schema.diamondOrders.playerId, viewer.id))
+            .where(eq(schema.diamondOrders.playerId, dataViewer.id))
             .orderBy(desc(schema.diamondOrders.id))
             .limit(30);
           return rows.map((o) =>
-            diamondOrderOut(o, viewer.name, viewer.mlbbId, viewer.serverId),
+            diamondOrderOut(o, dataViewer.name, dataViewer.mlbbId, dataViewer.serverId),
           );
         })(),
         vapid_public_key: await getVapidPublicKey(db).catch(() => ""),
@@ -13762,8 +13830,10 @@ session_token: z.string().default(""),
       // (c) LINK MODE: a valid session was presented — the Google
       // identity attaches to THAT player (or is rejected when they
       // already carry a different Google identity).
+      // Batch 43: allowGated — LINK MODE is exactly how a gated
+      // account lifts its own gate, so its session must resolve here.
       const q = args.player_id
-        ? await playerBySession(db, args.player_id, args.session_token)
+        ? await playerBySession(db, args.player_id, args.session_token, { allowGated: true })
         : null;
       if (q) {
         if (q.googleSub === sub) return signIn(q);
@@ -13952,9 +14022,11 @@ session_token: z.string().default(""),
           return fail("ဒီ MLBB ID + Server ID က တခြား Google အကောင့်နဲ့ ချိတ်ထားတဲ့ အကောင့် ဖြစ်နေပါတယ်");
         // LINK path: the pair belongs to a form account — ownership
         // proof is that account's live session on this device.
+        // Batch 43: allowGated — this session is the ownership proof
+        // for linking a gated account; it must resolve while gated.
         const proof =
           args.link_player_id === P.id
-            ? await playerBySession(db, args.link_player_id, args.link_session_token)
+            ? await playerBySession(db, args.link_player_id, args.link_session_token, { allowGated: true })
             : null;
         if (!proof || proof.id !== P.id)
           return {
