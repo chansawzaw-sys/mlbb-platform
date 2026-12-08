@@ -176,6 +176,11 @@ denied-peer-ip=172.16.0.0-172.31.255.255
 denied-peer-ip=192.168.0.0-192.168.255.255
 EOF
 chmod 600 "$TURN_CONF"
+# The coturn image runs turnserver as uid 65534 (nobody); a root-owned 600
+# conf is unreadable inside the container, so turnserver silently falls
+# back to its defaults — NO authentication at all. The conf must be owned
+# by 65534 (still 600, root can always read it).
+chown 65534 "$TURN_CONF" 2>/dev/null || true
 # M1 (security batch): time-limited TURN credentials. The app generates
 # per-match credentials from the turn_rest_secret setting (seeded by
 # migration 0027); coturn validates them with static-auth-secret. The
