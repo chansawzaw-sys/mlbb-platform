@@ -6696,6 +6696,7 @@ export const Actions = {
     description: "List open challenges visible to the signed-in player, including friend-directed invites.",
     request: z.object({
       player_id: z.number().default(0),
+      actor_player_id: z.number().default(0),
       session_token: z.string().default(""),
       arena: z.string().default("all"),
       hero_rule: z.string().default("all"),
@@ -6738,9 +6739,15 @@ export const Actions = {
       const all = await db.select().from(schema.players);
       // Batch 13: viewer-relative friendship state for each creator —
       // same one-directional sets as searchAll; "none" when anonymous.
-      const lcViewer = args.player_id
-        ? await playerBySession(db, args.player_id, args.session_token)
+      const lcViewer = (args.player_id || args.actor_player_id)
+        ? await playerBySession(db, args.player_id || args.actor_player_id, args.session_token)
         : null;
+      // Batch 38-fix: the challenge board is internal data — anonymous
+      // callers get an empty board, exactly like the gated bootstrap.
+      // (Directed challenges were already hidden from non-participants;
+      // this closes the remaining public-challenge rows + creator
+      // payloads for logged-out callers.)
+      if (!lcViewer) return { challenges: [] };
       const lcFriendRows = lcViewer ? await db.select().from(schema.friends) : [];
       const lcMyFriendIds = new Set(
         lcFriendRows.filter((f) => f.playerId === lcViewer?.id).map((f) => f.friendId),
@@ -7489,6 +7496,12 @@ export const Actions = {
       const m = rows[0];
       if (!m)
         return { match: null, chat: [], result_unlocked: false, unlock_at: null, disputes: [], viewer_join_side: null, friend_states: {}, heroes: heroesFor(""), ice_servers: await iceServersFor(s, false) };
+      // Batch 38-fix: anonymous callers get NO match payload at any
+      // status — a match room (players, stake, state) is internal data
+      // behind the login gate. Signed-in non-participants keep the
+      // existing spectator behaviour below.
+      if (!viewer)
+        return { match: null, chat: [], result_unlocked: false, unlock_at: null, disputes: [], viewer_join_side: null, friend_states: {}, heroes: heroesFor(m.bannedHeroes), ice_servers: await iceServersFor(s, false) };
       // Privacy gate (M3): chat history and evidence URLs go ONLY to the
       // match's participants or staff. Match ids are sequential, so an
       // ungated read would leak every room's chat + screenshots to anyone.
@@ -10516,8 +10529,14 @@ session_token: z.string().default(""),
   }),
 
   listTournaments: defineAction({
-    description: "List tournaments with their entries and brackets.",
-    request: z.object({}),
+    description: "List tournaments with their entries and brackets (signed-in players only; anonymous callers get an empty list).",
+    request: z.object({
+      // Batch 38-fix: session fields (injected by the client proxy) —
+      // tournament entries/brackets are internal data behind login.
+      player_id: z.number().default(0),
+      actor_player_id: z.number().default(0),
+      session_token: z.string().default(""),
+    }),
     response: z.object({
       tournaments: z.array(
         z.object({
@@ -10548,8 +10567,14 @@ session_token: z.string().default(""),
         }),
       ),
     }),
-    async handler(ctx) {
+    async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
+      // Batch 38-fix: anonymous callers get an empty list (see leaderboard).
+      const ltViewerId = args.player_id || args.actor_player_id;
+      const ltViewer = ltViewerId
+        ? await playerBySession(db, ltViewerId, args.session_token)
+        : null;
+      if (!ltViewer) return { tournaments: [] };
       const rows = await db
         .select()
         .from(schema.tournaments)
@@ -10864,10 +10889,15 @@ session_token: z.string().default(""),
   }),
 
   leaderboard: defineAction({
-    description: "Load the public leaderboard ranked by wins with rank-ladder tiers.",
+    description: "Load the leaderboard ranked by wins with rank-ladder tiers (signed-in players only; anonymous callers get no rows).",
     request: z.object({
       category: z.enum(["top_player", "most_wins", "win_streak", "top_team", "champion"]),
       period: z.enum(["daily", "weekly", "monthly", "all_time"]),
+      // Batch 38-fix: session fields (injected by the client proxy) —
+      // player rankings are internal data behind the login gate.
+      player_id: z.number().default(0),
+      actor_player_id: z.number().default(0),
+      session_token: z.string().default(""),
     }),
     response: z.object({
       rows: z.array(
@@ -10888,6 +10918,14 @@ session_token: z.string().default(""),
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
+      // Batch 38-fix: anonymous callers get NO rows — rankings carry
+      // player names, win rates and player ids (internal data), so the
+      // board sits behind the same session gate as listChallenges.
+      const lbViewerId = args.player_id || args.actor_player_id;
+      const lbViewer = lbViewerId
+        ? await playerBySession(db, lbViewerId, args.session_token)
+        : null;
+      if (!lbViewer) return { rows: [] };
       const now = Date.now();
       const windowMs =
         args.period === "daily"
@@ -11081,8 +11119,14 @@ session_token: z.string().default(""),
   }),
 
   listTeams: defineAction({
-    description: "List teams and their members.",
-    request: z.object({}),
+    description: "List teams and their members (signed-in players only; anonymous callers get an empty list).",
+    request: z.object({
+      // Batch 38-fix: session fields (injected by the client proxy) —
+      // team rosters carry full player payloads (internal data).
+      player_id: z.number().default(0),
+      actor_player_id: z.number().default(0),
+      session_token: z.string().default(""),
+    }),
     response: z.object({
       teams: z.array(
         z.object({
@@ -11103,8 +11147,14 @@ session_token: z.string().default(""),
         }),
       ),
     }),
-    async handler(ctx) {
+    async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
+      // Batch 38-fix: anonymous callers get an empty list (see leaderboard).
+      const tmViewerId = args.player_id || args.actor_player_id;
+      const tmViewer = tmViewerId
+        ? await playerBySession(db, tmViewerId, args.session_token)
+        : null;
+      if (!tmViewer) return { teams: [] };
       const rows = await db.select().from(schema.teams).orderBy(desc(schema.teams.id));
       const all = await db.select().from(schema.players);
       const out = [];
@@ -14387,15 +14437,26 @@ session_token: z.string().default(""),
    *  FIELD in the spectator shapes above: no results, no evidence, no
    *  chat, no private player fields anywhere. No session required. */
   getLiveMatches: defineAction({
-    description: "List matches currently live for the public spectator view.",
-    request: z.object({}),
+    description: "List matches currently live for the spectator view (signed-in players only; anonymous callers get an empty list).",
+    request: z.object({
+      // Batch 38-fix: session fields (injected by the client proxy) —
+      // live-match player names/ids are internal data behind login.
+      player_id: z.number().default(0),
+      actor_player_id: z.number().default(0),
+      session_token: z.string().default(""),
+    }),
     response: z.object({
       matches: z.array(spectatorMatchShape),
       count: z.number(),
     }),
     async handler(ctx, args) {
-      void args;
       const db = ctx.db<typeof schema>();
+      // Batch 38-fix: anonymous callers get an empty list (see leaderboard).
+      const lmViewerId = args.player_id || args.actor_player_id;
+      const lmViewer = lmViewerId
+        ? await playerBySession(db, lmViewerId, args.session_token)
+        : null;
+      if (!lmViewer) return { matches: [], count: 0 };
       const allMatches = await db.select().from(schema.matches);
       const live = liveMatchRows(allMatches)
         .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
