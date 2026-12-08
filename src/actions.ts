@@ -5967,6 +5967,96 @@ const reportMatchSummaryShape = z.object({
 });
 type ReportMatchSummary = z.infer<typeof reportMatchSummaryShape>;
 
+/* ---------- Batch 39: Admin monthly summary (လချုပ်) ----------
+ * getMonthlySummary computes one calendar month's figures live from
+ * the DB and upserts a monthly_reports snapshot so the Admin card
+ * always has saved entries to list; deleteMonthlyReport removes a
+ * snapshot only once it is older than 10 days (owner retention rule).
+ * The month window is the calendar month in Asia/Yangon (UTC+6:30,
+ * no DST): start = 1st 00:00 Yangon, end = 1st of next month 00:00
+ * Yangon, converted to UTC ms for the queries. */
+const YANGON_OFFSET_MS = (6 * 60 + 30) * 60 * 1000;
+const MONTH_KEY_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
+
+const monthlyNewPlayerShape = z.object({
+  id: z.number(),
+  name: z.string(),
+  joined_at: z.string(),
+  mlbb_id: z.string(),
+  server_id: z.string(),
+  game_name: z.string(),
+});
+const monthlySummaryPayloadShape = z.object({
+  new_players: z.object({
+    count: z.number(),
+    probe_count: z.number(),
+    list: z.array(monthlyNewPlayerShape),
+  }),
+  matches_played: z.number(),
+  fee_total_coins: z.number(),
+  stake_total_coins: z.number(),
+});
+const savedReportShape = z.object({
+  id: z.number(),
+  month: z.string(),
+  created_by: z.string(),
+  created_at: z.string(),
+  updated_at: z.string(),
+  deletable: z.boolean(),
+  summary: monthlySummaryPayloadShape,
+});
+
+/** The "YYYY-MM" key of the current calendar month in Asia/Yangon. */
+function yangonMonthKey(nowMs: number): string {
+  const d = new Date(nowMs + YANGON_OFFSET_MS);
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}`;
+}
+
+/** UTC-ms window [start, end) of a validated "YYYY-MM" month key in
+ *  Asia/Yangon. Returns null for a malformed key. */
+function yangonMonthWindow(month: string): { start: Date; end: Date } | null {
+  if (!MONTH_KEY_RE.test(month)) return null;
+  const [y = 0, m = 0] = month.split("-").map(Number);
+  const startUtc = Date.UTC(y, m - 1, 1) - YANGON_OFFSET_MS;
+  const endUtc = Date.UTC(y, m, 1) - YANGON_OFFSET_MS;
+  return { start: new Date(startUtc), end: new Date(endUtc) };
+}
+
+type MonthlySummaryPayload = z.infer<typeof monthlySummaryPayloadShape>;
+type SavedReportRow = typeof schema.monthlyReports.$inferSelect;
+
+/** A saved monthly_reports row as the Admin card renders it. The
+ *  payload is parsed defensively — a corrupt snapshot degrades to a
+ *  zeroed summary instead of failing the whole read. deletable is the
+ *  server's own 10-day retention verdict, so the client only shows
+ *  the delete button where the server would accept it. */
+function savedReportOut(r: SavedReportRow) {
+  let summary: MonthlySummaryPayload = {
+    new_players: { count: 0, probe_count: 0, list: [] },
+    matches_played: 0,
+    fee_total_coins: 0,
+    stake_total_coins: 0,
+  };
+  try {
+    const parsed = monthlySummaryPayloadShape.safeParse(JSON.parse(r.payload || "{}"));
+    if (parsed.success) summary = parsed.data;
+  } catch { /* keep the zeroed summary */ }
+  return {
+    id: r.id,
+    month: r.month,
+    created_by: r.createdBy ?? "",
+    created_at: iso(r.createdAt) ?? "",
+    updated_at: iso(r.updatedAt) ?? "",
+    deletable: Date.now() - r.createdAt.getTime() > 10 * 24 * 3600 * 1000,
+    summary,
+  };
+}
+
+/* Standing rule: this action list ships ONLY production actions.
+ * Verification harnesses used during a batch's sandbox testing are
+ * temporary by construction and are removed from this file before the
+ * batch's final build — no test/funding/setup action is ever part of
+ * the published surface. */
 export const Actions = {
   getBootstrap: defineAction({
     description: "Load the initial app state: public settings, player list, current player, home stats, and the next tournament.",
@@ -15068,6 +15158,159 @@ session_token: z.string().default(""),
           deleted_at: iso(r.deletedAt) ?? "",
         })),
       };
+    },
+  }),
+
+  /* ---------- Batch 39: Admin monthly summary (လချုပ်) ----------
+   * getMonthlySummary: live figures for one Asia/Yangon calendar
+   * month (new players incl. probe count, completed matches, total
+   * platform fee from the transactions money trail, total stake
+   * volume) + the saved monthly_reports list. It also upserts the
+   * month's snapshot (a deliberate, documented write inside this one
+   * read action) so saved entries exist without a manual save step;
+   * later calls refresh the payload but keep the original created_at.
+   * deleteMonthlyReport: Owner/Admin + confirm + TOTP; the server
+   * refuses unless the entry's created_at is older than 10 days. */
+  getMonthlySummary: defineAction({
+    description: "Staff action (Batch 39): monthly summary (လချုပ်) for one Asia/Yangon calendar month — new players (with probe count), completed matches, total platform fee and stake volume — plus the saved monthly-report snapshots. Owner/Admin only; also upserts the month's snapshot.",
+    request: z.object({
+      month: z.string().default(""),
+      actor_player_id: z.number().default(0),
+      session_token: z.string().default(""),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string(),
+      month: z.string(),
+      new_players: z.object({
+        count: z.number(),
+        probe_count: z.number(),
+        list: z.array(monthlyNewPlayerShape),
+      }),
+      matches_played: z.number(),
+      fee_total_coins: z.number(),
+      stake_total_coins: z.number(),
+      saved_reports: z.array(savedReportShape),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const zeroed = {
+        month: "",
+        new_players: { count: 0, probe_count: 0, list: [] as z.infer<typeof monthlyNewPlayerShape>[] },
+        matches_played: 0,
+        fee_total_coins: 0,
+        stake_total_coins: 0,
+        saved_reports: [] as z.infer<typeof savedReportShape>[],
+      };
+      const auth = await requireOwnerOrAdmin(db, args.actor_player_id, args.session_token);
+      if (auth.error || !auth.actor) return { ok: false, error: auth.error ?? AUTH_ERR, ...zeroed };
+      const month = (args.month ?? "").trim() || yangonMonthKey(Date.now());
+      const win = yangonMonthWindow(month);
+      if (!win) return { ok: false, error: "လ ပုံစံ မမှန်ပါ (YYYY-MM)", ...zeroed, month };
+      const inWindow = (col: Parameters<typeof gte>[0]) => and(gte(col, win.start), lt(col, win.end));
+
+      const newRows = await db
+        .select()
+        .from(schema.players)
+        .where(inWindow(schema.players.createdAt))
+        .orderBy(asc(schema.players.createdAt));
+      const list = newRows.map((p) => ({
+        id: p.id,
+        name: p.name,
+        joined_at: iso(p.createdAt) ?? "",
+        mlbb_id: p.mlbbId ?? "",
+        server_id: p.serverId ?? "",
+        game_name: p.gameName ?? "",
+      }));
+      const probeCount = newRows.filter((p) => p.name.trim().toLowerCase().startsWith("probe")).length;
+
+      const completed = await db
+        .select({ id: schema.matches.id })
+        .from(schema.matches)
+        .where(and(eq(schema.matches.status, "completed"), gte(schema.matches.completedAt, win.start), lt(schema.matches.completedAt, win.end)));
+      const feeRows = await db
+        .select({ total: sql<number>`coalesce(sum(${schema.transactions.amount}), 0)` })
+        .from(schema.transactions)
+        .where(and(eq(schema.transactions.type, "platform_fee"), inWindow(schema.transactions.createdAt)));
+      let stakeTotal = 0;
+      if (completed.length > 0) {
+        const stakeRows = await db
+          .select({ total: sql<number>`coalesce(sum(${schema.matchParticipants.stake}), 0)` })
+          .from(schema.matchParticipants)
+          .where(and(inArray(schema.matchParticipants.matchId, completed.map((m) => m.id)), sql`${schema.matchParticipants.state} <> 'kicked'`));
+        stakeTotal = Number(stakeRows[0]?.total ?? 0);
+      }
+      const payload: MonthlySummaryPayload = {
+        new_players: { count: list.length, probe_count: probeCount, list },
+        matches_played: completed.length,
+        fee_total_coins: Number(feeRows[0]?.total ?? 0),
+        stake_total_coins: stakeTotal,
+      };
+
+      // Auto-snapshot (see the section comment): upsert by month key —
+      // first call creates the row, later calls refresh the payload
+      // and updated_at while created_at (the retention clock) stays.
+      const existing = (await db.select().from(schema.monthlyReports).where(eq(schema.monthlyReports.month, month)).limit(1))[0];
+      const now = new Date();
+      if (existing) {
+        await db
+          .update(schema.monthlyReports)
+          .set({ payload: JSON.stringify(payload), updatedAt: now })
+          .where(eq(schema.monthlyReports.id, existing.id));
+      } else {
+        await db.insert(schema.monthlyReports).values({
+          month,
+          payload: JSON.stringify(payload),
+          createdBy: auth.actor.name,
+          createdAt: now,
+          updatedAt: now,
+        });
+      }
+      const saved = await db.select().from(schema.monthlyReports).orderBy(desc(schema.monthlyReports.month));
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        error: "",
+        month,
+        new_players: payload.new_players,
+        matches_played: payload.matches_played,
+        fee_total_coins: payload.fee_total_coins,
+        stake_total_coins: payload.stake_total_coins,
+        saved_reports: saved.map(savedReportOut),
+      };
+    },
+  }),
+
+  deleteMonthlyReport: defineAction({
+    description: "Staff action (Batch 39): delete a saved monthly report (လချုပ်) snapshot. Owner/Admin + security confirmation + TOTP; the server refuses unless the entry is older than 10 days.",
+    request: z.object({
+      id: z.number(),
+      actor: z.string().default("admin"),
+      actor_player_id: z.number().default(0),
+      session_token: z.string().default(""),
+      confirmed: z.boolean().default(false),
+      totp_code: z.string().default(""),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const auth = await requireOwnerOrAdmin(db, args.actor_player_id, args.session_token);
+      if (auth.error || !auth.actor) return { ok: false, error: auth.error ?? AUTH_ERR };
+      if (!args.confirmed)
+        return { ok: false, error: "Monthly report ဖျက်ရန် security confirmation လိုပါတယ်" };
+      const err2fa = await checkAdmin2fa(db, auth.actor.id, args.totp_code);
+      if (err2fa) return { ok: false, error: err2fa };
+      const row = (await db.select().from(schema.monthlyReports).where(eq(schema.monthlyReports.id, args.id)).limit(1))[0];
+      if (!row) return { ok: false, error: "Monthly report မတွေ့ပါ" };
+      if (Date.now() - row.createdAt.getTime() <= 10 * 24 * 3600 * 1000)
+        return { ok: false, error: "10 ရက် မပြည့်သေးတဲ့ report ကို ဖျက်လို့ မရပါ" };
+      await db.delete(schema.monthlyReports).where(eq(schema.monthlyReports.id, row.id));
+      await logAct(db, auth.actor.name, `Monthly report ဖျက်ပြီး (${row.month} #${row.id})`);
+      ctx.invalidateQueries();
+      return { ok: true, error: "" };
     },
   }),
 
