@@ -60,6 +60,14 @@ export const players = sqliteTable("players", {
   email: text("email").notNull().default(""),
   totpSecret: text("totp_secret").notNull().default(""),
   totpEnabled: integer("totp_enabled").notNull().default(0),
+  /** Batch 50: the acting admin's memorized 6-digit PIN, stored ONLY
+   *  as a salted PBKDF2 hash ("pbkdf2$<iterations>$<salt>$<hash>",
+   *  base64 parts) — never plaintext, never reversible, never
+   *  returned to any client, never logged, redacted in backup
+   *  exports. "" = no PIN set (checkAdmin2fa then behaves exactly as
+   *  before: TOTP only). Set/changed only via adminPinAction with a
+   *  valid TOTP code + security confirmation. */
+  adminPinHash: text("admin_pin_hash").notNull().default(""),
   suspicious: integer("suspicious").notNull().default(0),
   suspiciousReason: text("suspicious_reason").notNull().default(""),
   /** Batch 33: 1 when a lookup confirmed the MLBB ID + Server ID pair

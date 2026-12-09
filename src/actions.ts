@@ -1471,6 +1471,15 @@ function playerOut(p: PlayerRow, avatarUrl = "") {
     referred_by_id: p.referredById ?? null,
     has_google: p.googleSub !== "",
     totp_enabled: p.totpEnabled === 1,
+    // Batch 50: whether THIS player has an Admin PIN set, and how many
+    // minutes of PIN lockout remain (0 = not locked). Only the flag
+    // and a minute count ever ship — never the hash. playerOut is the
+    // self/staff view; playerPublicOut forces both off for other
+    // viewers. pin_lock_minutes is filled in by getBootstrap for the
+    // signed-in viewer (it needs a rate_events read); other payloads
+    // report 0.
+    pin_set: (p.adminPinHash ?? "") !== "",
+    pin_lock_minutes: 0,
     suspicious: p.suspicious === 1,
     suspicious_reason: p.suspiciousReason,
     // Batch 33: the player themself sees this (banner + Profile edit);
@@ -1512,6 +1521,9 @@ function playerPublicOut(p: PlayerRow, viewerId: number | null, avatarUrl = "") 
     // Internal moderation/security fields never leak to other players:
     // the suspicious reason and the 2FA flag are self-view / staff-only.
     totp_enabled: false,
+    // Batch 50: another player's PIN state is never public either.
+    pin_set: false,
+    pin_lock_minutes: 0,
     suspicious_reason: "",
     // Batch 33: another player's flagged status is never public.
     mlbb_flagged: false,
@@ -1570,6 +1582,8 @@ const playerShape = z.object({
   referred_by_id: z.number().nullable(),
   has_google: z.boolean(),
   totp_enabled: z.boolean(),
+  pin_set: z.boolean(),
+  pin_lock_minutes: z.number(),
   suspicious: z.boolean(),
   suspicious_reason: z.string(),
   mlbb_flagged: z.boolean(),
@@ -2659,6 +2673,103 @@ async function totpValid(secret: string, code: string): Promise<boolean> {
   return false;
 }
 
+/* ---------- Batch 50: Admin PIN (daily second factor) ----------
+ * A memorized 6-digit PIN an admin can type instead of opening the
+ * Authenticator for every sensitive action. Stored ONLY as a salted
+ * PBKDF2-HMAC-SHA256 hash (WebCrypto — portable across runtimes):
+ * "pbkdf2$<iterations>$<salt-b64>$<hash-b64>" with a fresh 16-byte
+ * random salt per PIN. The plaintext PIN is never stored, returned,
+ * logged, or included in any payload; backup exports redact the hash
+ * exactly like totpSecret. TOTP stays fully in place as the backup /
+ * unlock factor — setting or changing a PIN always requires a valid
+ * TOTP code (see adminPinAction). */
+const PIN_PBKDF2_ITERATIONS = 120000;
+
+function bytesToB64(bytes: Uint8Array): string {
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin);
+}
+function b64ToBytes(b64: string): Uint8Array {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+async function pinHash(pin: string): Promise<string> {
+  const salt = new Uint8Array(16);
+  crypto.getRandomValues(salt);
+  const subtle = crypto.subtle as unknown as {
+    importKey: (f: string, d: unknown, a: unknown, e: boolean, u: string[]) => Promise<CryptoKey>;
+    deriveBits: (a: unknown, k: CryptoKey, n: number) => Promise<ArrayBuffer>;
+  };
+  const key = await subtle.importKey("raw", new TextEncoder().encode(pin), "PBKDF2", false, ["deriveBits"]);
+  const bits = new Uint8Array(
+    await subtle.deriveBits(
+      { name: "PBKDF2", salt, iterations: PIN_PBKDF2_ITERATIONS, hash: "SHA-256" },
+      key,
+      256,
+    ),
+  );
+  return `pbkdf2$${PIN_PBKDF2_ITERATIONS}$${bytesToB64(salt)}$${bytesToB64(bits)}`;
+}
+
+async function pinValid(stored: string, pin: string): Promise<boolean> {
+  const clean = (pin ?? "").replace(/\D/g, "");
+  if (clean.length !== 6 || !stored) return false;
+  const parts = stored.split("$");
+  if (parts.length !== 4 || parts[0] !== "pbkdf2") return false;
+  const iterations = Number(parts[1]);
+  if (!Number.isFinite(iterations) || iterations < 1000 || iterations > 1000000) return false;
+  let salt: Uint8Array;
+  let expected: Uint8Array;
+  try {
+    salt = b64ToBytes(parts[2] ?? "");
+    expected = b64ToBytes(parts[3] ?? "");
+  } catch {
+    return false;
+  }
+  if (salt.length === 0 || expected.length === 0) return false;
+  const subtle = crypto.subtle as unknown as {
+    importKey: (f: string, d: unknown, a: unknown, e: boolean, u: string[]) => Promise<CryptoKey>;
+    deriveBits: (a: unknown, k: CryptoKey, n: number) => Promise<ArrayBuffer>;
+  };
+  const key = await subtle.importKey("raw", new TextEncoder().encode(clean), "PBKDF2", false, ["deriveBits"]);
+  const bits = new Uint8Array(
+    await subtle.deriveBits({ name: "PBKDF2", salt, iterations, hash: "SHA-256" }, key, expected.length * 8),
+  );
+  // Constant-time compare so the hash cannot be probed byte by byte.
+  let diff = bits.length ^ expected.length;
+  for (let i = 0; i < Math.min(bits.length, expected.length); i++)
+    diff |= (bits[i] ?? 0) ^ (expected[i] ?? 0);
+  return diff === 0;
+}
+
+/** Batch 50: PIN lockout state for one admin. Failures live in
+ *  rate_events under `pin-fail:<playerId>` (same pattern as the TOTP
+ *  `totp-fail` key); the failure that reaches the threshold also
+ *  writes a `pin-lock:<playerId>` marker row, and the PIN stays
+ *  locked for exactly 30 minutes from that marker. Returns the
+ *  remaining lock time in ms (0 = not locked). A correct TOTP code
+ *  clears BOTH keys, lifting the lock immediately. This is an
+ *  ACCOUNT lockout only — there is deliberately NO IP-based blocking
+ *  anywhere in the PIN flow; IP protection stays the existing
+ *  temporary per-IP rate limiters. */
+const PIN_LOCK_WINDOW_MS = 30 * 60 * 1000;
+const PIN_MAX_FAILS = 3;
+async function pinLockRemainingMs(db: Db, playerId: number): Promise<number> {
+  const rows = await db
+    .select({ createdAt: schema.rateEvents.createdAt })
+    .from(schema.rateEvents)
+    .where(eq(schema.rateEvents.key, `pin-lock:${playerId}`))
+    .orderBy(desc(schema.rateEvents.createdAt))
+    .limit(1);
+  const lock = rows[0];
+  if (!lock) return 0;
+  return Math.max(0, lock.createdAt.getTime() + PIN_LOCK_WINDOW_MS - Date.now());
+}
+
 /* ---------- Session auth (server-side authorization) ---------- */
 
 /** M4 (2026-12-08): sessions live 7 days (was 30). playerBySession
@@ -3282,7 +3393,9 @@ async function expireMoneyRequestsInternal(db: Db): Promise<number> {
   return acted;
 }
 
-/** If the acting admin player has 2FA enabled, a valid TOTP code is required. */
+/** If the acting admin player has 2FA enabled, a valid second factor
+ *  is required: the admin's 6-digit PIN when one is set (Batch 50),
+ *  otherwise — and always as the backup — a valid TOTP code. */
 async function checkAdmin2fa(
   db: Db,
   actorPlayerId: number,
@@ -3291,17 +3404,32 @@ async function checkAdmin2fa(
   if (!actorPlayerId) return "Admin actor မသိပါ — ပြန် login ဝင်ပါ";
   const actor = await getPlayer(db, actorPlayerId);
   if (!actor) return "Admin actor မတွေ့ပါ";
-  // 2FA is enforced whenever the acting admin has it enabled — a valid TOTP
-  // code is genuinely verified server-side; there is no bypass flag.
+  // 2FA is enforced whenever the acting admin has it enabled — a valid
+  // PIN or TOTP code is genuinely verified server-side; there is no
+  // bypass flag.
   if (actor.totpEnabled !== 1 || !actor.totpSecret) return null;
+  const failKey = `totp-fail:${actor.id}`;
+  const LOCK_WINDOW_MS = 15 * 60 * 1000;
+  const MAX_FAILS = 5;
+  // Batch 50: the PIN is tried FIRST when one is set. A correct PIN
+  // clears the PIN failure record. While the PIN is locked (3 wrong
+  // attempts → 30 minutes, see pinLockRemainingMs) the PIN is not
+  // tried at all, but TOTP below still works — and a correct TOTP
+  // code clears the PIN lockout immediately.
+  const pinSet = (actor.adminPinHash ?? "") !== "";
+  const pinKey = `pin-fail:${actor.id}`;
+  const pinLockKey = `pin-lock:${actor.id}`;
+  const pinLockMs = pinSet ? await pinLockRemainingMs(db, actor.id) : 0;
+  const pinLocked = pinLockMs > 0;
+  if (pinSet && !pinLocked && (await pinValid(actor.adminPinHash, totpCodeInput))) {
+    await clearRateEvents(db, pinKey);
+    return null;
+  }
   // H3 (2026-12-08): brute-force throttling. Failures are recorded in
   // rate_events under `totp-fail:<playerId>`; 5 failures inside 15
   // minutes lock the admin out of TOTP-gated actions for 15 minutes
   // (the failures age out of the window). A correct code clears the
-  // failure record immediately.
-  const failKey = `totp-fail:${actor.id}`;
-  const LOCK_WINDOW_MS = 15 * 60 * 1000;
-  const MAX_FAILS = 5;
+  // failure record immediately. (Unchanged by Batch 50.)
   const fails = await countRateEvents(db, failKey, LOCK_WINDOW_MS);
   if (fails >= MAX_FAILS)
     return "2FA code အကြိမ်များစွာ မှားယွင်းနေပါတယ် — ၁၅ မိနစ် စောင့်ပြီးမှ ပြန်ကြိုးစားပါ (too many wrong 2FA codes — locked out for 15 minutes)";
@@ -3309,9 +3437,32 @@ async function checkAdmin2fa(
     await db.insert(schema.rateEvents).values({ key: failKey });
     if (fails + 1 >= MAX_FAILS)
       await logAct(db, actor.name, `2FA LOCKOUT: ${MAX_FAILS} wrong TOTP codes in 15 minutes — TOTP-gated actions locked for 15 minutes`);
-    return "Admin 2FA code မှားနေပါတယ် — Authenticator app ထဲက ၆ လုံး code ထည့်ပါ";
+    // Batch 50: the same wrong entry also counts against the PIN when
+    // one is set and not already locked — 3 wrong PIN attempts write
+    // the `pin-lock:` marker and lock the PIN for 30 minutes (the
+    // account only; TOTP above is unaffected by the PIN lock).
+    if (pinSet && !pinLocked) {
+      const pinFails = await countRateEvents(db, pinKey, PIN_LOCK_WINDOW_MS);
+      await db.insert(schema.rateEvents).values({ key: pinKey });
+      if (pinFails + 1 >= PIN_MAX_FAILS) {
+        await db.insert(schema.rateEvents).values({ key: pinLockKey });
+        await logAct(db, actor.name, `PIN LOCKOUT: ${PIN_MAX_FAILS} wrong PIN attempts — PIN locked for 30 minutes (TOTP still works)`);
+        return "PIN ၃ ကြိမ် မှားသွားလို့ PIN ကို ၃၀ မိနစ် lock လုပ်ထားပါတယ် — Authenticator code သုံးပါ (PIN locked for 30 minutes after 3 wrong attempts — use your Authenticator code)";
+      }
+    }
+    if (pinSet && pinLocked)
+      return `PIN lock ကျထားပါတယ် (နောက် ${Math.ceil(pinLockMs / 60000)} မိနစ်) — Authenticator code သုံးပါ၊ code မှန်ရင် PIN lock ချက်ချင်း ပွင့်ပါမယ် (PIN is locked — use your Authenticator code; a correct code clears the PIN lock)`;
+    return pinSet
+      ? "PIN / 2FA code မှားနေပါတယ် — PIN (၆ လုံး) သို့မဟုတ် Authenticator code ထည့်ပါ"
+      : "Admin 2FA code မှားနေပါတယ် — Authenticator app ထဲက ၆ လုံး code ထည့်ပါ";
   }
   if (fails > 0) await clearRateEvents(db, failKey);
+  // Batch 50: a correct TOTP code is the PIN unlock — it clears the
+  // PIN failure record AND the lock marker immediately.
+  if (pinSet) {
+    await clearRateEvents(db, pinKey);
+    await clearRateEvents(db, pinLockKey);
+  }
   return null;
 }
 
@@ -5334,6 +5485,7 @@ async function matchOut(
     email: "",
     totpSecret: "",
     totpEnabled: 0,
+    adminPinHash: "",
     suspicious: 0,
     suspiciousReason: "",
     mlbbVerified: 0,
@@ -6977,6 +7129,15 @@ export const Actions = {
         currentRaw && viewer && currentRaw.id === viewer.id
           ? { ...currentRaw, gmailWarnAt: viewer.gmailWarnAt }
           : currentRaw;
+      // Batch 50: the signed-in viewer's own PIN lockout countdown —
+      // playerOut can only report the static pin_set flag, so the
+      // remaining lock minutes (a rate_events read) are patched in
+      // here for current_player only.
+      const currentOut = current ? await playerOutAsync(ctx, current) : null;
+      if (currentOut && current && (current.adminPinHash ?? "") !== "") {
+        const lockMs = await pinLockRemainingMs(db, current.id);
+        currentOut.pin_lock_minutes = lockMs > 0 ? Math.ceil(lockMs / 60000) : 0;
+      }
       const viewerId = viewer?.id ?? null;
       return {
         settings: settingsOut(s),
@@ -6991,7 +7152,7 @@ export const Actions = {
         players: dataViewer
           ? await playersPublicOutAsync(ctx, allPlayers.filter((p) => effectiveRole(p) !== "owner"), viewerId)
           : [],
-        current_player: current ? await playerOutAsync(ctx, current) : null,
+        current_player: currentOut,
         my_vip: current && !gmailGated
           ? {
               ...(await vipTierFor(db, current.id, s)),
@@ -15382,6 +15543,69 @@ session_token: z.string().default(""),
     },
   }),
 
+  adminPinAction: defineAction({
+    description: "Set or change the acting admin's own 6-digit PIN (requires the security confirmation plus a valid TOTP code; the PIN is stored only as a salted hash).",
+    request: z.object({
+      action: z.enum(["set"]),
+      player_id: z.number(),
+      session_token: z.string().default(""),
+      pin: z.string().default(""),
+      // The TOTP code authorizing the set/change — a stolen session
+      // alone can never set a PIN. This is also the ONLY reset path
+      // for a forgotten PIN (set a new one with a valid TOTP code).
+      code: z.string().default(""),
+      confirmed: z.boolean().default(false),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string(),
+      pin_set: z.boolean(),
+      pin_lock_minutes: z.number(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const p = await playerBySession(db, args.player_id, args.session_token);
+      if (!p) return { ok: false, error: AUTH_ERR, pin_set: false, pin_lock_minutes: 0 };
+      const fail = async (error: string) => ({
+        ok: false,
+        error,
+        pin_set: (p.adminPinHash ?? "") !== "",
+        pin_lock_minutes: Math.ceil((await pinLockRemainingMs(db, p.id)) / 60000),
+      });
+      if (!["owner", "admin", "moderator", "support"].includes(effectiveRole(p)))
+        return fail("Admin PIN ကို admin role ရှိသူတွေပဲ သုံးနိုင်ပါတယ်");
+      if (!args.confirmed)
+        return fail("PIN သတ်မှတ်ရန် security confirmation လိုပါတယ် — အရင် confirmation ကို ဖွင့်ပါ");
+      // The PIN only ever rides on top of TOTP: without 2FA enabled
+      // there is nothing for the PIN to unlock, and no way to prove
+      // the TOTP code this action demands.
+      if (p.totpEnabled !== 1 || !p.totpSecret)
+        return fail("PIN မသတ်မှတ်မီ အရင် 2FA (Google Authenticator) ဖွင့်ပါ — PIN သတ်မှတ်ရန် TOTP code လိုပါတယ်");
+      // Same per-player attempt budget as TOTP setup (5/hour).
+      const rlPin = await rateLimit(db, `pin-set:${p.id}`, 5, 60 * 60 * 1000);
+      if (rlPin) return fail(rlPin);
+      if (!(await totpValid(p.totpSecret, args.code)))
+        return fail("TOTP code မှားနေပါတယ် — PIN သတ်မှတ်/ပြောင်းရန် လက်ရှိ Authenticator code (၆ လုံး) မှန်ရပါမယ်");
+      const pin = (args.pin ?? "").trim();
+      if (!/^\d{6}$/.test(pin))
+        return fail("PIN က ဂဏန်း ၆ လုံး အတိအကျ ဖြစ်ရပါမယ်");
+      const hadPin = (p.adminPinHash ?? "") !== "";
+      await db
+        .update(schema.players)
+        .set({ adminPinHash: await pinHash(pin) })
+        .where(eq(schema.players.id, p.id));
+      // A freshly set PIN starts clean: any old failure record / lock
+      // marker belongs to the forgotten PIN, not the new one.
+      await clearRateEvents(db, `pin-fail:${p.id}`);
+      await clearRateEvents(db, `pin-lock:${p.id}`);
+      // The PIN value and its hash are NEVER logged — only the fact
+      // of the change, like the 2FA setup/enable lines.
+      await logAct(db, p.name, hadPin ? "Admin PIN changed (TOTP-verified)" : "Admin PIN set (TOTP-verified)");
+      ctx.invalidateQueries();
+      return { ok: true, error: "", pin_set: true, pin_lock_minutes: 0 };
+    },
+  }),
+
   voiceSignalSend: defineAction({
     description: "Send a WebRTC voice signalling message to another player in a match room.",
     request: z.object({
@@ -15577,6 +15801,11 @@ session_token: z.string().default(""),
       tables["players"] = (await db.select().from(schema.players)).map((p) => ({
         ...p,
         totpSecret: p.totpSecret ? "***" : "",
+        // Batch 50: the PIN hash is a credential — redact it exactly
+        // like totpSecret so it never leaves the server in an export
+        // or snapshot. (Restore never reads it back: the restore path
+        // above copies only named profile/stat fields.)
+        adminPinHash: p.adminPinHash ? "***" : "",
         createdAt: iso(p.createdAt),
         lastSeenAt: iso(p.lastSeenAt),
       }));
