@@ -14524,7 +14524,11 @@ session_token: z.string().default(""),
         if (!(k in DEFAULT_SETTINGS) && k !== "announcement_my" && k !== "announcement_en")
           continue;
         // Never wipe a stored secret with an empty value from a stale form.
-        if ((k === "telegram_bot_token" || k === "google_client_id" || k === "turn_credential") && v.trim() === "")
+        // Batch 49: turn_credential is NOT in this skip list — the client
+        // only sends it when a value was typed or the Owner pressed the
+        // explicit "clear static pair" control, so an empty value there is
+        // a deliberate clear (needed once turn_rest_secret takes over).
+        if ((k === "telegram_bot_token" || k === "google_client_id") && v.trim() === "")
           continue;
         await db
           .insert(schema.settings)
