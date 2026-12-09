@@ -225,6 +225,13 @@
       "when": 1796733116818,
       "tag": "0032_batch40_dispute_reason",
       "breakpoints": true
+    },
+    {
+      "idx": 32,
+      "version": "6",
+      "when": 1796809626888,
+      "tag": "0033_batch46_avatar_color_cleanup",
+      "breakpoints": true
     }
   ]
 }

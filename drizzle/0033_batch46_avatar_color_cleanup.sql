@@ -1,0 +1,1 @@
+UPDATE `players` SET `avatar_color` = '#7c3aed' WHERE `avatar_color` IS NULL OR length(`avatar_color`) != 7 OR `avatar_color` NOT GLOB '#[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]';

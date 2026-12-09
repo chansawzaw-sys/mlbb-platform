@@ -216,6 +216,49 @@ for (const [name, value] of Object.entries(Actions)) {
 // WITHOUT the secret (see handleAction vs invokeActionInternal).
 const TG_HOST_SECRET = `${randomUUID()}${randomUUID()}`;
 
+// --- Batch 46: security headers (audit Part 1 §4 + Part 2 §7) ------------
+// Applied to EVERY response this host serves (JSON, static files, blobs,
+// /health, 404s) via withSecurityHeaders() in fetch() below. Caddy also
+// sets HSTS/nosniff/SAMEORIGIN/Referrer-Policy at the edge; these are the
+// app-side fallback so the headers hold even if the edge config drifts.
+// CSP notes:
+//   - script-src/style-src keep 'unsafe-inline' ONLY because
+//     client/index.html ships an inline splash controller + inline splash
+//     <style> (static literals, no user data). External scripts are still
+//     blocked (no host other than 'self'), as are plugins, framing and
+//     form posts elsewhere. If the splash controller ever moves to an
+//     external file, drop 'unsafe-inline' from script-src.
+//   - img-src 'self' data: blob: also blocks an external tracker pixel
+//     smuggled in through a stored style value (avatar_color beacon).
+//   - connect-src 'self': the client only ever POSTs ./actions; Google
+//     login is a top-level navigation, TURN/STUN is WebRTC (not fetch).
+const SECURITY_HEADERS: Record<string, string> = {
+  "content-security-policy":
+    "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob: data:; connect-src 'self'; font-src 'self' data:; worker-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'",
+  "x-frame-options": "DENY",
+  "x-content-type-options": "nosniff",
+  "referrer-policy": "no-referrer",
+  "strict-transport-security": "max-age=31536000; includeSubDomains",
+};
+
+/** Attach the Batch 46 security headers to a response (mutates and
+ *  returns it). Existing per-response headers (content-type,
+ *  cache-control, content-disposition) are preserved. */
+function withSecurityHeaders(res: Response): Response {
+  for (const [k, v] of Object.entries(SECURITY_HEADERS)) res.headers.set(k, v);
+  return res;
+}
+
+/** Content-Disposition for a blob: inline ONLY for the allowlisted
+ *  image/audio types this app ever stores (avatars, art, BGM, proofs,
+ *  evidence); anything else is served as an attachment so a smuggled
+ *  HTML/SVG/JS payload can never execute in the app's origin. */
+function blobDisposition(contentType: string): string {
+  const t = (contentType ?? "").toLowerCase();
+  if (t.startsWith("image/") || t.startsWith("audio/")) return "inline";
+  return "attachment";
+}
+
 // --- Client source identification (Batch 19) ------------------------------
 // Registration rate limiting is per-source, keyed on the address the
 // TRUSTED edge observed — never on a client-supplied header value alone.
@@ -425,6 +468,9 @@ function json(data: unknown, status = 200): Response {
 }
 
 async function handleAction(req: Request, clientIp: string | null): Promise<Response> {
+  // Batch 46 (audit Part 1 §2): one invocation id per request, used only
+  // for server-side log correlation — it is never sent to the client.
+  const invocationId = randomUUID();
   let body: { action?: unknown; args?: unknown };
   try {
     body = (await req.json()) as { action?: unknown; args?: unknown };
@@ -451,14 +497,26 @@ async function handleAction(req: Request, clientIp: string | null): Promise<Resp
   try {
     parsedArgs = definition.request.parse(body.args ?? {});
   } catch (err) {
-    return json({ error: `invalid args: ${err instanceof Error ? err.message : String(err)}` }, 400);
+    // Batch 46 (audit Part 1 §2): never echo a raw Zod/internal error to
+    // the client — it can leak field names, SQL fragments or table names
+    // (error oracle). Full detail goes to the server log with the action
+    // name + invocation id; the client gets a generic message only.
+    console.error(
+      `[mlbb-standalone] action '${actionName}' (${invocationId}) invalid args: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return json({ error: "invalid args" }, 400);
   }
   try {
     const result = await definition.handler(buildCtx(false, clientIp) as never, parsedArgs as never);
     const validated = definition.response.parse(result);
     return json({ data: validated });
   } catch (err) {
-    return json({ error: err instanceof Error ? err.message : String(err) }, 500);
+    // Batch 46 (audit Part 1 §2): same rule as the 400 path — internal
+    // (Drizzle/SQLite/blob-store) messages stay server-side.
+    console.error(
+      `[mlbb-standalone] action '${actionName}' (${invocationId}) failed: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return json({ error: "တစ်ခုခု မှားယွင်းသွားပါတယ် — ပြန်ကြိုးစားပါ" }, 500);
   }
 }
 
@@ -746,6 +804,18 @@ const server = Bun.serve({
   // avatar uploads travel as base64 JSON (up to ~12M chars from the client)
   maxRequestBodySize: 64 * 1024 * 1024,
   async fetch(req, server) {
+    // Batch 46: every response carries the security headers, no matter
+    // which branch produced it.
+    return withSecurityHeaders(await routeRequest(req, server));
+  },
+});
+
+/** Request routing, extracted so fetch() can wrap every response with
+ *  the Batch 46 security headers. `server` is only used for requestIP. */
+async function routeRequest(
+  req: Request,
+  server: { requestIP: (req: Request) => { address: string } | null },
+): Promise<Response> {
     const url = new URL(req.url);
     const path = url.pathname;
 
@@ -771,6 +841,7 @@ const server = Bun.serve({
         return new Response(found.file, {
           headers: {
             "content-type": found.contentType,
+            "content-disposition": blobDisposition(found.contentType),
             "cache-control": "public, max-age=2592000, immutable",
           },
         });
@@ -788,6 +859,7 @@ const server = Bun.serve({
       return new Response(found.file, {
         headers: {
           "content-type": found.contentType,
+          "content-disposition": blobDisposition(found.contentType),
           "cache-control": "private, no-store",
         },
       });
@@ -796,8 +868,7 @@ const server = Bun.serve({
       return serveStatic(path);
     }
     return new Response("not found", { status: 404 });
-  },
-});
+}
 
 console.log(`[mlbb-standalone] listening on http://0.0.0.0:${server.port}`);
 console.log(`[mlbb-standalone] data dir: ${DATA_DIR}`);

@@ -1,5 +1,5 @@
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { and, asc, desc, eq, gte, inArray, isNull, lt, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNull, lt, ne, or, sql } from "drizzle-orm";
 import * as schema from "./schema";
 
 function getDb(ctx: Ctx) {
@@ -777,10 +777,6 @@ async function completedMatchesTotal(db: Db): Promise<number> {
   await setSetting(db, STAT_COMPLETED_KEY, String(done));
   return done;
 }
-async function bumpCompletedMatchesTotal(db: Db): Promise<void> {
-  const cur = await completedMatchesTotal(db);
-  await setSetting(db, STAT_COMPLETED_KEY, String(cur + 1));
-}
 
 /** Batch 27 (Job 6): stamp first_ready_at the first time any participant
  *  becomes ready in a ready_check match. Conditional update — an existing
@@ -882,106 +878,6 @@ async function vipTierFor(
   return { tier: "basic", rate: basicRate, matches_7d: count, next_at: proAt };
 }
 
-/** Cashback: on a settlement where a fee was actually charged, return
- *  cashback_percent of the fee as Points. The pool is split between
- *  the two sides by cashback_winner_share_percent (Owner amendment
- *  2026-11-30): that % of the pool goes to the WINNING side, the rest
- *  to the losing side; within a side the share splits equally among
- *  its players (floor per player; indivisible remainders stay with
- *  the platform). Draws use awardCashbackDraw (equal split among ALL
- *  participants). Credited instantly + one notification each. Called
- *  only from settleMatch / settleDrawMatch — refund paths charge no
- *  fee and never reach here. */
-async function awardCashback(
-  db: Db,
-  m: MatchRow,
-  sides: { winners: number[]; losers: number[] },
-): Promise<void> {
-  const fee = Math.max(0, Math.floor(m.feeAmount));
-  if (fee <= 0) return;
-  const s = await getSettingsMap(db);
-  const pct = Math.max(0, Math.min(100, numSetting(s, "cashback_percent", 10)));
-  const pool = Math.floor((fee * pct) / 100);
-  if (pool <= 0) return;
-  const winPct = Math.max(
-    0,
-    Math.min(100, numSetting(s, "cashback_winner_share_percent", 50)),
-  );
-  const winPool = Math.floor((pool * winPct) / 100);
-  const groups: { ids: number[]; amount: number; tag: string }[] = [
-    { ids: [...new Set(sides.winners)], amount: winPool, tag: "winner" },
-    { ids: [...new Set(sides.losers)], amount: pool - winPool, tag: "loser" },
-  ];
-  for (const g of groups) {
-    if (g.ids.length === 0 || g.amount <= 0) continue;
-    const each = Math.floor(g.amount / g.ids.length);
-    if (each <= 0) continue;
-    for (const pid of g.ids) {
-      const upd = await db
-        .update(schema.players)
-        .set({ points: sql`${schema.players.points} + ${each}` })
-        .where(eq(schema.players.id, pid))
-        .returning({ points: schema.players.points });
-      if (upd.length === 0) continue;
-      await addPointsTxn(db, {
-        playerId: pid,
-        type: "cashback",
-        amount: each,
-        balanceAfter: upd[0]!.points,
-        note: `Cashback ${pct}% (${g.tag} share ${g.tag === "winner" ? winPct : 100 - winPct}%) — match ${m.code}`,
-        matchId: m.id,
-      });
-      await notify(db, {
-        playerId: pid,
-        type: "points",
-        title: `⭐ Point +${each}`,
-        body: `Match ${m.code} ရဲ့ Cashback Point ${each} ရရှိပါတယ် — Diamond ဝယ်ရန် / ပြိုင်ပွဲ ဝင်ကြေး အတွက် သုံးနိုင်ပါတယ်။`,
-        matchId: m.id,
-      });
-    }
-  }
-}
-
-/** Draw cashback: the pool splits equally among ALL participants
- *  (no winner side on a draw). Same crediting discipline as
- *  awardCashback. */
-async function awardCashbackDraw(
-  db: Db,
-  m: MatchRow,
-  participantIds: number[],
-): Promise<void> {
-  const fee = Math.max(0, Math.floor(m.feeAmount));
-  if (fee <= 0 || participantIds.length === 0) return;
-  const s = await getSettingsMap(db);
-  const pct = Math.max(0, Math.min(100, numSetting(s, "cashback_percent", 10)));
-  const pool = Math.floor((fee * pct) / 100);
-  const uniq = [...new Set(participantIds)];
-  const each = Math.floor(pool / uniq.length);
-  if (each <= 0) return;
-  for (const pid of uniq) {
-    const upd = await db
-      .update(schema.players)
-      .set({ points: sql`${schema.players.points} + ${each}` })
-      .where(eq(schema.players.id, pid))
-      .returning({ points: schema.players.points });
-    if (upd.length === 0) continue;
-    await addPointsTxn(db, {
-      playerId: pid,
-      type: "cashback",
-      amount: each,
-      balanceAfter: upd[0]!.points,
-      note: `Cashback ${pct}% (draw — equal split) — match ${m.code}`,
-      matchId: m.id,
-    });
-    await notify(db, {
-      playerId: pid,
-      type: "points",
-      title: `⭐ Point +${each}`,
-      body: `Match ${m.code} ရဲ့ Cashback Point ${each} ရရှိပါတယ် — Diamond ဝယ်ရန် / ပြိုင်ပွဲ ဝင်ကြေး အတွက် သုံးနိုင်ပါတယ်။`,
-      matchId: m.id,
-    });
-  }
-}
 
 /* ---------- Strikes ----------
  * One row per strike in player_strikes. A strike is ACTIVE while
@@ -1518,50 +1414,14 @@ async function refundAllParticipants(
   reason: string,
   skipNotify: number[] = [],
 ): Promise<void> {
-  const parts = await participantsFor(db, match.id);
-  for (const pt of parts) {
-    if (pt.state !== "locked") continue;
-    const p = await getPlayer(db, pt.playerId);
-    await db
-      .update(schema.matchParticipants)
-      .set({ state: "refunded" })
-      .where(eq(schema.matchParticipants.id, pt.id));
-    if (!p) continue;
-    const nb = p.balance + pt.stake;
-    await db
-      .update(schema.players)
-      .set({
-        balance: nb,
-        lockedCoins: Math.max(0, p.lockedCoins - pt.stake),
-      })
-      .where(eq(schema.players.id, pt.playerId));
-    await addTxn(db, {
-      playerId: pt.playerId,
-      type: "refund",
-      amount: pt.stake,
-      balanceAfter: nb,
-      note: `${reason} — ${match.code}`,
-      matchId: match.id,
-    });
-    if (!skipNotify.includes(pt.playerId)) {
-      await notify(db, {
-        playerId: pt.playerId,
-        type: "match",
-        title: "Match cancel ဖြစ်သွားပါတယ်",
-        body: `${match.code} — ${pt.stake} coins ပြန်အမ်းပြီးပါပြီ။`,
-        matchId: match.id,
-      });
-    }
-  }
-  await db
-    .update(schema.referralCommissions)
-    .set({ status: "cancelled" })
-    .where(
-      and(
-        eq(schema.referralCommissions.matchId, match.id),
-        eq(schema.referralCommissions.status, "pending"),
-      ),
-    );
+  // Batch 46: runs as a money core (refundAllParticipantsCore, in the
+  // settlement block below) — the refunds commit or roll back
+  // together; notifications flush after the commit.
+  const bag = newSettleBag();
+  await runMoneyCore(db, () =>
+    refundAllParticipantsCore({ match, reason, skipNotify, bag }),
+  );
+  await flushSettleFx(db, bag);
 }
 
 type PlayerRow = typeof schema.players.$inferSelect;
@@ -3465,20 +3325,41 @@ async function clearRateEvents(db: Db, key: string): Promise<void> {
   await db.delete(schema.rateEvents).where(eq(schema.rateEvents.key, key));
 }
 
+/** Batch 46 (audit Part 1 §7): atomic rate-slot claim. The count check
+ *  and the event insert run as ONE MoneyGen core through runMoneyCore,
+ *  so a parallel burst can no longer overshoot the bucket the way the
+ *  old check-then-insert rateLimit could (count, await, insert — every
+ *  racer saw the same stale count). The core never calls rateLimit or
+ *  runMoneyCore itself — no nesting. */
+function* rateClaimCore(args: { key: string; limit: number; since: Date }): MoneyGen<boolean> {
+  const rows: any[] = yield (h: any) =>
+    h.select({ id: schema.rateEvents.id }).from(schema.rateEvents)
+      .where(and(eq(schema.rateEvents.key, args.key), gte(schema.rateEvents.createdAt, args.since)));
+  if (rows.length >= args.limit) return false;
+  yield (h: any) => h.insert(schema.rateEvents).values({ key: args.key });
+  return true;
+}
+
+async function claimRateSlot(db: Db, key: string, limit: number, windowMs: number): Promise<boolean> {
+  const since = new Date(Date.now() - windowMs);
+  return runMoneyCore(db, () => rateClaimCore({ key, limit, since }));
+}
+
 /** Simple DB-backed rate limit. Returns an error string when over the limit.
  *  H6 (2026-12-08): the count is an indexed (key, created_at >= since)
  *  query — no more full-table SELECT + in-memory filter — and rows older
- *  than 24h are pruned on every call so the table stays bounded. */
+ *  than 24h are pruned on every call so the table stays bounded.
+ *  Batch 46: the claim itself is atomic via claimRateSlot (see above);
+ *  the 24h pruning stays best-effort housekeeping AFTER the claim. */
 async function rateLimit(
   db: Db,
   key: string,
   limit: number,
   windowMs: number,
 ): Promise<string | null> {
-  const recentCount = await countRateEvents(db, key, windowMs);
-  if (recentCount >= limit)
+  const claimed = await claimRateSlot(db, key, limit, windowMs);
+  if (!claimed)
     return "ခဏခဏ လုပ်ဆောင်နေပါတယ် — ခဏစောင့်ပြီး ပြန်ကြိုးစားပါ (spam protection)";
-  await db.insert(schema.rateEvents).values({ key });
   // Housekeeping: nothing reads rate_events older than 24h (the longest
   // window in use is 1h), so drop them to keep the table small.
   try {
@@ -3516,15 +3397,14 @@ async function registerRateLimit(db: Db, ctx: Ctx): Promise<string | null> {
     // a ban — carrier CGNAT shares one public IP across many real
     // players, so the cap is per-day and the error says so. Checked
     // FIRST so a fake-account run stops before the hourly buckets.
-    // countRateEvents is the read half (no generic spam error — this
-    // limit gets its own polite message); the event row below is what
-    // makes the count grow. Null source (no client IP) skips this
-    // bucket entirely and falls through to the backstops below.
+    // Batch 46: the claim is atomic via claimRateSlot (no generic spam
+    // error — this limit gets its own polite message). Null source (no
+    // client IP) skips this bucket entirely and falls through to the
+    // backstops below.
     const ipKey = "register:ip:" + src;
-    const ipCount = await countRateEvents(db, ipKey, 24 * 3600 * 1000);
-    if (ipCount >= 3)
+    const ipClaimed = await claimRateSlot(db, ipKey, 3, 24 * 3600 * 1000);
+    if (!ipClaimed)
       return "ဒီ IP ကနေ ဒီနေ့ အကောင့် 3 ခု ဖွင့်ပြီးပါပြီ — မနက်ဖြန် ပြန်ကြိုးစားပါ (3 accounts per IP per day)";
-    await db.insert(schema.rateEvents).values({ key: ipKey });
     const srcErr = await rateLimit(db, "register:src:" + src, 40, 60 * 60 * 1000);
     if (srcErr) return srcErr;
   }
@@ -3549,6 +3429,19 @@ function validMlbbIds(mlbbId: string, serverId: string): string | null {
   if (!/^\d{3,8}$/.test(zone))
     return "Server ID မမှန်ပါ — ဂဏန်း ၃ လုံးမှ ၈ လုံး အတွင်း ဖြစ်ရပါမယ် (Server ID must be 3–8 digits)";
   return null;
+}
+
+/** Batch 46 (audit §4): avatar_color is interpolated into inline CSS
+ *  (linear-gradient backgrounds), so it must be a strict #RRGGBB hex —
+ *  anything else (url(...), expression, extra CSS) is a stored CSS
+ *  injection / beacon vector. Same rule as setLeaderboardFrameColor.
+ *  Returns the colour to store ("" → the default), or null when invalid. */
+const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+function validAvatarColor(c: string): string | null {
+  const v = (c ?? "").trim();
+  if (v === "") return "#7c3aed";
+  if (!HEX_COLOR_RE.test(v)) return null;
+  return v;
 }
 
 function idsComplete(p: PlayerRow): boolean {
@@ -3756,275 +3649,310 @@ function pairOwner(
 const PAIR_TAKEN_ERR =
   "ဒီ MLBB ID + Server ID က အကောင့် ရှိပြီးသားပါ — ဂိမ်း အကောင့် တစ်ခုကို app အကောင့် တစ်ခုပဲ ဖွင့်လို့ ရပါတယ်";
 
-/** Settle a match: payout winner, platform fee, referral commission. */
-async function settleMatch(
-  ctx: Ctx | null,
-  db: Db,
-  match: typeof schema.matches.$inferSelect,
-  winnerId: number,
-  finishReason = "",
-): Promise<boolean> {
-  // CLAIM FIRST (money-core discipline): atomically flip the match to
-  // "completed" from any non-terminal state BEFORE any balance moves.
-  // Whoever loses this race is a clean no-op — so one match can only ever
-  // pay out once, however many settle paths fire concurrently.
-  const claim = await db
-    .update(schema.matches)
-    .set({ status: "completed", winnerId, completedAt: new Date(), finishReason })
-    .where(
-      and(
-        eq(schema.matches.id, match.id),
-        inArray(schema.matches.status, ["ready_check", "live", "result_pending", "disputed"]),
-      ),
-    )
-    .returning({ id: schema.matches.id });
-  if (claim.length === 0) return false;
-  // Batch 27: the claim succeeded, so this match completes exactly once —
-  // bump the persistent all-time completed counter (Job 7 clarification).
-  await bumpCompletedMatchesTotal(db);
+/* ---------- Batch 46 (item 1): transactional match settlement ----------
+ * settleMatch / settleDrawMatch / refundMatch / refundAllParticipants
+ * used to claim the match atomically and then pay out with a plain
+ * autocommitted loop of stale-read absolute balance writes: a parallel
+ * request could silently overwrite a concurrent credit/debit (lost
+ * update), and a crash mid-payout left winners permanently underpaid
+ * (the match was already terminal, so a re-settle returned false).
+ * They now run as MoneyGen cores through runMoneyCore — the same
+ * discipline as the wallet money cores: the claim is the FIRST yield,
+ * every balance/points/counter mutation is guarded sql arithmetic
+ * with RETURNING, participant flips are guarded on state='locked',
+ * and ledger inserts are yields inside the same transaction.
+ * Notifications and audit-log entries are collected in a SettleBag
+ * during the core and flushed with the real notify()/logAct() only
+ * AFTER the core commits.
+ *
+ * RESUME: when a core loses its claim but the match is already in the
+ * matching terminal state, the outer function runs a payout-only
+ * resume core (participants / unpaid rows only — no claim, no counter
+ * bump, no platform-fee insert, no referral, no cashback) so a payout
+ * interrupted on a non-transactional surface can still complete; the
+ * guarded participant flips (and, for 1v1, the payout/refund ledger
+ * lookup) keep it exactly-once. */
 
-  // TEAM BRANCH (Batch 8): a match with a participant snapshot settles
-  // per-member. winnerId is one of the two leaders; their SIDE wins.
-  // share = floor((pot − fee) / winning-side count) to EVERY winning
-  // participant; the indivisible remainder is added to the platform fee
-  // take so winners×share + fee + remainder = pot exactly. Losers lose
-  // their lock, nothing more. The claim above already flipped the match
-  // to completed, so a replayed settle pays nobody twice.
-  const snapParts = await participantsFor(db, match.id);
-  if (match.teamSize > 1 && snapParts.length > 0) {
-    // Batch 11 (team swap): the winning side is the side the WINNING
-    // LEADER's participant row sits on NOW — a leader who swapped sides
-    // mid-lobby wins for the side they ended on, not the side their
-    // playerAId/playerBId column implies. Fallback to the column mapping
-    // only when the leader holds no participant row.
-    const winLeaderRow = snapParts.find((pt) => pt.playerId === winnerId);
-    const winSide = winLeaderRow
-      ? winLeaderRow.side
-      : winnerId === match.playerAId
-        ? "A"
-        : "B";
-    const feeT = match.feeAmount;
-    const potT = match.stake * snapParts.length;
-    const winners = snapParts.filter((pt) => pt.side === winSide);
-    const losers = snapParts.filter((pt) => pt.side !== winSide);
-    const share = winners.length > 0 ? Math.floor((potT - feeT) / winners.length) : 0;
-    const remainder = potT - feeT - share * winners.length;
-    const pctXT = match.referralPercentX100 ?? 100;
-    for (const pt of winners) {
-      if (pt.state !== "locked") continue;
-      const p = await getPlayer(db, pt.playerId);
-      await db
-        .update(schema.matchParticipants)
-        .set({ state: "paid", payoutAmount: share })
-        .where(eq(schema.matchParticipants.id, pt.id));
-      if (!p) continue;
-      const nb = p.balance + share;
-      await db
-        .update(schema.players)
-        .set({
-          balance: nb,
-          lockedCoins: Math.max(0, p.lockedCoins - pt.stake),
-          wins: p.wins + 1,
-          winStreak: p.winStreak + 1,
-          bestStreak: Math.max(p.bestStreak, p.winStreak + 1),
-        })
-        .where(eq(schema.players.id, pt.playerId));
-      await addTxn(db, {
-        playerId: pt.playerId,
-        type: "payout",
-        amount: share,
-        balanceAfter: nb,
-        note: `Match ${match.code} team prize — your share (pot ${potT} − fee ${feeT}) ÷ ${winners.length}`,
-        matchId: match.id,
-      });
-      await notify(db, {
-        playerId: pt.playerId,
-        type: "result",
-        title: "Match အနိုင်ရပါတယ် 🏆",
-        body: `${match.code} — အသင်းလိုက် အနိုင်ရလို့ သင့်ဝေစု ${share} coins ရရှိပါတယ်။`,
-        matchId: match.id,
-      });
-      // Referral — counted PER referred WINNING participant, exactly
-      // once: each winning participant whose account was referred earns
-      // their own referrer floor(fee × snapshot% / 100) (default 1% of
-      // the FULL match fee — fee 300 → 3 coins), under the same rules
-      // as 1v1 (suspicious winners earn nothing; their pending row is
-      // cancelled). Losing participants never earn a commission.
-      if (p.referredById) {
-        const pendingRows = await db
-          .select()
-          .from(schema.referralCommissions)
-          .where(
-            and(
-              eq(schema.referralCommissions.matchId, match.id),
-              eq(schema.referralCommissions.status, "pending"),
-              eq(schema.referralCommissions.referredId, pt.playerId),
-            ),
-          );
-        const ownPending = pendingRows[0];
-        if (p.suspicious === 1) {
-          if (ownPending) {
-            await db
-              .update(schema.referralCommissions)
-              .set({ status: "cancelled" })
-              .where(eq(schema.referralCommissions.id, ownPending.id));
-          }
-          await logAct(db, "system", `Referral commission held/cancelled for suspicious winner ${p.name} (${match.code})`);
-        } else {
-          const referrer = await getPlayer(db, p.referredById);
-          const pctX100 = ownPending?.percent ?? pctXT;
-          const commission = Math.floor((feeT * pctX100) / 10000);
-          if (referrer && commission > 0) {
-            if (ownPending) {
-              await db
-                .update(schema.referralCommissions)
-                .set({ status: "completed", commission, feeAmount: feeT, percent: pctX100 })
-                .where(eq(schema.referralCommissions.id, ownPending.id));
-            } else {
-              await db.insert(schema.referralCommissions).values({
-                referrerId: referrer.id,
-                referredId: pt.playerId,
-                matchId: match.id,
-                feeAmount: feeT,
-                percent: pctX100,
-                commission,
-                status: "completed",
-              });
-            }
-            const rBalance = referrer.balance + commission;
-            await db
-              .update(schema.players)
-              .set({ balance: rBalance })
-              .where(eq(schema.players.id, referrer.id));
-            await addTxn(db, {
-              playerId: referrer.id,
-              type: "referral_commission",
-              amount: commission,
-              balanceAfter: rBalance,
-              note: `Referral commission from ${match.code} (${pctX100 / 100}% of fee ${feeT})`,
-              matchId: match.id,
-            });
-            await notify(db, {
-              playerId: referrer.id,
-              type: "referral",
-              title: "Referral commission ရရှိပါတယ်",
-              body: `${match.code} မှ ${commission} coins commission ရရှိပါတယ်။`,
-              matchId: match.id,
-            });
-          } else if (ownPending) {
-            await db
-              .update(schema.referralCommissions)
-              .set({ status: "cancelled" })
-              .where(eq(schema.referralCommissions.id, ownPending.id));
-          }
-        }
-      }
-    }
-    for (const pt of losers) {
-      if (pt.state !== "locked") continue;
-      const p = await getPlayer(db, pt.playerId);
-      await db
-        .update(schema.matchParticipants)
-        .set({ state: "lost", payoutAmount: 0 })
-        .where(eq(schema.matchParticipants.id, pt.id));
-      if (!p) continue;
-      await db
-        .update(schema.players)
-        .set({
-          lockedCoins: Math.max(0, p.lockedCoins - pt.stake),
-          losses: p.losses + 1,
-          winStreak: 0,
-        })
-        .where(eq(schema.players.id, pt.playerId));
-      await notify(db, {
-        playerId: pt.playerId,
-        type: "result",
-        title: "Match ပြီးဆုံးပါပြီ",
-        body: `${match.code} — နောက်ပွဲမှာ ပြန်ကြိုးစားပါ။`,
-        matchId: match.id,
-      });
-    }
-    await addTxn(db, {
-      playerId: null,
-      type: "platform_fee",
-      amount: feeT + remainder,
-      note: `Platform fee from ${match.code} (${match.feeLabel})${remainder > 0 ? ` + split remainder ${remainder}` : ""}`,
-      matchId: match.id,
+type NotifyArgs = {
+  playerId: number | null;
+  type: string;
+  title: string;
+  body?: string;
+  matchId?: number | null;
+  challengeId?: number | null;
+};
+
+type SettleFx =
+  | { kind: "notify"; args: NotifyArgs }
+  | { kind: "log"; actor: string; action: string };
+
+/** Side-effect collector for the settlement cores: everything the core
+ *  wants to say (notifications, audit-log lines) plus how many
+ *  participants it actually paid / refunded (the resume signal). */
+type SettleBag = { fx: SettleFx[]; paidCount: number };
+
+function newSettleBag(): SettleBag {
+  return { fx: [], paidCount: 0 };
+}
+
+async function flushSettleFx(db: Db, bag: SettleBag): Promise<void> {
+  for (const fx of bag.fx) {
+    if (fx.kind === "notify") await notify(db, fx.args);
+    else await logAct(db, fx.actor, fx.action);
+  }
+}
+
+/** Fresh match row for the outer functions' RESUME check. */
+async function getMatchRow(db: Db, matchId: number): Promise<MatchRow | null> {
+  const rows = await db
+    .select()
+    .from(schema.matches)
+    .where(eq(schema.matches.id, matchId))
+    .limit(1);
+  return rows[0] ?? null;
+}
+
+/** lockedCoins release as guarded sql arithmetic — the transactional
+ *  form of Math.max(0, lockedCoins - stake). */
+const unlockCoinsSql = (stake: number) =>
+  sql`CASE WHEN ${schema.players.lockedCoins} >= ${stake} THEN ${schema.players.lockedCoins} - ${stake} ELSE 0 END`;
+
+function* yieldPlayerRow(playerId: number): MoneyGen<PlayerRow | null> {
+  const rows: any[] = yield (h: any) =>
+    h
+      .select()
+      .from(schema.players)
+      .where(eq(schema.players.id, playerId))
+      .limit(1);
+  return (rows[0] as PlayerRow | undefined) ?? null;
+}
+
+/** The participantsFor select, as a core yield (same ordering). */
+function* yieldParticipants(matchId: number): MoneyGen<ParticipantRow[]> {
+  const rows: any[] = yield (h: any) =>
+    h
+      .select()
+      .from(schema.matchParticipants)
+      .where(eq(schema.matchParticipants.matchId, matchId))
+      .orderBy(schema.matchParticipants.id);
+  return rows as ParticipantRow[];
+}
+
+/** The addTxn ledger insert, as a core yield. */
+function* yieldTxn(args: {
+  playerId: number | null;
+  type: string;
+  amount: number;
+  balanceAfter?: number | null;
+  note?: string;
+  matchId?: number | null;
+}): MoneyGen<void> {
+  yield (h: any) =>
+    h.insert(schema.transactions).values({
+      code: uid("TXN"),
+      playerId: args.playerId,
+      type: args.type,
+      amount: args.amount,
+      balanceAfter: args.balanceAfter ?? null,
+      note: args.note ?? "",
+      matchId: args.matchId ?? null,
     });
-    // Any pending referral rows left (losing participants') are closed.
-    await db
+}
+
+/** The addPointsTxn ledger insert, as a core yield. */
+function* yieldPointsTxn(args: {
+  playerId: number | null;
+  type: string;
+  amount: number;
+  balanceAfter?: number | null;
+  note?: string;
+  matchId?: number | null;
+}): MoneyGen<void> {
+  yield (h: any) =>
+    h.insert(schema.pointsTransactions).values({
+      code: uid("PTS"),
+      playerId: args.playerId,
+      type: args.type,
+      amount: args.amount,
+      balanceAfter: args.balanceAfter ?? null,
+      note: args.note ?? "",
+      matchId: args.matchId ?? null,
+    });
+}
+
+function* yieldCancelPendingReferrals(matchId: number): MoneyGen<void> {
+  yield (h: any) =>
+    h
       .update(schema.referralCommissions)
       .set({ status: "cancelled" })
       .where(
         and(
-          eq(schema.referralCommissions.matchId, match.id),
+          eq(schema.referralCommissions.matchId, matchId),
           eq(schema.referralCommissions.status, "pending"),
         ),
       );
-    // Feature batch: Cashback Points — a fee was charged on this
-    // settlement; the pool splits winner-side / loser-side by the
-    // admin-set winner share, equally within each side.
-    await awardCashback(db, match, {
-      winners: winners.map((pt) => pt.playerId),
-      losers: losers.map((pt) => pt.playerId),
-    });
-    if (ctx) ctx.invalidateQueries();
-    return true;
+}
+
+/** bumpCompletedMatchesTotal as core yields: the read-then-write of
+ *  the persistent completed-match counter, atomic inside the
+ *  settlement transaction (the claim guarantees it runs at most once
+ *  per match). Same seed semantics as completedMatchesTotal: an unset
+ *  counter seeds from the live completed-row count. */
+function* yieldBumpCompleted(): MoneyGen<void> {
+  const rows: any[] = yield (h: any) =>
+    h
+      .select()
+      .from(schema.settings)
+      .where(eq(schema.settings.key, STAT_COMPLETED_KEY))
+      .limit(1);
+  const raw = rows[0]?.value as string | undefined;
+  let cur: number;
+  if (raw !== undefined && raw !== "" && Number.isFinite(Number(raw))) {
+    cur = Number(raw);
+  } else {
+    const all: any[] = yield (h: any) => h.select().from(schema.matches);
+    cur = all.filter((m: any) => m.status === "completed").length;
   }
+  const next = String(cur + 1);
+  yield (h: any) =>
+    h
+      .insert(schema.settings)
+      .values({ key: STAT_COMPLETED_KEY, value: next })
+      .onConflictDoUpdate({
+        target: schema.settings.key,
+        set: { value: next },
+      });
+}
 
-  void (await getSettingsMap(db)); // settings intentionally NOT used for the locked referral %
-  const loserId = winnerId === match.playerAId ? match.playerBId : match.playerAId;
-  const winner = await getPlayer(db, winnerId);
-  const loser = await getPlayer(db, loserId);
-  if (!winner || !loser) throw new Error("players missing");
-  const pot = match.stake * 2;
-  const fee = match.feeAmount;
-  const payout = pot - fee;
+/** Cashback (generator form of the old awardCashback): on a settlement
+ *  where a fee was actually charged, return cashback_percent of the
+ *  fee as Points. The pool is split between the two sides by
+ *  cashback_winner_share_percent: that % of the pool goes to the
+ *  WINNING side, the rest to the losing side; within a side the share
+ *  splits equally among its players (floor per player; indivisible
+ *  remainders stay with the platform). pct / winPct are read from
+ *  settings by the outer function BEFORE runMoneyCore and passed in
+ *  as plain numbers — no settings reads inside generators. */
+function* yieldCashback(args: {
+  match: MatchRow;
+  winners: number[];
+  losers: number[];
+  pct: number;
+  winPct: number;
+  bag: SettleBag;
+}): MoneyGen<void> {
+  const { match, bag } = args;
+  const fee = Math.max(0, Math.floor(match.feeAmount));
+  if (fee <= 0) return;
+  const pct = Math.max(0, Math.min(100, args.pct));
+  const pool = Math.floor((fee * pct) / 100);
+  if (pool <= 0) return;
+  const winPct = Math.max(0, Math.min(100, args.winPct));
+  const winPool = Math.floor((pool * winPct) / 100);
+  const groups: { ids: number[]; amount: number; tag: string }[] = [
+    { ids: [...new Set(args.winners)], amount: winPool, tag: "winner" },
+    { ids: [...new Set(args.losers)], amount: pool - winPool, tag: "loser" },
+  ];
+  for (const g of groups) {
+    if (g.ids.length === 0 || g.amount <= 0) continue;
+    const each = Math.floor(g.amount / g.ids.length);
+    if (each <= 0) continue;
+    for (const pid of g.ids) {
+      const upd: any[] = yield (h: any) =>
+        h
+          .update(schema.players)
+          .set({ points: sql`${schema.players.points} + ${each}` })
+          .where(eq(schema.players.id, pid))
+          .returning({ points: schema.players.points });
+      if (upd.length === 0) continue;
+      yield* yieldPointsTxn({
+        playerId: pid,
+        type: "cashback",
+        amount: each,
+        balanceAfter: upd[0].points as number,
+        note: `Cashback ${pct}% (${g.tag} share ${g.tag === "winner" ? winPct : 100 - winPct}%) — match ${match.code}`,
+        matchId: match.id,
+      });
+      bag.fx.push({
+        kind: "notify",
+        args: {
+          playerId: pid,
+          type: "points",
+          title: `⭐ Point +${each}`,
+          body: `Match ${match.code} ရဲ့ Cashback Point ${each} ရရှိပါတယ် — Diamond ဝယ်ရန် / ပြိုင်ပွဲ ဝင်ကြေး အတွက် သုံးနိုင်ပါတယ်။`,
+          matchId: match.id,
+        },
+      });
+    }
+  }
+}
 
-  const wBalance = winner.balance + payout;
-  await db
-    .update(schema.players)
-    .set({
-      balance: wBalance,
-      lockedCoins: Math.max(0, winner.lockedCoins - match.stake),
-      wins: winner.wins + 1,
-      winStreak: winner.winStreak + 1,
-      bestStreak: Math.max(winner.bestStreak, winner.winStreak + 1),
-    })
-    .where(eq(schema.players.id, winnerId));
-  await db
-    .update(schema.players)
-    .set({
-      lockedCoins: Math.max(0, loser.lockedCoins - match.stake),
-      losses: loser.losses + 1,
-      winStreak: 0,
-    })
-    .where(eq(schema.players.id, loserId));
+/** Draw cashback (generator form of the old awardCashbackDraw): the
+ *  pool splits equally among ALL participants (no winner side on a
+ *  draw). Same crediting discipline as yieldCashback. */
+function* yieldCashbackDraw(args: {
+  match: MatchRow;
+  participantIds: number[];
+  pct: number;
+  bag: SettleBag;
+}): MoneyGen<void> {
+  const { match, bag } = args;
+  const fee = Math.max(0, Math.floor(match.feeAmount));
+  if (fee <= 0 || args.participantIds.length === 0) return;
+  const pct = Math.max(0, Math.min(100, args.pct));
+  const pool = Math.floor((fee * pct) / 100);
+  const uniq = [...new Set(args.participantIds)];
+  const each = Math.floor(pool / uniq.length);
+  if (each <= 0) return;
+  for (const pid of uniq) {
+    const upd: any[] = yield (h: any) =>
+      h
+        .update(schema.players)
+        .set({ points: sql`${schema.players.points} + ${each}` })
+        .where(eq(schema.players.id, pid))
+        .returning({ points: schema.players.points });
+    if (upd.length === 0) continue;
+    yield* yieldPointsTxn({
+      playerId: pid,
+      type: "cashback",
+      amount: each,
+      balanceAfter: upd[0].points as number,
+      note: `Cashback ${pct}% (draw — equal split) — match ${match.code}`,
+      matchId: match.id,
+    });
+    bag.fx.push({
+      kind: "notify",
+      args: {
+        playerId: pid,
+        type: "points",
+        title: `⭐ Point +${each}`,
+        body: `Match ${match.code} ရဲ့ Cashback Point ${each} ရရှိပါတယ် — Diamond ဝယ်ရန် / ပြိုင်ပွဲ ဝင်ကြေး အတွက် သုံးနိုင်ပါတယ်။`,
+        matchId: match.id,
+      },
+    });
+  }
+}
 
-  await addTxn(db, {
-    playerId: winnerId,
-    type: "payout",
-    amount: payout,
-    balanceAfter: wBalance,
-    note: `Match ${match.code} prize (pot ${pot} − fee ${fee})`,
-    matchId: match.id,
-  });
-  await addTxn(db, {
-    playerId: null,
-    type: "platform_fee",
-    amount: fee,
-    note: `Platform fee from ${match.code} (${match.feeLabel})`,
-    matchId: match.id,
-  });
-
-  // Referral: direct only, % of the admin fee, only when the referred user wins.
-  // Fraud guard: suspicious accounts (admin review pending) earn no commission.
-  // The % is LOCKED at match-accept time (pending row / match snapshot) — the
-  // current settings % is never re-read here, so later admin changes cannot
-  // rewrite the commission of a match that already started.
-  if (winner.referredById && winner.suspicious !== 1) {
-    const referrer = await getPlayer(db, winner.referredById);
-    const pending = await db
+/** Referral commission for ONE referred winning participant — the
+ *  team branch's per-winner rule and the 1v1 winner rule share it.
+ *  The % is LOCKED at match-accept time (the pending row's percent,
+ *  else the match snapshot) — current settings are never re-read.
+ *  Suspicious winners earn nothing: their pending row is cancelled
+ *  and the hold is audit-logged (via the bag, flushed after commit).
+ *  Losers never reach here. The 1v1 SUSPICIOUS case is NOT handled
+ *  here: settleMatchCore cancels ALL of the match's pending rows for
+ *  it, exactly as the old code did. */
+function* yieldReferralPayout(args: {
+  match: MatchRow;
+  winner: PlayerRow;
+  fee: number;
+  snapshotPctX100: number;
+  bag: SettleBag;
+}): MoneyGen<void> {
+  const { match, winner, fee, bag } = args;
+  if (!winner.referredById) return;
+  const pending: any[] = yield (h: any) =>
+    h
       .select()
       .from(schema.referralCommissions)
       .where(
@@ -4033,227 +3961,947 @@ async function settleMatch(
           eq(schema.referralCommissions.status, "pending"),
         ),
       );
-    const ownPending = pending.find((c) => c.referredId === winnerId);
-    const pctX100 = ownPending?.percent ?? match.referralPercentX100 ?? 100;
-    const commission = Math.floor((fee * pctX100) / 10000);
-    if (referrer && commission > 0) {
-      if (ownPending) {
-        await db
+  const ownPending = pending.find((c: any) => c.referredId === winner.id);
+  if (winner.suspicious === 1) {
+    if (ownPending) {
+      yield (h: any) =>
+        h
+          .update(schema.referralCommissions)
+          .set({ status: "cancelled" })
+          .where(eq(schema.referralCommissions.id, ownPending.id));
+    }
+    bag.fx.push({
+      kind: "log",
+      actor: "system",
+      action: `Referral commission held/cancelled for suspicious winner ${winner.name} (${match.code})`,
+    });
+    return;
+  }
+  const referrer = yield* yieldPlayerRow(winner.referredById);
+  const pctX100 = ownPending?.percent ?? args.snapshotPctX100;
+  const commission = Math.floor((fee * pctX100) / 10000);
+  if (referrer && commission > 0) {
+    if (ownPending) {
+      yield (h: any) =>
+        h
           .update(schema.referralCommissions)
           .set({ status: "completed", commission, feeAmount: fee, percent: pctX100 })
           .where(eq(schema.referralCommissions.id, ownPending.id));
-      } else {
-        await db.insert(schema.referralCommissions).values({
+    } else {
+      yield (h: any) =>
+        h.insert(schema.referralCommissions).values({
           referrerId: referrer.id,
-          referredId: winnerId,
+          referredId: winner.id,
           matchId: match.id,
           feeAmount: fee,
           percent: pctX100,
           commission,
           status: "completed",
         });
-      }
-      const rBalance = referrer.balance + commission;
-      await db
+    }
+    const credited: any[] = yield (h: any) =>
+      h
         .update(schema.players)
-        .set({ balance: rBalance })
-        .where(eq(schema.players.id, referrer.id));
-      await addTxn(db, {
+        .set({ balance: sql`${schema.players.balance} + ${commission}` })
+        .where(eq(schema.players.id, referrer.id))
+        .returning({ balance: schema.players.balance });
+    if (credited.length > 0) {
+      yield* yieldTxn({
         playerId: referrer.id,
         type: "referral_commission",
         amount: commission,
-        balanceAfter: rBalance,
+        balanceAfter: credited[0].balance as number,
         note: `Referral commission from ${match.code} (${pctX100 / 100}% of fee ${fee})`,
         matchId: match.id,
       });
-      await notify(db, {
-        playerId: referrer.id,
-        type: "referral",
-        title: "Referral commission ရရှိပါတယ်",
-        body: `${match.code} မှ ${commission} coins commission ရရှိပါတယ်။`,
-        matchId: match.id,
+      bag.fx.push({
+        kind: "notify",
+        args: {
+          playerId: referrer.id,
+          type: "referral",
+          title: "Referral commission ရရှိပါတယ်",
+          body: `${match.code} မှ ${commission} coins commission ရရှိပါတယ်။`,
+          matchId: match.id,
+        },
       });
-    } else if (ownPending) {
-      await db
+    }
+  } else if (ownPending) {
+    yield (h: any) =>
+      h
         .update(schema.referralCommissions)
         .set({ status: "cancelled" })
         .where(eq(schema.referralCommissions.id, ownPending.id));
+  }
+}
+
+/** Team payout steps, shared by settleMatchCore (full = true:
+ *  platform fee + leftover referral cancellation + cashback) and the
+ *  settle RESUME core (full = false: participants only). The winning
+ *  side is the side the winning LEADER's participant row sits on NOW
+ *  (Batch 11 team swap), falling back to the playerAId/playerBId
+ *  column mapping only when the leader holds no participant row.
+ *  share = floor((pot − fee) / winning-side count) to EVERY winning
+ *  participant; the indivisible remainder joins the platform fee take
+ *  so winners×share + fee + remainder = pot exactly. Losers lose their
+ *  lock, nothing more. */
+function* yieldTeamPayout(args: {
+  match: MatchRow;
+  parts: ParticipantRow[];
+  winnerId: number;
+  cashbackPct: number;
+  cashbackWinPct: number;
+  full: boolean;
+  bag: SettleBag;
+}): MoneyGen<void> {
+  const { match, parts, bag } = args;
+  const winLeaderRow = parts.find((pt) => pt.playerId === args.winnerId);
+  const winSide = winLeaderRow
+    ? winLeaderRow.side
+    : args.winnerId === match.playerAId
+      ? "A"
+      : "B";
+  const feeT = match.feeAmount;
+  const potT = match.stake * parts.length;
+  const winners = parts.filter((pt) => pt.side === winSide);
+  const losers = parts.filter((pt) => pt.side !== winSide);
+  const share = winners.length > 0 ? Math.floor((potT - feeT) / winners.length) : 0;
+  const remainder = potT - feeT - share * winners.length;
+  const pctXT = match.referralPercentX100 ?? 100;
+  for (const pt of winners) {
+    if (pt.state !== "locked") continue;
+    const p = yield* yieldPlayerRow(pt.playerId);
+    const flipped: any[] = yield (h: any) =>
+      h
+        .update(schema.matchParticipants)
+        .set({ state: "paid", payoutAmount: share })
+        .where(
+          and(
+            eq(schema.matchParticipants.id, pt.id),
+            eq(schema.matchParticipants.state, "locked"),
+          ),
+        )
+        .returning({ id: schema.matchParticipants.id });
+    if (flipped.length === 0) continue;
+    bag.paidCount++;
+    if (!p) continue;
+    const credited: any[] = yield (h: any) =>
+      h
+        .update(schema.players)
+        .set({
+          balance: sql`${schema.players.balance} + ${share}`,
+          lockedCoins: unlockCoinsSql(pt.stake),
+          wins: sql`${schema.players.wins} + 1`,
+          winStreak: sql`${schema.players.winStreak} + 1`,
+          bestStreak: sql`max(${schema.players.bestStreak}, ${schema.players.winStreak} + 1)`,
+        })
+        .where(eq(schema.players.id, pt.playerId))
+        .returning({ balance: schema.players.balance });
+    yield* yieldTxn({
+      playerId: pt.playerId,
+      type: "payout",
+      amount: share,
+      balanceAfter: (credited[0]?.balance as number | undefined) ?? null,
+      note: `Match ${match.code} team prize — your share (pot ${potT} − fee ${feeT}) ÷ ${winners.length}`,
+      matchId: match.id,
+    });
+    bag.fx.push({
+      kind: "notify",
+      args: {
+        playerId: pt.playerId,
+        type: "result",
+        title: "Match အနိုင်ရပါတယ် 🏆",
+        body: `${match.code} — အသင်းလိုက် အနိုင်ရလို့ သင့်ဝေစု ${share} coins ရရှိပါတယ်။`,
+        matchId: match.id,
+      },
+    });
+    // Referral — counted PER referred WINNING participant, exactly
+    // once, under the same rules as 1v1 (full settlements only).
+    if (args.full) {
+      yield* yieldReferralPayout({
+        match,
+        winner: p,
+        fee: feeT,
+        snapshotPctX100: pctXT,
+        bag,
+      });
     }
   }
+  for (const pt of losers) {
+    if (pt.state !== "locked") continue;
+    const p = yield* yieldPlayerRow(pt.playerId);
+    const flipped: any[] = yield (h: any) =>
+      h
+        .update(schema.matchParticipants)
+        .set({ state: "lost", payoutAmount: 0 })
+        .where(
+          and(
+            eq(schema.matchParticipants.id, pt.id),
+            eq(schema.matchParticipants.state, "locked"),
+          ),
+        )
+        .returning({ id: schema.matchParticipants.id });
+    if (flipped.length === 0) continue;
+    if (!p) continue;
+    yield (h: any) =>
+      h
+        .update(schema.players)
+        .set({
+          lockedCoins: unlockCoinsSql(pt.stake),
+          losses: sql`${schema.players.losses} + 1`,
+          winStreak: 0,
+        })
+        .where(eq(schema.players.id, pt.playerId));
+    bag.fx.push({
+      kind: "notify",
+      args: {
+        playerId: pt.playerId,
+        type: "result",
+        title: "Match ပြီးဆုံးပါပြီ",
+        body: `${match.code} — နောက်ပွဲမှာ ပြန်ကြိုးစားပါ။`,
+        matchId: match.id,
+      },
+    });
+  }
+  if (args.full) {
+    yield* yieldTxn({
+      playerId: null,
+      type: "platform_fee",
+      amount: feeT + remainder,
+      note: `Platform fee from ${match.code} (${match.feeLabel})${remainder > 0 ? ` + split remainder ${remainder}` : ""}`,
+      matchId: match.id,
+    });
+    // Any pending referral rows left (losing participants') are closed.
+    yield* yieldCancelPendingReferrals(match.id);
+    // Feature batch: Cashback Points — a fee was charged on this
+    // settlement; the pool splits winner-side / loser-side by the
+    // admin-set winner share, equally within each side.
+    yield* yieldCashback({
+      match,
+      winners: winners.map((pt) => pt.playerId),
+      losers: losers.map((pt) => pt.playerId),
+      pct: args.cashbackPct,
+      winPct: args.cashbackWinPct,
+      bag,
+    });
+  }
+}
 
-  if (winner.referredById && winner.suspicious === 1) {
-    await db
-      .update(schema.referralCommissions)
-      .set({ status: "cancelled" })
+/** 1v1 money steps, shared by settleMatchCore and the settle RESUME
+ *  core: winner credit + win/streak counters, loser lock release +
+ *  loss counters, winner payout ledger row. The result notifications
+ *  are pushed by the caller (in the full core they are sent after the
+ *  referral step, as before); platform fee, referral and cashback
+ *  stay with the full core. */
+function* yieldOneVOnePayout(args: {
+  match: MatchRow;
+  winner: PlayerRow;
+  loser: PlayerRow;
+  bag: SettleBag;
+}): MoneyGen<void> {
+  const { match, winner, loser, bag } = args;
+  const pot = match.stake * 2;
+  const fee = match.feeAmount;
+  const payout = pot - fee;
+  const credited: any[] = yield (h: any) =>
+    h
+      .update(schema.players)
+      .set({
+        balance: sql`${schema.players.balance} + ${payout}`,
+        lockedCoins: unlockCoinsSql(match.stake),
+        wins: sql`${schema.players.wins} + 1`,
+        winStreak: sql`${schema.players.winStreak} + 1`,
+        bestStreak: sql`max(${schema.players.bestStreak}, ${schema.players.winStreak} + 1)`,
+      })
+      .where(eq(schema.players.id, winner.id))
+      .returning({ balance: schema.players.balance });
+  bag.paidCount++;
+  yield (h: any) =>
+    h
+      .update(schema.players)
+      .set({
+        lockedCoins: unlockCoinsSql(match.stake),
+        losses: sql`${schema.players.losses} + 1`,
+        winStreak: 0,
+      })
+      .where(eq(schema.players.id, loser.id));
+  yield* yieldTxn({
+    playerId: winner.id,
+    type: "payout",
+    amount: payout,
+    balanceAfter: (credited[0]?.balance as number | undefined) ?? null,
+    note: `Match ${match.code} prize (pot ${pot} − fee ${fee})`,
+    matchId: match.id,
+  });
+}
+
+/** The 1v1 result notifications (winner first, then loser), collected
+ *  into the bag in the same order the old code sent them. */
+function pushResultNotifies(
+  bag: SettleBag,
+  match: MatchRow,
+  winnerId: number,
+  loserId: number,
+): void {
+  const payout = match.stake * 2 - match.feeAmount;
+  bag.fx.push({
+    kind: "notify",
+    args: {
+      playerId: winnerId,
+      type: "result",
+      title: "Match အနိုင်ရပါတယ် 🏆",
+      body: `${match.code} — ${payout} coins ရရှိပါတယ်။`,
+      matchId: match.id,
+    },
+  });
+  bag.fx.push({
+    kind: "notify",
+    args: {
+      playerId: loserId,
+      type: "result",
+      title: "Match ပြီးဆုံးပါပြီ",
+      body: `${match.code} — နောက်ပွဲမှာ ပြန်ကြိုးစားပါ။`,
+      matchId: match.id,
+    },
+  });
+}
+
+function* settleMatchCore(args: {
+  match: MatchRow;
+  winnerId: number;
+  finishReason: string;
+  cashbackPct: number;
+  cashbackWinPct: number;
+  bag: SettleBag;
+}): MoneyGen<MoneyCoreResult> {
+  const { match, winnerId, bag } = args;
+  // CLAIM FIRST (money-core discipline): atomically flip the match to
+  // "completed" from any non-terminal state BEFORE any balance moves.
+  // Whoever loses this race is a clean no-op — so one match can only
+  // ever pay out once, however many settle paths fire concurrently.
+  const claimed: any[] = yield (h: any) =>
+    h
+      .update(schema.matches)
+      .set({
+        status: "completed",
+        winnerId,
+        completedAt: new Date(),
+        finishReason: args.finishReason,
+      })
       .where(
         and(
-          eq(schema.referralCommissions.matchId, match.id),
-          eq(schema.referralCommissions.status, "pending"),
+          eq(schema.matches.id, match.id),
+          inArray(schema.matches.status, ["ready_check", "live", "result_pending", "disputed"]),
         ),
-      );
-    await logAct(db, "system", `Referral commission held/cancelled for suspicious winner ${winner.name} (${match.code})`);
+      )
+      .returning({ id: schema.matches.id });
+  if (claimed.length === 0) return { kind: "lost" };
+  // Batch 27: the claim succeeded, so this match completes exactly
+  // once — bump the persistent all-time completed counter (Job 7).
+  yield* yieldBumpCompleted();
+
+  // TEAM BRANCH (Batch 8): a match with a participant snapshot settles
+  // per-member. winnerId is one of the two leaders; their SIDE wins.
+  const snapParts = yield* yieldParticipants(match.id);
+  if (match.teamSize > 1 && snapParts.length > 0) {
+    yield* yieldTeamPayout({
+      match,
+      parts: snapParts,
+      winnerId,
+      cashbackPct: args.cashbackPct,
+      cashbackWinPct: args.cashbackWinPct,
+      full: true,
+      bag,
+    });
+    return { kind: "done", nb: null };
+  }
+
+  const loserId = winnerId === match.playerAId ? match.playerBId : match.playerAId;
+  const winner = yield* yieldPlayerRow(winnerId);
+  const loser = yield* yieldPlayerRow(loserId);
+  if (!winner || !loser) return { kind: "abort", abort: "players missing" };
+  const fee = match.feeAmount;
+  yield* yieldOneVOnePayout({ match, winner, loser, bag });
+  yield* yieldTxn({
+    playerId: null,
+    type: "platform_fee",
+    amount: fee,
+    note: `Platform fee from ${match.code} (${match.feeLabel})`,
+    matchId: match.id,
+  });
+
+  // Referral: direct only, % of the admin fee, only when the referred
+  // user wins. Fraud guard: suspicious accounts (admin review pending)
+  // earn no commission — ALL of the match's pending rows are cancelled
+  // and the hold is audit-logged. The % is LOCKED at match-accept time
+  // (pending row / match snapshot); settings are never re-read here.
+  if (winner.referredById && winner.suspicious === 1) {
+    yield* yieldCancelPendingReferrals(match.id);
+    bag.fx.push({
+      kind: "log",
+      actor: "system",
+      action: `Referral commission held/cancelled for suspicious winner ${winner.name} (${match.code})`,
+    });
+  } else {
+    yield* yieldReferralPayout({
+      match,
+      winner,
+      fee,
+      snapshotPctX100: match.referralPercentX100 ?? 100,
+      bag,
+    });
   }
 
   // (status/winner/completedAt were already written by the claim above.)
-  await notify(db, {
-    playerId: winnerId,
-    type: "result",
-    title: "Match အနိုင်ရပါတယ် 🏆",
-    body: `${match.code} — ${payout} coins ရရှိပါတယ်။`,
-    matchId: match.id,
-  });
-  await notify(db, {
-    playerId: loserId,
-    type: "result",
-    title: "Match ပြီးဆုံးပါပြီ",
-    body: `${match.code} — နောက်ပွဲမှာ ပြန်ကြိုးစားပါ။`,
-    matchId: match.id,
-  });
+  pushResultNotifies(bag, match, winnerId, loserId);
   // Feature batch: Cashback Points for both players (fee was charged);
   // the winner takes the admin-set winner share of the pool.
-  await awardCashback(db, match, { winners: [winnerId], losers: [loserId] });
+  yield* yieldCashback({
+    match,
+    winners: [winnerId],
+    losers: [loserId],
+    pct: args.cashbackPct,
+    winPct: args.cashbackWinPct,
+    bag,
+  });
+  return { kind: "done", nb: null };
+}
+
+/** RESUME core for settleMatch: the match is already "completed" —
+ *  pay out ONLY what an interrupted settlement left behind (locked
+ *  participants, or the 1v1 winner when no payout ledger row exists
+ *  yet). No claim, no counter bump, no platform fee, no referral, no
+ *  cashback. The winner side comes from the STORED winnerId. */
+function* settleResumeCore(args: {
+  match: MatchRow;
+  bag: SettleBag;
+}): MoneyGen<void> {
+  const { match, bag } = args;
+  const winnerId = match.winnerId;
+  if (winnerId === null || winnerId === undefined) return;
+  const parts = yield* yieldParticipants(match.id);
+  if (match.teamSize > 1 && parts.length > 0) {
+    yield* yieldTeamPayout({
+      match,
+      parts,
+      winnerId,
+      cashbackPct: 0,
+      cashbackWinPct: 0,
+      full: false,
+      bag,
+    });
+    return;
+  }
+  const existing: any[] = yield (h: any) =>
+    h
+      .select({ id: schema.transactions.id })
+      .from(schema.transactions)
+      .where(
+        and(
+          eq(schema.transactions.type, "payout"),
+          eq(schema.transactions.matchId, match.id),
+          eq(schema.transactions.playerId, winnerId),
+        ),
+      )
+      .limit(1);
+  if (existing.length > 0) return;
+  const loserId = winnerId === match.playerAId ? match.playerBId : match.playerAId;
+  const winner = yield* yieldPlayerRow(winnerId);
+  const loser = yield* yieldPlayerRow(loserId);
+  if (!winner || !loser) return;
+  yield* yieldOneVOnePayout({ match, winner, loser, bag });
+  pushResultNotifies(bag, match, winnerId, loserId);
+}
+
+/** Settle a match: payout winner, platform fee, referral commission. */
+async function settleMatch(
+  ctx: Ctx | null,
+  db: Db,
+  match: typeof schema.matches.$inferSelect,
+  winnerId: number,
+  finishReason = "",
+): Promise<boolean> {
+  // Cashback settings are read BEFORE the core (no settings reads
+  // inside generators) and passed in as plain numbers.
+  const s = await getSettingsMap(db);
+  const bag = newSettleBag();
+  const res = await runMoneyCore(db, () =>
+    settleMatchCore({
+      match,
+      winnerId,
+      finishReason,
+      cashbackPct: numSetting(s, "cashback_percent", 10),
+      cashbackWinPct: numSetting(s, "cashback_winner_share_percent", 50),
+      bag,
+    }),
+  );
+  if (res.kind === "abort") throw new Error(res.abort);
+  if (res.kind === "done") {
+    await flushSettleFx(db, bag);
+    if (ctx) ctx.invalidateQueries();
+    return true;
+  }
+  if (res.kind !== "lost") return false;
+  // RESUME: the claim was lost — if the match is already completed
+  // (an earlier settlement was interrupted mid-payout on a
+  // non-transactional surface), finish the payout for whoever is
+  // still locked / unpaid and report that as the settlement.
+  const fresh = await getMatchRow(db, match.id);
+  if (!fresh || fresh.status !== "completed" || fresh.winnerId === null)
+    return false;
+  const resumeBag = newSettleBag();
+  await runMoneyCore(db, () => settleResumeCore({ match: fresh, bag: resumeBag }));
+  if (resumeBag.paidCount === 0) return false;
+  await flushSettleFx(db, resumeBag);
   if (ctx) ctx.invalidateQueries();
   return true;
+}
+
+/** Draw payout steps for a snapshot match, shared by
+ *  settleDrawMatchCore (withFee = true) and the draw RESUME core
+ *  (withFee = false). Participant rows are stamped state "paid" with
+ *  payoutAmount = share — deliberately NOT a new state value: the
+ *  receivedFromMatch fallback, the recent-winners team branch and the
+ *  client's per-player payout line all key on "paid", and draw payees
+ *  DID receive a payout. */
+function* yieldDrawTeamPayout(args: {
+  match: MatchRow;
+  parts: ParticipantRow[];
+  withFee: boolean;
+  bag: SettleBag;
+}): MoneyGen<void> {
+  const { match, bag } = args;
+  const fee = match.feeAmount;
+  const payees = args.parts.filter((pt) => pt.state === "locked");
+  const pot = match.stake * payees.length;
+  const share = payees.length > 0 ? Math.floor((pot - fee) / payees.length) : 0;
+  const remainder = pot - fee - share * payees.length;
+  for (const pt of payees) {
+    const p = yield* yieldPlayerRow(pt.playerId);
+    const flipped: any[] = yield (h: any) =>
+      h
+        .update(schema.matchParticipants)
+        .set({ state: "paid", payoutAmount: share })
+        .where(
+          and(
+            eq(schema.matchParticipants.id, pt.id),
+            eq(schema.matchParticipants.state, "locked"),
+          ),
+        )
+        .returning({ id: schema.matchParticipants.id });
+    if (flipped.length === 0) continue;
+    bag.paidCount++;
+    if (!p) continue;
+    const credited: any[] = yield (h: any) =>
+      h
+        .update(schema.players)
+        .set({
+          balance: sql`${schema.players.balance} + ${share}`,
+          lockedCoins: unlockCoinsSql(pt.stake),
+        })
+        .where(eq(schema.players.id, pt.playerId))
+        .returning({ balance: schema.players.balance });
+    yield* yieldTxn({
+      playerId: pt.playerId,
+      type: "payout",
+      amount: share,
+      balanceAfter: (credited[0]?.balance as number | undefined) ?? null,
+      note: `Match ${match.code} draw — သရေ share (pot ${pot} − fee ${fee}) ÷ ${payees.length}`,
+      matchId: match.id,
+    });
+    bag.fx.push({
+      kind: "notify",
+      args: {
+        playerId: pt.playerId,
+        type: "result",
+        title: "Match သရေ ဖြစ်ပါတယ် 🤝",
+        body: `${match.code} — သရေ ဖြစ်လို့ သင့်ဝေစု ${share} coins ရရှိပါတယ်။`,
+        matchId: match.id,
+      },
+    });
+  }
+  if (args.withFee) {
+    yield* yieldTxn({
+      playerId: null,
+      type: "platform_fee",
+      amount: fee + remainder,
+      note: `Platform fee from ${match.code} (${match.feeLabel}) — draw${remainder > 0 ? ` + split remainder ${remainder}` : ""}`,
+      matchId: match.id,
+    });
+  }
+}
+
+/** Draw payout steps for a two-player match, shared by
+ *  settleDrawMatchCore (withFee = true) and the draw RESUME core
+ *  (withFee = false, resumeGuard = true: skip a player who already
+ *  has a payout ledger row for this match — a 1v1 match has no
+ *  participant rows to guard on). */
+function* yieldDrawOneVOnePayout(args: {
+  match: MatchRow;
+  withFee: boolean;
+  resumeGuard: boolean;
+  bag: SettleBag;
+}): MoneyGen<void> {
+  const { match, bag } = args;
+  const fee = match.feeAmount;
+  const pot = match.stake * 2;
+  const share = Math.floor((pot - fee) / 2);
+  const remainder = pot - fee - share * 2;
+  for (const pid of [match.playerAId, match.playerBId]) {
+    if (args.resumeGuard) {
+      const existing: any[] = yield (h: any) =>
+        h
+          .select({ id: schema.transactions.id })
+          .from(schema.transactions)
+          .where(
+            and(
+              eq(schema.transactions.type, "payout"),
+              eq(schema.transactions.matchId, match.id),
+              eq(schema.transactions.playerId, pid),
+            ),
+          )
+          .limit(1);
+      if (existing.length > 0) continue;
+    }
+    const p = yield* yieldPlayerRow(pid);
+    if (!p) continue;
+    const credited: any[] = yield (h: any) =>
+      h
+        .update(schema.players)
+        .set({
+          balance: sql`${schema.players.balance} + ${share}`,
+          lockedCoins: unlockCoinsSql(match.stake),
+        })
+        .where(eq(schema.players.id, pid))
+        .returning({ balance: schema.players.balance });
+    bag.paidCount++;
+    yield* yieldTxn({
+      playerId: pid,
+      type: "payout",
+      amount: share,
+      balanceAfter: (credited[0]?.balance as number | undefined) ?? null,
+      note: `Match ${match.code} draw — သရေ share (pot ${pot} − fee ${fee}) ÷ 2`,
+      matchId: match.id,
+    });
+    bag.fx.push({
+      kind: "notify",
+      args: {
+        playerId: pid,
+        type: "result",
+        title: "Match သရေ ဖြစ်ပါတယ် 🤝",
+        body: `${match.code} — သရေ ဖြစ်လို့ သင့်ဝေစု ${share} coins ရရှိပါတယ်။`,
+        matchId: match.id,
+      },
+    });
+  }
+  if (args.withFee) {
+    yield* yieldTxn({
+      playerId: null,
+      type: "platform_fee",
+      amount: fee + remainder,
+      note: `Platform fee from ${match.code} (${match.feeLabel}) — draw${remainder > 0 ? ` + split remainder ${remainder}` : ""}`,
+      matchId: match.id,
+    });
+  }
+}
+
+function* settleDrawMatchCore(args: {
+  match: MatchRow;
+  cashbackPct: number;
+  bag: SettleBag;
+}): MoneyGen<MoneyCoreResult> {
+  const { match, bag } = args;
+  // CLAIM FIRST, exactly like settleMatch: atomically flip to
+  // "completed" with winnerId NULL and finishReason "draw" from the
+  // same non-terminal states; the race loser is a clean no-op.
+  const claimed: any[] = yield (h: any) =>
+    h
+      .update(schema.matches)
+      .set({ status: "completed", winnerId: null, completedAt: new Date(), finishReason: "draw" })
+      .where(
+        and(
+          eq(schema.matches.id, match.id),
+          inArray(schema.matches.status, ["ready_check", "live", "result_pending", "disputed"]),
+        ),
+      )
+      .returning({ id: schema.matches.id });
+  if (claimed.length === 0) return { kind: "lost" };
+  yield* yieldBumpCompleted();
+
+  // The pot minus the platform fee is split EQUALLY among ALL
+  // participants (both sides) — every player gets the same share, the
+  // indivisible remainder joins the platform fee take, and nobody's
+  // win/loss record moves.
+  const snapParts = yield* yieldParticipants(match.id);
+  if (match.teamSize > 1 && snapParts.length > 0) {
+    yield* yieldDrawTeamPayout({ match, parts: snapParts, withFee: true, bag });
+  } else {
+    yield* yieldDrawOneVOnePayout({ match, withFee: true, resumeGuard: false, bag });
+  }
+  // No referral commissions on a draw — cancel every pending row,
+  // mirroring the team branch's leftover cancellation.
+  yield* yieldCancelPendingReferrals(match.id);
+  // Feature batch: a draw still charges the fee, so Cashback Points
+  // are awarded here too — equal split among all participants (no
+  // winner side on a draw).
+  yield* yieldCashbackDraw({
+    match,
+    participantIds:
+      snapParts.length > 0
+        ? snapParts.map((pt) => pt.playerId)
+        : [match.playerAId, match.playerBId],
+    pct: args.cashbackPct,
+    bag,
+  });
+  return { kind: "done", nb: null };
+}
+
+/** RESUME core for settleDrawMatch: the match is already "completed"
+ *  as a draw — pay only the shares an interrupted draw settlement
+ *  left behind. No claim, no counter bump, no platform fee, no
+ *  referral handling, no cashback. */
+function* drawResumeCore(args: {
+  match: MatchRow;
+  bag: SettleBag;
+}): MoneyGen<void> {
+  const { match, bag } = args;
+  const parts = yield* yieldParticipants(match.id);
+  if (match.teamSize > 1 && parts.length > 0) {
+    yield* yieldDrawTeamPayout({ match, parts, withFee: false, bag });
+  } else {
+    yield* yieldDrawOneVOnePayout({ match, withFee: false, resumeGuard: true, bag });
+  }
 }
 
 /** Draw settlement (dispute outcome): the pot minus the platform fee is
  *  split EQUALLY among ALL participants (both sides) — every player gets
  *  the same share, the indivisible remainder joins the platform fee take,
- *  and nobody's win/loss record moves. CLAIM FIRST, exactly like
- *  settleMatch: atomically flip to "completed" with winnerId NULL and
- *  finishReason "draw" from the same non-terminal states; the race loser
- *  is a clean no-op. Participant rows are stamped state "paid" with
- *  payoutAmount = share — deliberately NOT a new state value: the
- *  receivedFromMatch fallback, the recent-winners team branch and the
- *  client's per-player payout line all key on "paid", and draw payees
- *  DID receive a payout (the payout ledger rows written here are the
- *  primary source for all of them anyway). NO referral payouts: every
- *  pending referral row for the match is cancelled, mirroring the team
- *  branch's leftover cancellation. */
+ *  and nobody's win/loss record moves. Runs as a money core
+ *  (settleDrawMatchCore) — claim + payout + ledger commit or roll back
+ *  together; see the Batch 46 block above. */
 async function settleDrawMatch(
   ctx: Ctx | null,
   db: Db,
   match: typeof schema.matches.$inferSelect,
 ): Promise<boolean> {
-  const claim = await db
-    .update(schema.matches)
-    .set({ status: "completed", winnerId: null, completedAt: new Date(), finishReason: "draw" })
-    .where(
-      and(
-        eq(schema.matches.id, match.id),
-        inArray(schema.matches.status, ["ready_check", "live", "result_pending", "disputed"]),
-      ),
-    )
-    .returning({ id: schema.matches.id });
-  if (claim.length === 0) return false;
-  await bumpCompletedMatchesTotal(db);
-
-  const fee = match.feeAmount;
-  const snapParts = await participantsFor(db, match.id);
-  if (match.teamSize > 1 && snapParts.length > 0) {
-    const payees = snapParts.filter((pt) => pt.state === "locked");
-    const pot = match.stake * payees.length;
-    const share = payees.length > 0 ? Math.floor((pot - fee) / payees.length) : 0;
-    const remainder = pot - fee - share * payees.length;
-    for (const pt of payees) {
-      const p = await getPlayer(db, pt.playerId);
-      await db
-        .update(schema.matchParticipants)
-        .set({ state: "paid", payoutAmount: share })
-        .where(eq(schema.matchParticipants.id, pt.id));
-      if (!p) continue;
-      const nb = p.balance + share;
-      await db
-        .update(schema.players)
-        .set({
-          balance: nb,
-          lockedCoins: Math.max(0, p.lockedCoins - pt.stake),
-        })
-        .where(eq(schema.players.id, pt.playerId));
-      await addTxn(db, {
-        playerId: pt.playerId,
-        type: "payout",
-        amount: share,
-        balanceAfter: nb,
-        note: `Match ${match.code} draw — သရေ share (pot ${pot} − fee ${fee}) ÷ ${payees.length}`,
-        matchId: match.id,
-      });
-      await notify(db, {
-        playerId: pt.playerId,
-        type: "result",
-        title: "Match သရေ ဖြစ်ပါတယ် 🤝",
-        body: `${match.code} — သရေ ဖြစ်လို့ သင့်ဝေစု ${share} coins ရရှိပါတယ်။`,
-        matchId: match.id,
-      });
-    }
-    await addTxn(db, {
-      playerId: null,
-      type: "platform_fee",
-      amount: fee + remainder,
-      note: `Platform fee from ${match.code} (${match.feeLabel}) — draw${remainder > 0 ? ` + split remainder ${remainder}` : ""}`,
-      matchId: match.id,
-    });
-  } else {
-    const pot = match.stake * 2;
-    const share = Math.floor((pot - fee) / 2);
-    const remainder = pot - fee - share * 2;
-    for (const pid of [match.playerAId, match.playerBId]) {
-      const p = await getPlayer(db, pid);
-      if (!p) continue;
-      const nb = p.balance + share;
-      await db
-        .update(schema.players)
-        .set({
-          balance: nb,
-          lockedCoins: Math.max(0, p.lockedCoins - match.stake),
-        })
-        .where(eq(schema.players.id, pid));
-      await addTxn(db, {
-        playerId: pid,
-        type: "payout",
-        amount: share,
-        balanceAfter: nb,
-        note: `Match ${match.code} draw — သရေ share (pot ${pot} − fee ${fee}) ÷ 2`,
-        matchId: match.id,
-      });
-      await notify(db, {
-        playerId: pid,
-        type: "result",
-        title: "Match သရေ ဖြစ်ပါတယ် 🤝",
-        body: `${match.code} — သရေ ဖြစ်လို့ သင့်ဝေစု ${share} coins ရရှိပါတယ်။`,
-        matchId: match.id,
-      });
-    }
-    await addTxn(db, {
-      playerId: null,
-      type: "platform_fee",
-      amount: fee + remainder,
-      note: `Platform fee from ${match.code} (${match.feeLabel}) — draw${remainder > 0 ? ` + split remainder ${remainder}` : ""}`,
-      matchId: match.id,
-    });
-  }
-  // No referral commissions on a draw — cancel every pending row.
-  await db
-    .update(schema.referralCommissions)
-    .set({ status: "cancelled" })
-    .where(
-      and(
-        eq(schema.referralCommissions.matchId, match.id),
-        eq(schema.referralCommissions.status, "pending"),
-      ),
-    );
-  // Feature batch: a draw still charges the fee, so Cashback Points
-  // are awarded here too — equal split among all participants (no
-  // winner side on a draw).
-  await awardCashbackDraw(
-    db,
-    match,
-    snapParts.length > 0
-      ? snapParts.map((pt) => pt.playerId)
-      : [match.playerAId, match.playerBId],
+  // Cashback settings are read BEFORE the core and passed in.
+  const s = await getSettingsMap(db);
+  const bag = newSettleBag();
+  const res = await runMoneyCore(db, () =>
+    settleDrawMatchCore({
+      match,
+      cashbackPct: numSetting(s, "cashback_percent", 10),
+      bag,
+    }),
   );
+  if (res.kind === "done") {
+    await flushSettleFx(db, bag);
+    if (ctx) ctx.invalidateQueries();
+    return true;
+  }
+  if (res.kind !== "lost") return false;
+  // RESUME: already completed AS A DRAW — finish the shares an
+  // interrupted draw settlement left unpaid.
+  const fresh = await getMatchRow(db, match.id);
+  if (!fresh || fresh.status !== "completed" || fresh.finishReason !== "draw")
+    return false;
+  const resumeBag = newSettleBag();
+  await runMoneyCore(db, () => drawResumeCore({ match: fresh, bag: resumeBag }));
+  if (resumeBag.paidCount === 0) return false;
+  await flushSettleFx(db, resumeBag);
   if (ctx) ctx.invalidateQueries();
   return true;
+}
+
+/** Refund EVERY still-locked participant of a snapshot match, as a
+ *  core generator (the generator form of refundAllParticipants):
+ *  guarded flip to "refunded", balance +stake, locked −stake, refund
+ *  ledger row — and cancel the match's pending referral rows. Only
+ *  state="locked" rows are refunded, so money never moves twice for
+ *  one participant; that is also what makes this core its own resume.
+ *  `skipNotify` players (e.g. the kicked leader) get their own
+ *  message from the caller. */
+function* refundAllParticipantsCore(args: {
+  match: MatchRow;
+  reason: string;
+  skipNotify: number[];
+  parts?: ParticipantRow[];
+  bag: SettleBag;
+}): MoneyGen<void> {
+  const { match, bag } = args;
+  const parts = args.parts ?? (yield* yieldParticipants(match.id));
+  for (const pt of parts) {
+    if (pt.state !== "locked") continue;
+    const p = yield* yieldPlayerRow(pt.playerId);
+    const flipped: any[] = yield (h: any) =>
+      h
+        .update(schema.matchParticipants)
+        .set({ state: "refunded" })
+        .where(
+          and(
+            eq(schema.matchParticipants.id, pt.id),
+            eq(schema.matchParticipants.state, "locked"),
+          ),
+        )
+        .returning({ id: schema.matchParticipants.id });
+    if (flipped.length === 0) continue;
+    bag.paidCount++;
+    if (!p) continue;
+    const credited: any[] = yield (h: any) =>
+      h
+        .update(schema.players)
+        .set({
+          balance: sql`${schema.players.balance} + ${pt.stake}`,
+          lockedCoins: unlockCoinsSql(pt.stake),
+        })
+        .where(eq(schema.players.id, pt.playerId))
+        .returning({ balance: schema.players.balance });
+    yield* yieldTxn({
+      playerId: pt.playerId,
+      type: "refund",
+      amount: pt.stake,
+      balanceAfter: (credited[0]?.balance as number | undefined) ?? null,
+      note: `${args.reason} — ${match.code}`,
+      matchId: match.id,
+    });
+    if (!args.skipNotify.includes(pt.playerId)) {
+      bag.fx.push({
+        kind: "notify",
+        args: {
+          playerId: pt.playerId,
+          type: "match",
+          title: "Match cancel ဖြစ်သွားပါတယ်",
+          body: `${match.code} — ${pt.stake} coins ပြန်အမ်းပြီးပါပြီ။`,
+          matchId: match.id,
+        },
+      });
+    }
+  }
+  yield* yieldCancelPendingReferrals(match.id);
+}
+
+/** Two-player refund steps (pre-snapshot matches), shared by
+ *  refundMatchCore and the refund RESUME core. resumeGuard: skip a
+ *  player who already has a refund ledger row for this match. */
+function* yieldRefundOneVOne(args: {
+  match: MatchRow;
+  reason: string;
+  resumeGuard: boolean;
+  bag: SettleBag;
+}): MoneyGen<void> {
+  const { match, bag } = args;
+  for (const pid of [match.playerAId, match.playerBId]) {
+    if (args.resumeGuard) {
+      const existing: any[] = yield (h: any) =>
+        h
+          .select({ id: schema.transactions.id })
+          .from(schema.transactions)
+          .where(
+            and(
+              eq(schema.transactions.type, "refund"),
+              eq(schema.transactions.matchId, match.id),
+              eq(schema.transactions.playerId, pid),
+            ),
+          )
+          .limit(1);
+      if (existing.length > 0) continue;
+    }
+    const p = yield* yieldPlayerRow(pid);
+    if (!p) continue;
+    const credited: any[] = yield (h: any) =>
+      h
+        .update(schema.players)
+        .set({
+          balance: sql`${schema.players.balance} + ${match.stake}`,
+          lockedCoins: unlockCoinsSql(match.stake),
+        })
+        .where(eq(schema.players.id, pid))
+        .returning({ balance: schema.players.balance });
+    bag.paidCount++;
+    yield* yieldTxn({
+      playerId: pid,
+      type: "refund",
+      amount: match.stake,
+      balanceAfter: (credited[0]?.balance as number | undefined) ?? null,
+      note: `${args.reason} — ${match.code}`,
+      matchId: match.id,
+    });
+    bag.fx.push({
+      kind: "notify",
+      args: {
+        playerId: pid,
+        type: "match",
+        title: "Match cancel ဖြစ်သွားပါတယ်",
+        body: `${match.code} — ${match.stake} coins ပြန်အမ်းပြီးပါပြီ။`,
+        matchId: match.id,
+      },
+    });
+  }
+}
+
+function* refundMatchCore(args: {
+  match: MatchRow;
+  reason: string;
+  bag: SettleBag;
+}): MoneyGen<MoneyCoreResult> {
+  const { match, bag } = args;
+  // CLAIM FIRST, same discipline as settleMatch: atomically flip to
+  // "cancelled" from a non-terminal state before refunding anyone. The
+  // race loser no-ops — a match yields exactly one payout OR one refund.
+  const claimed: any[] = yield (h: any) =>
+    h
+      .update(schema.matches)
+      .set({ status: "cancelled" })
+      .where(
+        and(
+          eq(schema.matches.id, match.id),
+          inArray(schema.matches.status, ["ready_check", "live", "result_pending", "disputed"]),
+        ),
+      )
+      .returning({ id: schema.matches.id });
+  if (claimed.length === 0) return { kind: "lost" };
+  // TEAM BRANCH (Batch 8): a snapshot match refunds EVERY participant's
+  // own lock — not just the two leaders. Pre-change matches (no
+  // snapshot) fall through to the original two-player refund below.
+  const refundParts = yield* yieldParticipants(match.id);
+  if (refundParts.length > 0) {
+    yield* refundAllParticipantsCore({
+      match,
+      reason: args.reason,
+      skipNotify: [],
+      parts: refundParts,
+      bag,
+    });
+    return { kind: "done", nb: null };
+  }
+  yield* yieldRefundOneVOne({ match, reason: args.reason, resumeGuard: false, bag });
+  yield* yieldCancelPendingReferrals(match.id);
+  // (status was already set to "cancelled" by the claim above.)
+  return { kind: "done", nb: null };
+}
+
+/** RESUME core for refundMatch: the match is already "cancelled" —
+ *  refund only what an interrupted refund left behind.
+ *  refundAllParticipantsCore is already locked-row-guarded, so for
+ *  snapshot matches it IS the resume. */
+function* refundResumeCore(args: {
+  match: MatchRow;
+  reason: string;
+  bag: SettleBag;
+}): MoneyGen<void> {
+  const { match, bag } = args;
+  const parts = yield* yieldParticipants(match.id);
+  if (parts.length > 0) {
+    yield* refundAllParticipantsCore({
+      match,
+      reason: args.reason,
+      skipNotify: [],
+      parts,
+      bag,
+    });
+    return;
+  }
+  yield* yieldRefundOneVOne({ match, reason: args.reason, resumeGuard: true, bag });
+  yield* yieldCancelPendingReferrals(match.id);
 }
 
 async function refundMatch(
@@ -4261,65 +4909,23 @@ async function refundMatch(
   match: typeof schema.matches.$inferSelect,
   reason: string,
 ): Promise<boolean> {
-  // CLAIM FIRST, same discipline as settleMatch: atomically flip to
-  // "cancelled" from a non-terminal state before refunding anyone. The
-  // race loser no-ops — a match yields exactly one payout OR one refund.
-  const claim = await db
-    .update(schema.matches)
-    .set({ status: "cancelled" })
-    .where(
-      and(
-        eq(schema.matches.id, match.id),
-        inArray(schema.matches.status, ["ready_check", "live", "result_pending", "disputed"]),
-      ),
-    )
-    .returning({ id: schema.matches.id });
-  if (claim.length === 0) return false;
-  // TEAM BRANCH (Batch 8): a snapshot match refunds EVERY participant's
-  // own lock — not just the two leaders. Pre-change matches (no
-  // snapshot) fall through to the original two-player refund below.
-  const refundParts = await participantsFor(db, match.id);
-  if (refundParts.length > 0) {
-    await refundAllParticipants(db, match, reason);
+  const bag = newSettleBag();
+  const res = await runMoneyCore(db, () => refundMatchCore({ match, reason, bag }));
+  if (res.kind === "done") {
+    await flushSettleFx(db, bag);
     return true;
   }
-  for (const pid of [match.playerAId, match.playerBId]) {
-    const p = await getPlayer(db, pid);
-    if (!p) continue;
-    const nb = p.balance + match.stake;
-    await db
-      .update(schema.players)
-      .set({
-        balance: nb,
-        lockedCoins: Math.max(0, p.lockedCoins - match.stake),
-      })
-      .where(eq(schema.players.id, pid));
-    await addTxn(db, {
-      playerId: pid,
-      type: "refund",
-      amount: match.stake,
-      balanceAfter: nb,
-      note: `${reason} — ${match.code}`,
-      matchId: match.id,
-    });
-    await notify(db, {
-      playerId: pid,
-      type: "match",
-      title: "Match cancel ဖြစ်သွားပါတယ်",
-      body: `${match.code} — ${match.stake} coins ပြန်အမ်းပြီးပါပြီ။`,
-      matchId: match.id,
-    });
-  }
-  await db
-    .update(schema.referralCommissions)
-    .set({ status: "cancelled" })
-    .where(
-      and(
-        eq(schema.referralCommissions.matchId, match.id),
-        eq(schema.referralCommissions.status, "pending"),
-      ),
-    );
-  // (status was already set to "cancelled" by the claim above.)
+  if (res.kind !== "lost") return false;
+  // RESUME: already cancelled — refund whoever an interrupted refund
+  // left locked / unrefunded.
+  const fresh = await getMatchRow(db, match.id);
+  if (!fresh || fresh.status !== "cancelled") return false;
+  const resumeBag = newSettleBag();
+  await runMoneyCore(db, () =>
+    refundResumeCore({ match: fresh, reason, bag: resumeBag }),
+  );
+  if (resumeBag.paidCount === 0) return false;
+  await flushSettleFx(db, resumeBag);
   return true;
 }
 
@@ -6595,6 +7201,10 @@ export const Actions = {
       // plausible digits only; the same columns the match room copies.
       const idErr = validMlbbIds(args.mlbb_id, args.server_id);
       if (idErr) return { ok: false, player: null, error: idErr, session_token: "" };
+      // Batch 46 (audit §4): avatar colour must be strict #RRGGBB hex.
+      const avatarColor = validAvatarColor(args.avatar_color);
+      if (avatarColor === null)
+        return { ok: false, player: null, error: "Avatar အရောင် မမှန်ပါ", session_token: "" };
       const existing = await db.select().from(schema.players);
       if (nameTaken(existing, args.name))
         return { ok: false, player: null, error: NAME_TAKEN_ERR, session_token: "" };
@@ -6637,7 +7247,7 @@ export const Actions = {
           // Rank is earned from wins (rankFromWins) — new accounts start at
           // the bottom of the ladder; the stored column is never displayed.
           rank: "Bronze",
-          avatarColor: args.avatar_color,
+          avatarColor,
           // No first-registrant bootstrap any more: normal signup is ALWAYS a
           // plain player. Owner exists only via the fixed admin Gmail.
           role: "player",
@@ -6692,6 +7302,9 @@ export const Actions = {
         const idErr = validMlbbIds(args.mlbb_id, args.server_id);
         if (idErr) return { ok: false, error: idErr };
       }
+      // Batch 46 (audit §4): avatar colour must be strict #RRGGBB hex.
+      const avatarColor = validAvatarColor(args.avatar_color);
+      if (avatarColor === null) return { ok: false, error: "Avatar အရောင် မမှန်ပါ" };
       const allPlayers = await db.select().from(schema.players);
       if (nameTaken(allPlayers, args.name, me.id)) return { ok: false, error: NAME_TAKEN_ERR };
       const newMlbb = args.mlbb_id.trim();
@@ -6746,7 +7359,7 @@ export const Actions = {
           gameName: finalGameName,
           gameNameLocked: finalLocked,
           // Rank is NOT editable — it is earned from wins (rankFromWins).
-          avatarColor: args.avatar_color,
+          avatarColor,
           ...verifyPatch,
         })
         .where(eq(schema.players.id, args.player_id));
@@ -7225,6 +7838,11 @@ export const Actions = {
       // room copies — one single source.
       if (!idsComplete(p))
         return { ok: false, error: IDS_GATE_ERR, challenge_id: 0 };
+      // Batch 46 (audit Part 1 §7): per-user quota — at most 30 lobby
+      // creations per player per hour, claimed atomically before any
+      // row insert below.
+      const rlCh = await rateLimit(db, `create-ch:${p.id}`, 30, 60 * 60 * 1000);
+      if (rlCh) return { ok: false, error: rlCh, challenge_id: 0 };
       // Batch 36: the room-creation rules prompt must have been
       // answered "ဖတ်ပြီးပြီ" once (acknowledgeRules) before a lobby
       // can be created — enforced here so no client can skip it.
@@ -7373,6 +7991,11 @@ export const Actions = {
       // MLBB ID gate (Batch 6): no profile IDs → no accepting either.
       if (!idsComplete(acceptor))
         return { ok: false, error: IDS_GATE_ERR, match_id: 0 };
+      // Batch 46 (audit Part 1 §7): per-user quota — at most 60 accepts
+      // per player per hour, claimed atomically before any stake lock
+      // or match insert below.
+      const rlAcc = await rateLimit(db, `accept:${acceptor.id}`, 60, 60 * 60 * 1000);
+      if (rlAcc) return { ok: false, error: rlAcc, match_id: 0 };
       // Friend-directed 1v1 (Batch 13 Add.3 Item 10): a directed
       // challenge can be accepted ONLY by its invited player. Anyone
       // else is rejected here — before any guard, balance or lock
@@ -8216,6 +8839,12 @@ export const Actions = {
       const isA = m.playerAId === args.player_id;
       const isB = m.playerBId === args.player_id;
       if (!isA && !isB) return { ok: false, error: "ဒီ match မှာ မပါဝင်ပါ", outcome: "" };
+
+      // Batch 46 (audit Part 1 §7): per-user quota — at most 20 result
+      // submissions per player per hour, claimed atomically BEFORE any
+      // evidence validation or blob write below.
+      const rlRes = await rateLimit(db, `result:${meSub.id}`, 20, 60 * 60 * 1000);
+      if (rlRes) return { ok: false, error: rlRes, outcome: "" };
 
       // Feature batch (2026-11-30): a Victory/Defeat submission now
       // REQUIRES exactly one screenshot — either uploaded with this
@@ -11048,12 +11677,15 @@ export const Actions = {
     request: z.object({
       actor_player_id: z.number().default(0),
       session_token: z.string().default(""),
+      totp_code: z.string().default(""),
     }),
     response: z.object({ ok: z.boolean(), acted: z.number(), error: z.string() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const auth = await requireRole(db, args.actor_player_id, args.session_token, ["owner", "admin", "moderator", "support"]);
-      if (auth.error) return { ok: false, acted: 0, error: auth.error };
+      if (auth.error || !auth.actor) return { ok: false, acted: 0, error: auth.error ?? AUTH_ERR };
+      const err2fa = await checkAdmin2fa(db, auth.actor.id, args.totp_code);
+      if (err2fa) return { ok: false, acted: 0, error: err2fa };
       const acted = await sweepTimeoutsInternal(db, ctx);
       ctx.invalidateQueries();
       return { ok: true, acted, error: "" };
@@ -14575,6 +15207,9 @@ session_token: z.string().default(""),
       // an unanswered lookup fails open, unverified.
       if (adopt.reason === "not_found")
         return fail("MLBB ID / Server ID မရှိပါ — MLBB app ထဲမှာ စစ်ပြီး မှန်တဲ့ ID နဲ့ Server ID ထည့်ပါ (ဒီ MLBB အကောင့် မရှိပါ)");
+      // Batch 46 (audit §4): avatar colour must be strict #RRGGBB hex.
+      const avatarColor = validAvatarColor(args.avatar_color);
+      if (avatarColor === null) return fail("Avatar အရောင် မမှန်ပါ");
       const inserted = await db
         .insert(schema.players)
         .values({
@@ -14584,7 +15219,7 @@ session_token: z.string().default(""),
           gameName: adopt.found ? adopt.name : args.game_name.trim(),
           gameNameLocked: adopt.found ? 1 : 0,
           rank: "Bronze",
-          avatarColor: args.avatar_color,
+          avatarColor,
           role: "player",
           referralCode: myCode,
           referredById,
@@ -14683,6 +15318,14 @@ session_token: z.string().default(""),
           .set({ totpEnabled: 1 })
           .where(eq(schema.players.id, p.id));
         await logAct(db, p.name, "2FA enabled");
+        // Batch 46 (audit Part 2 §3): enabling 2FA is a security-state
+        // change — revoke every OTHER session for this player so a
+        // stolen session elsewhere dies here. The current session is
+        // kept so the admin is not logged out mid-flow.
+        await db
+          .delete(schema.sessions)
+          .where(and(eq(schema.sessions.playerId, p.id), ne(schema.sessions.token, args.session_token)));
+        await logAct(db, p.name, "2FA enabled — other sessions revoked");
         ctx.invalidateQueries();
         return { ok: true, error: "", secret: "", otpauth_url: "", enabled: true };
       }
@@ -14694,6 +15337,14 @@ session_token: z.string().default(""),
         .set({ totpEnabled: 0, totpSecret: "" })
         .where(eq(schema.players.id, p.id));
       await logAct(db, p.name, "2FA disabled");
+      // Batch 46 (audit Part 2 §3): disabling 2FA is a security-state
+      // change — revoke every OTHER session for this player so a
+      // stolen session elsewhere dies here. The current session is
+      // kept so the admin is not logged out mid-flow.
+      await db
+        .delete(schema.sessions)
+        .where(and(eq(schema.sessions.playerId, p.id), ne(schema.sessions.token, args.session_token)));
+      await logAct(db, p.name, "2FA disabled — other sessions revoked");
       ctx.invalidateQueries();
       return { ok: true, error: "", secret: "", otpauth_url: "", enabled: false };
     },
