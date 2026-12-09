@@ -15,8 +15,8 @@ refused with http_403 {"error":{"message":"Forbidden"}} — an
 IP/region-class block on this Hong Kong datacenter route (a bad
 key would be a 401), and the job silently fell back to local
 whisper. The calls now ride the owner's Singapore tunnel FIRST
-— the same per-call `proxies` from tunnel.requests_proxies()
-that the Gemini/OpenAI clients use, never a global proxy. If
+— the same per-call `proxies` from tunnel.requests_proxies(),
+never a global proxy. If
 the failure is at the proxy layer itself (proxy unreachable /
 refused — Groq never saw the request), exactly ONE direct
 attempt follows; if Groq itself answered on the tunnel route
@@ -29,8 +29,8 @@ attempt's route + outcome is recorded in the .groq_last_status
 breadcrumb and in the result/report "route" field.
 
 Key handling (security): read ONLY from env GROQ_API_KEY or the
-git-ignored `.env` in the project root (same pattern as
-openai_translate); saved via the app's settings endpoint behind
+git-ignored `.env` in the project root (same pattern as the
+other key readers); saved via the app's settings endpoint behind
 the admin login; never returned, never logged.
 
 Size handling: the free tier caps an upload at 25 MB. Audio
@@ -139,9 +139,9 @@ def get_model():
 
 
 def _note_status(ok, detail, route=""):
-    """Last-outcome breadcrumb for the Admin card (mirrors
-    openai_translate._note_error, but successes are noted too —
-    the card shows the last Groq success OR failure). Build
+    """Last-outcome breadcrumb for the Admin card (successes
+    are noted too — the card shows the last Groq success OR
+    failure). Build
     263: a "route=<route>" token rides between the status word
     and the detail when a route is known; records written
     before 263 have no token and parse with route "" — the
@@ -244,8 +244,8 @@ def _post_transcription(chunk_path, model, language, timeout):
     Build 263 routing (see the module docstring): the tunnel
     route goes FIRST while the tunnel is verified up — via
     tunnel.requests_proxies(), the same helper
-    tunnel.request_kwargs() wraps for the Gemini/OpenAI
-    clients (request_kwargs itself cannot express the forced
+    tunnel.request_kwargs() wraps (request_kwargs itself
+    cannot express the forced
     direct retry below, so the routing reads the helper
     directly). Exactly ONE direct attempt follows a
     proxy-layer failure; a Groq answer on the tunnel route —

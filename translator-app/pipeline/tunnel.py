@@ -1,12 +1,11 @@
-"""VPN tunnel for the region-blocked engines — build 189,
-engine swapped to sing-box in build 191.
+"""VPN tunnel — Groq only since build 297 (build 189,
+engine swapped to sing-box in build 191).
 
-Direct Gemini is LOCATION-blocked and direct OpenAI is
-territory-blocked from this VPS (builds 164/168): Google/OpenAI
-judge the API caller's IP country, and the server sits in Hong
-Kong. The owner already owns a V2Ray subscription, so instead of
-moving the server, ONLY the Gemini, OpenAI and (since build
-263) Groq API calls leave through a tunnel:
+Direct Groq is 403-blocked from this VPS (build 263): an
+IP/region-class block on this Hong Kong datacenter route.
+The owner already owns a V2Ray subscription, so instead of
+moving the server, ONLY the Groq API calls leave through
+a tunnel:
 
   * sing-box (build 191; builds 189/190 used xray-core) runs on
     the server — installed and supervised by
@@ -16,17 +15,13 @@ moving the server, ONLY the Gemini, OpenAI and (since build
     build-189 contract byte-for-byte: VT_TUNNEL_PROXY stays
     http://127.0.0.1:18119, which `requests` and curl speak as
     an HTTP proxy, and the same port also answers SOCKS5.
-  * pipeline/gemini_translate.py and pipeline/openai_translate.py
-    pass that proxy to `requests` EXPLICITLY, per call, and only
-    while the tunnel is verified up (see proxy_url()). Build
-    263 added a third rider: pipeline/groq_transcribe.py sends
-    its transcription POSTs through the same per-call proxies
-    (its direct route turned out to be 403-blocked from this
-    host too — see that module's docstring). Nothing
-    else in the app passes a proxy anywhere: downloads,
-    OpenRouter, xKiro, Apps Script, the free chain, edge-tts and
-    Telegram all keep the direct route, and there is no OS-level
-    route change of any kind.
+  * pipeline/groq_transcribe.py (build 263) sends its
+    transcription POSTs through that proxy EXPLICITLY, per
+    call, and only while the tunnel is verified up (see
+    proxy_url()). Nothing else in the app passes a proxy
+    anywhere: downloads, edge-tts and Telegram all keep the
+    direct route, and there is no OS-level route change of
+    any kind.
 
 Why the engine swap (build 191): xray-core v26 hard-refuses to
 build a config whose VLESS node has no TLS/REALITY encryption
@@ -129,8 +124,8 @@ and degrade to plain tcp silently: tcp "http" header
 camouflage and reality spiderX. Node selection
 from a subscription (the owner's purchase is a reseller
 subscription URL with nodes in many countries): a node whose
-remark names Singapore (SG) wins — that is the owner's exit and
-a Gemini/OpenAI-supported country; otherwise the first usable
+remark names Singapore (SG) wins — that is the owner's exit;
+otherwise the first usable
 node is taken and its label is shown on the Admin card so a
 wrong-country pick is never silent. When an SG node exists but
 cannot be used (unsupported format) and a non-SG node wins
@@ -198,7 +193,7 @@ def _env_path():
 
 def _env_get(key):
     """One KEY=value from the app .env, read live (same semantics
-    as the readers in gemini_translate & friends)."""
+    as the other .env readers)."""
     p = _env_path()
     if p.exists():
         for line in p.read_text(encoding="utf-8").splitlines():
@@ -518,8 +513,8 @@ def render_config(node):
 
 # ---------------- selection / input resolution ----------------
 
-# The owner's exit country is Singapore (Gemini + OpenAI both
-# support it), and a reseller subscription mixes nodes from
+# The owner's exit country is Singapore, and a reseller
+# subscription mixes nodes from
 # many countries — so selection prefers a node whose remark
 # says SG / Singapore over plain list order.
 _SG_RE = re.compile(r"singapore|(?<![a-z])sg(?![a-z])", re.IGNORECASE)
@@ -1053,11 +1048,10 @@ def proxy_url():
 
 
 def requests_proxies():
-    """The `proxies` argument for requests calls in the Gemini /
-    OpenAI clients (and, since build 263, the Groq transcription
-    client, which reads this helper directly because its
-    routing must also express a forced direct retry): the
-    tunnel dict while verified, else None —
+    """The `proxies` argument for requests calls in the Groq
+    transcription client (build 263 — it reads this helper
+    directly because its routing must also express a forced
+    direct retry): the tunnel dict while verified, else None —
     and proxies=None is byte-for-byte requests' default
     behaviour, so an unused tunnel changes NOTHING anywhere."""
     url = proxy_url()
@@ -1067,14 +1061,13 @@ def requests_proxies():
 
 
 def request_kwargs(**kwargs):
-    """The full kwargs for a requests call in the Gemini / OpenAI
-    clients (build 196): the caller's own arguments (timeout,
+    """The full kwargs for a requests call through the tunnel
+    (build 196): the caller's own arguments (timeout,
     headers, json, ...) plus the tunnel `proxies`. This is the
-    ONE place the `proxies` key is set for those clients — every
-    call site (ListModels, the probe's test generateContent,
-    real-job translate, OpenAI) builds its kwargs here, so no
-    site can forget the tunnel or drift from the others. Tunnel
-    down -> proxies=None, byte-for-byte requests' default."""
+    ONE place the `proxies` key is set — every call site
+    builds its kwargs here, so no site can forget the tunnel
+    or drift from the others. Tunnel down -> proxies=None,
+    byte-for-byte requests' default."""
     kwargs["proxies"] = requests_proxies()
     return kwargs
 

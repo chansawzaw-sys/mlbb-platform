@@ -120,7 +120,7 @@ def style_library():
     variants of the two my-MM voices — the descriptions say so
     honestly."""
     # Build 229: each style also carries picker role tags
-    # (the shared role vocabulary in pipeline.gemini_tts).
+    # (the shared role vocabulary used by the voice picker).
     return [{"key": s["key"], "label": s["label"],
              "name": s.get("name", ""), "tag": s.get("tag", ""),
              "desc": s.get("desc", ""),
@@ -289,8 +289,8 @@ def _run_capped(fn, cap_s):
     """Run fn() in a worker thread under a hard ceiling; True only
     if it finished without raising inside the cap. A timed-out
     attempt is abandoned (the thread is a daemon to the pool's
-    shutdown(wait=False) — the same pattern translate_segments
-    uses for its hung-provider guard) and counts as a failure."""
+    shutdown(wait=False) — the same hung-provider guard
+    pattern) and counts as a failure."""
     ex = ThreadPoolExecutor(max_workers=1)
     try:
         ex.submit(fn).result(timeout=max(1.0, cap_s))

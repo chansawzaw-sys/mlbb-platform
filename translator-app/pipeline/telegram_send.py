@@ -35,15 +35,13 @@ _LOCK = threading.Lock()
 _ME_CACHE = {}
 _POLLER_STARTED = False
 
-WELCOME = ("မင်္ဂလာပါ 🙏 LegendDub မှ ကြိုဆိုပါတယ် — "
-           "မှတ်ပုံတင် ပြီးပါပြီ ✅\n"
-           "🎬 ဘာသာပြန် လိုတဲ့ video link (YouTube / TikTok) ကို "
-           "ဒီမှာ ပို့ပေးပါ — ပြီးတာနဲ့ ဗီဒီယို ကို ဒီ chat ထဲမှာပဲ "
-           "ပြန်ပို့ ပေးပါမယ်\n"
+WELCOME = ("မင်္ဂလာပါ 🙏 LegendDub bot ပါ —\n"
+           "ဒီ bot က အခု video လက်မခံတော့ပါ။ video ထုတ်ချင်ရင် web app ကနေ ထုတ်ပေးပါ 👇\n"
            "🔗 App: https://85-155-149-58.sslip.io\n"
            "📲 အဲဒီ link ကို browser မှာ ဖွင့်ပြီး menu (⋮) → "
            "«Add to Home screen» နှိပ်ရင် app အဖြစ် ထည့်ထားနိုင်ပါတယ်\n"
-           "အောက်က Menu ခလုတ်တွေ နဲ့လည်း သုံးနိုင်ပါတယ် 👇")
+           "ပြီးသွားတဲ့ video တွေ ဒီ chat ကို ပို့ပေးပါမယ်။\n"
+           "👤 Username ချိတ်ထားရင် ပိုအဆင်ပြေပါတယ် 👇")
 
 # Diagnostics for the settings card: when the poller last completed
 # a poll and what it last choked on (if anything).
@@ -397,7 +395,7 @@ def _poll_once_inner():
         try:
             _call(tok, "sendMessage", chat_id=cid, text=WELCOME)
         except Exception:
-            pass  # registration stands even if the greeting fails
+            pass  # the greeting is best-effort
     if MESSAGE_HANDLER:
         for u in fresh:
             msg = u.get("message")

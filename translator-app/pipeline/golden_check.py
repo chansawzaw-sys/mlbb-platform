@@ -2,22 +2,22 @@
 
 A FIXED set of short reference clips (golden/golden_set.json) whose
 known-good pipeline outputs are stored as baselines
-(golden/baselines/<id>.json). Re-running transcribe -> translate
-(plus one TTS sample) on the same clips and comparing against the
-baselines turns "quality" from a feeling into a measurement: when
-a free translation engine is silently swapped or degraded by its
-provider, a TTS model changes, or a prompt edit regresses output,
-the deltas show up here BEFORE a customer hits them.
+(golden/baselines/<id>.json). Re-running transcribe (plus one TTS
+sample, spoken from the stored reference Myanmar text) on the
+same clips and comparing against the baselines turns "quality"
+from a feeling into a measurement: when transcription degrades,
+a TTS model changes, or a pipeline edit regresses output, the
+deltas show up here BEFORE they reach a real job. Translation
+itself is manual since build 297 (no server translation any
+more), so there is no translation engine left to regress — the
+reference Myanmar text lives in the baselines and is carried
+forward across captures, purely as the TTS sample's script.
 
 Checks per clip (all objective, no LLM judge):
-  - untranslated-segment ratio, via translate_segments'
-    translation_stats (the same _seg_untranslated metric behind
-    run_phase1's majority gate — a run that would trip that gate
-    in production FAILs here);
-  - segment-count and text-length drift (source + Myanmar);
-  - the engine/model that actually served translation (the
-    dominant per-segment `provider` label) — a change is a WARN
-    naming old -> new, never silent;
+  - segment-count and source text-length drift (transcription);
+  - untranslated-segment ratio of the reference Myanmar text,
+    when one is stored (a sanity check on the reference text
+    itself, not on a live engine);
   - for the TTS clip: synthesis success, per-segment providers,
     and total spoken-duration drift.
 
@@ -36,19 +36,12 @@ POST /api/admin/golden-check/capture, admin-only like the
 api-stats board. CLI: `python -m pipeline.golden_check` runs a
 check, `--capture` (re)writes the baselines from CURRENT code.
 
-Build 276: translation runs through WHATEVER the Admin
-translate-model choice booted with (this module never named
-an engine — _run_pipeline calls translate_segments, whose
-OpenAI-only walk follows the choice), so the same samples
-can be run against GPT-6 Luna and compared with the
-gpt-4o-mini baseline. Every run/capture is stamped with the
-model that headed the walk (report["translate_model"], each
-baseline's "translate_model", and the formatted header) so
-a Luna run is never mistaken for a 4o-mini run.
-Baselines are environment-specific: the engines that serve a
-local run (free chain) differ from the server's (Gemini /
-OpenRouter lead), so after deploying, re-capture once on the
-server so its baselines reflect production engines.
+Build 297: translation is manual — every run/capture is
+stamped "manual" (report["translate_model"], each baseline's
+"translate_model", and the formatted header). Baselines are
+environment-specific: transcription engines differ between a
+local run and the server, so after deploying, re-capture once
+on the server so its baselines reflect production.
 """
 import base64
 import json
@@ -95,24 +88,10 @@ def load_config():
 
 
 def _translate_model_label():
-    """Build 276: the model heading the translation walk
-    for THIS process (the Admin translate-model choice) —
-    stamped on every run/capture so a Golden Sample result
-    says which model produced it. Build 279: under the
-    "gemini" choice the walk runs on Gemini, so the label
-    names the engine and its head model —
-    "gemini:<model>"; the OpenAI choices keep their
-    build-276 label (the walk's head model)."""
-    try:
-        from . import openai_translate
-        if openai_translate.model_choice() == "gemini":
-            from . import gemini_translate
-            models = gemini_translate._models()
-            return "gemini:" + (models[0] if models
-                                else "gemini")
-        return openai_translate.translate_models()[0]
-    except Exception:
-        return None
+    """Build 297: translation is manual — there is no engine
+    left to name. The label stays in the report/baseline
+    shape so old readers keep parsing it."""
+    return "manual"
 
 
 def materialize_clips():
@@ -139,36 +118,72 @@ def _clip_path(clip):
     return p
 
 
+def _translation_stats(out):
+    """Build 297: the untranslated counter, local to this
+    module now that the translation chain is gone. A
+    segment counts as untranslated when its Myanmar text is
+    empty or echoes the source (and the source is not already
+    Myanmar). The old loop/provider machinery left with the
+    translation chain; the reference Myanmar text this runs
+    on is real admin text, so the count is a sanity check on
+    that text, not on a live engine."""
+    total = sum(1 for s in out if (s.get("text") or "").strip())
+    un = 0
+    for s in out:
+        src_t = (s.get("text") or "").strip()
+        my = (s.get("text_my") or "").strip()
+        if not src_t:
+            continue
+        if any("\u1000" <= ch <= "\u109f" for ch in src_t):
+            continue  # source already Myanmar: identical is fine
+        if not my or my == src_t:
+            un += 1
+    return {"total": total, "untranslated": un}
+
+
 def _metrics(segs_en, segs_my, tts_info=None):
-    from .translate_segments import translation_stats
-    stats = translation_stats(segs_my or [])
-    provs = Counter((s.get("provider") or "?") for s in (segs_my or [])
-                    if (s.get("text") or "").strip())
+    """Translation-derived fields (my_chars, untranslated,
+    providers) are present only when reference Myanmar text
+    exists; a first capture with no stored text reports
+    transcription metrics only."""
     m = {
         "seg_count": len(segs_en or []),
         "src_chars": sum(len((s.get("text") or "").strip())
                          for s in (segs_en or [])),
-        "my_chars": sum(len((s.get("text_my") or "").strip())
-                        for s in (segs_my or [])),
-        "total": stats["total"],
-        "untranslated": stats["untranslated"],
-        "untranslated_ratio": round(
-            stats["untranslated"] / stats["total"], 3)
-        if stats["total"] else 0.0,
-        "providers": dict(provs),
-        "dominant_provider": provs.most_common(1)[0][0] if provs else None,
     }
+    if segs_my:
+        stats = _translation_stats(segs_my)
+        provs = Counter((s.get("provider") or "?") for s in segs_my
+                        if (s.get("text") or "").strip())
+        m.update({
+            "my_chars": sum(len((s.get("text_my") or "").strip())
+                            for s in segs_my),
+            "total": stats["total"],
+            "untranslated": stats["untranslated"],
+            "untranslated_ratio": round(
+                stats["untranslated"] / stats["total"], 3)
+            if stats["total"] else 0.0,
+            "providers": dict(provs),
+            "dominant_provider": (provs.most_common(1)[0][0]
+                                  if provs else None),
+        })
     if tts_info is not None:
         m["tts"] = tts_info
     return m
 
 
-def _run_pipeline(clip, workdir):
+def _run_pipeline(clip, workdir, baseline_my=None):
     """Run the REAL pipeline stages on one golden clip in a
     scratch workdir and return (metrics, segs_en, segs_my).
-    Raises on stage failure — the caller records it as a FAIL,
-    exactly like a production job failing loudly."""
-    from . import transcribe, translate_segments, tts
+    Build 297: transcribe, then — when reference Myanmar text
+    is supplied (the baseline's stored segments_my) — the TTS
+    sample, spoken from that text. With no reference text
+    there is no TTS sample and no translation metrics; the
+    run still regresses transcription. Raises on stage
+    failure — the caller records it as a FAIL, exactly like
+    a production job failing loudly."""
+    from . import transcribe, tts
+    from .common import save_segments
     workdir = Path(workdir)
     if workdir.exists():
         shutil.rmtree(workdir, ignore_errors=True)
@@ -178,10 +193,10 @@ def _run_pipeline(clip, workdir):
     transcribe.transcribe(src, workdir, use_captions=True)
     segs_en = json.loads((workdir / "segments_en.json")
                          .read_text(encoding="utf-8"))
-    segs_my = translate_segments.translate_segments(workdir,
-                                                    style="subs")
+    segs_my = baseline_my
     tts_info = None
-    if clip.get("tts"):
+    if segs_my and clip.get("tts"):
+        save_segments(segs_my, workdir / "segments_my.json")
         out = tts.synthesize(workdir, voice=TTS_VOICE)
         spoken = [s for s in out if s.get("tts_file")]
         tts_info = {
@@ -208,8 +223,20 @@ def capture_baselines(log=print):
     done = []
     for clip in cfg["clips"]:
         log(f"capture {clip['id']} …")
+        # Build 297: the stored reference Myanmar text is
+        # carried forward — it is the TTS sample's script,
+        # and a fresh capture has no live translation to
+        # re-derive it from.
+        _old = BASELINES_DIR / (clip["id"] + ".json")
+        _old_my = None
+        try:
+            _old_my = json.loads(
+                _old.read_text(encoding="utf-8")).get("segments_my")
+        except Exception:
+            _old_my = None
         metrics, segs_en, segs_my = _run_pipeline(
-            clip, WORK_DIR / ("cap-" + clip["id"]))
+            clip, WORK_DIR / ("cap-" + clip["id"]),
+            baseline_my=_old_my)
         base = {
             "id": clip["id"], "genre": clip["genre"],
             "lang": clip["lang"], "file": clip["file"],
@@ -223,9 +250,10 @@ def capture_baselines(log=print):
                        encoding="utf-8")
         tmp.replace(BASELINES_DIR / (clip["id"] + ".json"))
         done.append(clip["id"])
-        log(f"capture {clip['id']}: {metrics['seg_count']} segs, "
-            f"untranslated {metrics['untranslated']}/{metrics['total']}, "
-            f"via {metrics['dominant_provider']}")
+        log(f"capture {clip['id']}: {metrics['seg_count']} segs"
+            + (f", untranslated {metrics['untranslated']}/"
+               f"{metrics['total']}"
+               if "untranslated" in metrics else ""))
     return done
 
 
@@ -243,43 +271,46 @@ def compare(base_metrics, now_metrics):
     """Objective baseline comparison. Returns (verdict, checks)."""
     checks = []
     b, n = base_metrics, now_metrics
-    # Untranslated ratio — the headline quality signal. FAIL when
-    # the production majority gate (run_phase1) would trip, or
-    # half the clip stayed untranslated; WARN on a material rise.
-    total, un = n["total"], n["untranslated"]
-    if total >= 4 and un * 2 > total:
-        checks.append({"name": "untranslated", "verdict": "FAIL",
-                       "detail": f"{un}/{total} untranslated — the "
-                                 "production majority gate would fail "
-                                 "this job"})
-    elif n["untranslated_ratio"] > UNTRANSLATED_WARN_ABS or \
-            n["untranslated_ratio"] - b["untranslated_ratio"] \
-            > UNTRANSLATED_WARN_RISE:
-        checks.append({"name": "untranslated", "verdict": "WARN",
-                       "detail": f"ratio {b['untranslated_ratio']} -> "
-                                 f"{n['untranslated_ratio']} "
-                                 f"({un}/{total})"})
-    else:
-        checks.append({"name": "untranslated", "verdict": "PASS",
-                       "detail": f"{un}/{total} untranslated "
-                                 f"(baseline {b['untranslated']}/"
-                                 f"{b['total']})"})
+    # Untranslated ratio of the stored reference Myanmar text —
+    # only when that text exists in this run. FAIL when half the
+    # reference stayed untranslated; WARN on a material rise.
+    if "untranslated" in n and "untranslated" in b:
+        total, un = n["total"], n["untranslated"]
+        if total >= 4 and un * 2 > total:
+            checks.append({"name": "untranslated", "verdict": "FAIL",
+                           "detail": f"{un}/{total} untranslated — "
+                                     "the reference text is not "
+                                     "Myanmar"})
+        elif n["untranslated_ratio"] > UNTRANSLATED_WARN_ABS or \
+                n["untranslated_ratio"] - b["untranslated_ratio"] \
+                > UNTRANSLATED_WARN_RISE:
+            checks.append({"name": "untranslated", "verdict": "WARN",
+                           "detail": f"ratio {b['untranslated_ratio']} -> "
+                                     f"{n['untranslated_ratio']} "
+                                     f"({un}/{total})"})
+        else:
+            checks.append({"name": "untranslated", "verdict": "PASS",
+                           "detail": f"{un}/{total} untranslated "
+                                     f"(baseline {b['untranslated']}/"
+                                     f"{b['total']})"})
     _drift("seg_count", b["seg_count"], n["seg_count"],
            SEG_COUNT_WARN, SEG_COUNT_FAIL, checks)
     _drift("src_chars", b["src_chars"], n["src_chars"],
            SRC_CHARS_WARN, SRC_CHARS_FAIL, checks)
-    _drift("my_chars", b["my_chars"], n["my_chars"],
-           MY_CHARS_WARN, MY_CHARS_FAIL, checks)
-    # Engine/model that served translation — a change is exactly
-    # the silent swap this system exists to surface.
-    if b["dominant_provider"] != n["dominant_provider"]:
-        checks.append({
-            "name": "engine", "verdict": "WARN",
-            "detail": f"dominant provider {b['dominant_provider']} "
-                      f"-> {n['dominant_provider']}"})
-    else:
-        checks.append({"name": "engine", "verdict": "PASS",
-                       "detail": f"served by {n['dominant_provider']}"})
+    if "my_chars" in n and "my_chars" in b:
+        _drift("my_chars", b["my_chars"], n["my_chars"],
+               MY_CHARS_WARN, MY_CHARS_FAIL, checks)
+    # Engine/model that served translation — only when both
+    # sides carry the reference text's provider labels.
+    if "dominant_provider" in n and "dominant_provider" in b:
+        if b["dominant_provider"] != n["dominant_provider"]:
+            checks.append({
+                "name": "engine", "verdict": "WARN",
+                "detail": f"dominant provider {b['dominant_provider']} "
+                          f"-> {n['dominant_provider']}"})
+        else:
+            checks.append({"name": "engine", "verdict": "PASS",
+                           "detail": f"served by {n['dominant_provider']}"})
     # TTS sample (only on the clip that has one).
     if "tts" in b or "tts" in n:
         bt, nt = b.get("tts"), n.get("tts")
@@ -307,8 +338,7 @@ def compare(base_metrics, now_metrics):
 
 def run_check(log=print):
     """Full regression run. Returns the report dict; also writes
-    golden/reports/latest.json + latest.txt (atomic, like
-    api_stats). A clip whose pipeline raises is a FAIL with the
+    golden/reports/latest.json + latest.txt (atomically). A clip whose pipeline raises is a FAIL with the
     error recorded — never a crashed run."""
     cfg = load_config()
     label = _translate_model_label()
@@ -329,7 +359,8 @@ def run_check(log=print):
         base = json.loads(base_path.read_text(encoding="utf-8"))
         try:
             now_metrics, _, _ = _run_pipeline(
-                clip, WORK_DIR / ("chk-" + clip["id"]))
+                clip, WORK_DIR / ("chk-" + clip["id"]),
+                baseline_my=base.get("segments_my"))
         except Exception as e:
             entry.update(verdict="FAIL", checks=[{
                 "name": "pipeline", "verdict": "FAIL",

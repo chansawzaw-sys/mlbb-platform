@@ -32,17 +32,10 @@ ensure_system_ca()
 
 from pipeline import accounts
 from pipeline import download as dl_mod
-from pipeline import elevenlabs_tts
 from pipeline import envfile
-from pipeline import gemini_pool
-from pipeline import gemini_tts
 from pipeline import fx as fx_mod
-from pipeline import commentary as commentary_mod
 from pipeline import pasteback as pb_mod
 from pipeline import srtdub as sd_mod
-from pipeline import recap as recap_mod
-from pipeline import story as story_mod
-from pipeline import story_render
 from pipeline import run_job, tts
 from pipeline.common import (encode_threads, job_context, probe_duration,
                              run as sh, set_active_jobs_provider,
@@ -75,7 +68,7 @@ app = Flask(__name__, static_folder=None)
 # and other navy-surface controls with dark text on navy;
 # corrective rules inside the same skin block restore light
 # text on dark surfaces (dark text only on gold now).
-BUILD_TAG = "build 296"
+BUILD_TAG = "build 297"
 JOBS = {}  # id -> dict (also persisted to jobs/<id>/job.json)
 
 STEP_LABELS = {
@@ -91,14 +84,9 @@ STEP_LABELS = {
     # download, no transcribe, no translate); the step is done
     # before the job is even queued.
     "srtdub": "SRT မှ မြန်မာ စာသားယူ",
-    "script": "Recap စာသား ရေးရန်",
-    "render": "Cartoon ဗီဒီယို ဖန်တီး",
     "tts": "မြန်မာ အသံထုတ်",
     "retime": "အချိန်ကိုက် ညှိ (လိုရင် ဖရိမ်ရပ်)",
     "finalize": "စာတန်းထိုး (ရုပ်ရှင်ပုံစံ) + Logo/Blur + ဗီဒီယို ပေါင်းစပ်",
-    # Build 234: the download-only product's second step — the
-    # downloaded file is measured, quoted and made ready.
-    "save": "ဖိုင် အဆင်သင့် လုပ်ရန်",
 }
 
 # Build 294: the Admin-only paste-back mode's steps — the API
@@ -238,8 +226,8 @@ def _install_shutdown_hook():
 def _shutdown_stop(job):
     """A worker's clean stop on shutdown: settle the active-time
     span, persist the job exactly as it stands (status stays
-    "running", nothing failed, nothing charged) and return —
-    startup recovery resumes it after the restart."""
+    "running", nothing failed) and return — startup recovery
+    resumes it after the restart."""
     try:
         _timing_close(job)
     except Exception:
@@ -255,13 +243,13 @@ def _shutdown_stop(job):
 # The owner wants to SEE which pipeline stage eats the time
 # before deciding on any hardware purchase. Raw marks have
 # lived in job["phase_s"] since build 171 (run_job measures
-# download / transcribe / translate / tts / retime / finalize
+# download / transcribe / tts / retime / finalize
 # and the dispatcher stamps the queue wait); build 213 folds
 # them into one canonical job["timings"] dict — per-stage
 # seconds, queue_s, and an accumulated active-processing
 # total_s — shown on the job's own progress/done views and
 # averaged for the owner in the Admin panel. Presentation
-# only: nothing here feeds a charge, a gate or a decision
+# only: nothing here feeds a gate or a decision
 # inside a worker.
 
 _TIMING_STAGES = ("download", "transcribe", "translate",
@@ -335,8 +323,8 @@ def _timing_start(job):
 
 def _timing_close(job):
     """Close the active span into timings["total_s"],
-    ACCUMULATED across a job's workers: a recap job's human
-    review park between phase 1 and the render is not machine
+    ACCUMULATED across a job's workers: a job's human
+    review park between phase 1 and phase 2 is not machine
     time and must not inflate the hardware-decision number."""
     t0 = job.pop("_run_t0", None)
     if t0 is None:
@@ -382,9 +370,8 @@ def _progress_fn(job):
             starts.pop(step, None)
         elif state == "running":
             # Build 213: a step announced directly through
-            # progress() — the recap "script" step, which has
-            # no run_job marks — is timed here, from its own
-            # running/done pair.
+            # progress() — which has no run_job marks — is
+            # timed here, from its own running/done pair.
             starts[step] = time.monotonic()
         elif state == "done" and step in starts:
             secs = round(time.monotonic() - starts.pop(step), 1)
@@ -421,14 +408,14 @@ def _heartbeat(job):
 # job-related remains. Accounts, the credits ledger, top-ups and
 # settings are not job data and are never touched here. Queued /
 # running jobs and parked review states (waiting_review /
-# waiting_script) are not finished states and are never reaped.
+# waiting_translation) are not finished states and are never reaped.
 #
 # Build 275 (owner-approved hidden-problem batch): the rule
 # SPLITS in two. The MEDIA still goes at 24 h (source,
 # intermediates, outputs, segment/script files, previews —
 # everything heavy), but the RECORD (job.json: id, owner, mode,
-# status, timings, charge) is kept for 30 days, so the job
-# history and the money trail outlive the files; at 30 days
+# status, timings) is kept for 30 days, so the job
+# history outlives the files; at 30 days
 # _cleanup_job purges the record in full, exactly as the old
 # single rule did at 24 h. The credits ledger lives in
 # users.db, not in job data, and is never pruned by any of
@@ -491,133 +478,24 @@ def _schedule_cleanup(job):
     _arm_retention(job)
 
 
-# ---------- Telegram round-trip: bot-submitted jobs ----------
+# ---------- Job queue (build 180) ----------
 
-_TG_PENDING = []  # job ids created from Telegram, waiting for a free slot
 _JOB_QUEUE = []   # (jid, kind) FIFO for the dispatcher; kind "main" or "rerun"
 MAX_CONCURRENT_JOBS = 4  # build 180: four heavy jobs at once (YTA 3, 4 cores)
-_TG_FLOW = {}     # chat_id -> bot choice flow state (blur spot, mode)
-
-# ---------- build 246: bot conversation state survives restarts ----
-# _TG_FLOW used to live only in memory: every deploy restart wiped
-# a mid-conversation flow (blur choice, top-up amount step, …) and
-# the user had to start over. The dict is now mirrored to
-# .tg_flows.json under the app root (beside the recipients store)
-# whenever it changes, and reloaded at startup. The existing
-# 30-minute expiry (from each flow's "ts") is enforced on load as
-# well as on use; a flow whose referenced source/preview files
-# are gone is dropped silently at load. The one non-JSON value in
-# a flow — the blurpick "pick" SET of piece indexes — is stored
-# as a list and restored as a set via the "_set_keys" marker.
-_TG_FLOW_TTL = 30 * 60
-_TG_FLOW_SAVE_STATE = {"snapshot": None}
 
 
-def _tg_flow_path():
-    return ROOT / ".tg_flows.json"
 
 
-def _tg_flow_serialized():
-    out = {}
-    for cid, flow in _TG_FLOW.items():
-        try:
-            f = dict(flow)
-        except Exception:
-            continue
-        set_keys = []
-        for k, v in list(f.items()):
-            if isinstance(v, (set, frozenset)):
-                f[k] = sorted(v)
-                set_keys.append(k)
-        if set_keys:
-            f["_set_keys"] = set_keys
-        out[str(cid)] = f
-    return out
 
 
-def _tg_flow_save():
-    """Persist _TG_FLOW atomically; never raises."""
-    try:
-        data = _tg_flow_serialized()
-        snap = json.dumps(data, ensure_ascii=False, sort_keys=True)
-        if snap == _TG_FLOW_SAVE_STATE["snapshot"]:
-            return
-        p = _tg_flow_path()
-        tmp = p.with_name(p.name + ".tmp")
-        tmp.write_text(snap, encoding="utf-8")
-        os.replace(tmp, p)
-        _TG_FLOW_SAVE_STATE["snapshot"] = snap
-    except Exception:
-        pass
 
 
-def _tg_flow_load():
-    """Reload flows saved before a restart. Drops — silently —
-    flows past the 30-minute expiry and flows whose referenced
-    source files no longer exist."""
-    try:
-        data = json.loads(_tg_flow_path().read_text(encoding="utf-8"))
-    except Exception:
-        return
-    if not isinstance(data, dict):
-        return
-    now = time.time()
-    for cid, f in data.items():
-        try:
-            if not isinstance(f, dict):
-                continue
-            if now - float(f.get("ts") or 0) > _TG_FLOW_TTL:
-                continue  # expired while the server was down
-            gone = False
-            for key in ("src", "logo_file"):
-                v = f.get(key)
-                if v and not Path(str(v)).exists():
-                    gone = True
-                    break
-            if gone:
-                continue
-            for k in f.pop("_set_keys", []) or []:
-                if isinstance(f.get(k), list):
-                    f[k] = set(f[k])
-            _TG_FLOW[int(cid)] = f
-        except Exception:
-            continue
-    _TG_FLOW_SAVE_STATE["snapshot"] = None
-    _tg_flow_save()  # persist the pruned set
 
 
-def _tg_flow_saver():
-    """Catch-all persistence for the many in-place flow edits:
-    every few seconds, save when the serialized form changed.
-    Explicit _tg_flow_save() calls at flow transitions shrink
-    the window further."""
-    while True:
-        time.sleep(5)
-        _tg_flow_save()
-
-_TG_DAILY_CAP = int(os.environ.get("VT_TG_DAILY_CAP", "30"))
-_TG_DAILY_FILE = ROOT / ".tg_daily.json"
 
 
-def _tg_daily_count(chat_id, add=False):
-    """Per-chat bot jobs per day (protects the shared quotas)."""
-    today = time.strftime("%Y-%m-%d")
-    try:
-        store = json.loads(_TG_DAILY_FILE.read_text(encoding="utf-8"))
-    except Exception:
-        store = {}
-    entry = store.get(str(chat_id)) or [today, 0]
-    if entry[0] != today:
-        entry = [today, 0]
-    if add:
-        entry[1] += 1
-        store[str(chat_id)] = entry
-        try:
-            _TG_DAILY_FILE.write_text(json.dumps(store),
-                                       encoding="utf-8")
-        except Exception:
-            pass
-    return entry[1]
+
+
 
 
 def _backup_loop():
@@ -1018,9 +896,9 @@ def _web_tg_autosend(job):
     * The target is ONLY the account's own linked chat (the
       build-159 rule); no linked chat → nothing happens and the
       web download stands as today.
-    * Fires after the done flip and the charge, fire-and-forget:
+    * Fires after the done flip, fire-and-forget:
       a failed send is recorded on the job (job["auto_tg"]) and
-      can never fail or re-charge the job; the manual ✉️ button
+      can never fail the job; the manual ✉️ button
       remains available.
     * Exactly-once: the job["auto_tg"] record is set and saved
       BEFORE the thread fires, so a re-finish (a review re-render
@@ -1033,10 +911,9 @@ def _web_tg_autosend(job):
       never be sent at all, so instead of the core's
       shrink-a-copy fallback the linked chat gets ONE plain
       message: the video is done, it is too big for Telegram,
-      take it from the web app within 24 hours. The bot flow
-      keeps the shrink behaviour (its customers live in the
-      chat); a web customer is already looking at the app.
-      No output.mp4 (edge products) → nothing recorded,
+      take it from the web app within 24 hours. A web user is
+      already looking at the app, so a plain message is
+      enough here. No output.mp4 → nothing recorded,
       nothing sent — the manual button has nothing to send
       for those either."""
     if job.get("tg_chat_id") or job.get("auto_tg"):
@@ -1065,7 +942,7 @@ def _web_tg_autosend(job):
         # instead of a file (or silence). The marker lands
         # BEFORE the thread fires — exactly-once, like the
         # send path below; a failed notice is recorded on the
-        # job and can never touch its status or charge.
+        # job and can never touch its status.
         job["auto_tg"] = {"state": "too_big", "to": chat_id,
                           "at": time.time()}
         _save(job)
@@ -1329,7 +1206,7 @@ def _tg_review_apply_doc(chat_id, job, file_id):
         return
     changed = _apply_bulk_assign(
         job, segs, _bulk_assign(units, len(segs)))
-    kind = "captions2" if job.get("type") == "captions" else "rerun"
+    kind = "rerun"
     _resume_review_job(job, changed, kind)
     tg.send_message(
         chat_id,
@@ -1429,61 +1306,29 @@ def _tg_review_callback(chat_id, data):
 
 
 def _on_tg_message(msg):
-    """A Telegram user sent something to the bot: a video link becomes
-    a job (queued behind whatever is running); anything else gets a
-    one-line hint. Private chats only."""
+    """A Telegram user sent something to the bot. Build 297:
+    the bot no longer takes jobs or top-ups — it only serves
+    the admin: lockout recovery, password-reset codes, the
+    Telegram link-code conversation, and edited review text
+    coming back for a job parked at waiting_review. Private
+    chats only."""
     from pipeline import telegram_send as tg
     chat = msg.get("chat") or {}
     if chat.get("type") != "private":
         return
     chat_id = chat.get("id")
-    # A video FILE is a submission too — it may carry no text at all,
-    # so it must be handled before the text checks below.
-    vid = msg.get("video")
-    if not vid:
-        doc = msg.get("document") or {}
-        if (doc.get("mime_type") or "").startswith("video/"):
-            vid = doc
     text = (msg.get("text") or msg.get("caption") or "").strip()
     if _tg_menu_step(msg, chat_id, text):
         return
-    # Build 244: a document that is neither a video (a
-    # submission, handled below) nor an image (logo/topup
-    # flows, handled in the menu step) may be a parked job's
-    # edited text coming back — but only while a job really
-    # is parked for this chat; otherwise normal handling.
+    # Build 244: a document that is neither a video nor an
+    # image may be a parked job's edited text coming back —
+    # but only while a job really is parked for this chat;
+    # otherwise normal handling.
     _doc = msg.get("document") or {}
     if _doc and not (_doc.get("mime_type") or "").startswith(
             ("video/", "image/")):
         if _tg_review_doc_step(msg, chat_id, _doc):
             return
-    if vid:
-        if not _may_submit(chat_id):
-            _deny_submit(chat_id)
-            return
-        mine = [j for j in JOBS.values()
-                if j.get("tg_chat_id") == chat_id
-                and j.get("status") in ("queued", "running")]
-        if mine:
-            tg.send_message(chat_id, "⏳ ရှင့် အရင် video လုပ်နေဆဲ ဖြစ်ပါတယ် — "
-                                     "ပြီးသွားမှ နောက်တစ်ခု ပို့ပေးပါ 🙏")
-            return
-        if (vid.get("file_size") or 0) > tg.download_cap():
-            cap_mb = tg.download_cap() // 1_000_000
-            tg.send_message(chat_id, f"⚠️ တောင်းပန်ပါတယ် — ဒီ file က {cap_mb}MB ထက် ကြီးနေလို့ bot က လက်ခံလို့ မရပါ။ "
-                                     "video ရဲ့ link ကို ပို့ပေးပါ 🙏")
-            return
-        frm = msg.get("from") or {}
-        _TG_FLOW[chat_id] = {
-            "file_id": vid["file_id"], "step": "prepare",
-            "from": frm.get("username") or frm.get("first_name"),
-            "ts": time.time()}
-        _tg_flow_save()
-        tg.send_message(chat_id, "⏳ file ကို ယူနေပါတယ် — ခဏ စောင့်ပေးပါ။ ဝါးမယ့် နေရာ "
-                                 "ရွေးဖို့ ပုံ ပို့ပေးပါမယ်")
-        threading.Thread(target=_tg_flow_prepare, args=(chat_id,),
-                         daemon=True).start()
-        return
     if text.startswith("/"):
         # /start always earns the welcome (it is also the registration
         # moment) and the persistent menu keyboard; other commands
@@ -1506,44 +1351,13 @@ def _on_tg_message(msg):
         return
     if not text:
         return
-    if not _may_submit(chat_id):
-        # Job submission: the fixed admin always; customers only
-        # once the owner opens the bot AND their chat is linked.
-        _deny_submit(chat_id)
-        return
-    m = re.search(r"https?://\S+", text)
-    if not m:
-        tg.send_message(chat_id,
-                        "🎬 ဘာသာပြန် လိုတဲ့ video ရဲ့ link ကို ပို့ပေးပါ (YouTube / TikTok) 🙏")
-        return
-    mine = [j for j in JOBS.values()
-            if j.get("tg_chat_id") == chat_id
-            and j.get("status") in ("queued", "running")]
-    if mine:
-        tg.send_message(chat_id,
-                        "⏳ ရှင့် အရင် video လုပ်နေဆဲ ဖြစ်ပါတယ် — ပြီးသွားမှ နောက် link ပို့ပေးပါ 🙏")
-        return
-    frm = msg.get("from") or {}
-    _TG_FLOW[chat_id] = {
-        "url": m.group(0), "step": "prepare",
-        "from": frm.get("username") or frm.get("first_name"),
-        "ts": time.time()}
-    _tg_flow_save()
     tg.send_message(chat_id,
-                    "⏳ video ကို ယူနေပါတယ် — ခဏ စောင့်ပေးပါ။ ဝါးမယ့် နေရာ ရွေးဖို့ ပုံ ပို့ပေးပါမယ်")
-    threading.Thread(target=_tg_flow_prepare, args=(chat_id,),
-                     daemon=True).start()
+                    "🙏 ဒီ bot က အခု video လက်မခံတော့ပါ — video ထုတ်ချင်ရင် web app ကနေ ထုတ်ပေးပါ 🙏")
 
 
-_BLUR_PRESETS = {
-    "top": {"x": 0.04, "y": 0.03, "w": 0.92, "h": 0.18},
-    "mid": {"x": 0.04, "y": 0.41, "w": 0.92, "h": 0.18},
-    "bot": {"x": 0.04, "y": 0.79, "w": 0.92, "h": 0.18},
-}
 
-# ---------------- bot account menu: link / balance / top-up --------
-_MENU_ROWS = [["🎬 Video ထုတ်မယ်", "💰 Credit ဖြည့်"],
-              ["💳 လက်ကျန်", "👤 Username ချိတ်"]]
+# ---------------- bot account menu: link --------
+_MENU_ROWS = [["👤 Username ချိတ်"]]
 _LINK_CODES = {}   # code -> (user_id, expires) — web-issued, bot-redeemed
 _LINK_FAILS = {}   # chat_id -> (fail_count, locked_until) — code guessing
 _RESET_CODES = {}  # code -> (user_id, expires) — bot-issued, web-redeemed (build 251)
@@ -1593,72 +1407,13 @@ def _pay_info():
     return ""
 
 
-_PLAN_PREMIUM_LABELS = {
-    "gemini": "✨ Premium အသံ",
-    "commentary_gemini": "🎙️ Commentary (Premium အသံ)",
-    "elevenlabs": "🌟 Premium အသံ",
-    "commentary_elevenlabs": "🎙️ Commentary (Premium+ အသံ)",
-}
 
 
-def _plans_message():
-    """Bot Plans message (build 284): the SAME figures as
-    GET /api/plans, via _plans_data() — PACKAGES + the live
-    rate helpers + the floored minute equivalents — laid out
-    as a Telegram-friendly plain-text list (Telegram cannot
-    render the web plan cards, and a markdown table renders
-    badly there): one block per package, ✓ lines for what
-    the credits buy, the two standing promises (no expiry,
-    charge-on-success only), blocks separated by a divider.
-    Premium-voice rates ride along only while the matching
-    access gate is "all" — inherited from _plans_data()'s
-    rates list, the same rule as the web page, so the bot
-    never quotes a price for a voice the customer cannot
-    pick."""
-    d = _plans_data()
-    lines = ["📦 LegendDub Plans — ဈေးနှုန်းများ",
-             f"📌 1 credit = {d['kyat_per_credit']} ကျပ် · "
-             "ဝယ်ထားတဲ့ credit က သက်တမ်း မကုန်, "
-             "ကြိုက်တဲ့ အချိန် သုံးနိုင်ပါတယ်"]
-    for p in d["packages"]:
-        m = p["minutes"]
-        lines.append("━━━━━━")
-        head = (f"💰 {p['kyat']:,} ကျပ် → "
-                f"{p['credits']:,} credits")
-        if p["bonus"]:
-            head += f" (🎁 bonus +{p['bonus']:,})"
-        lines.append(head)
-        lines.append(f"✓ 🎙️ Dub ≈ {m['dub']:,} မိနစ်")
-        lines.append(f"✓ 💬 စာတန်း ≈ {m['captions']:,} မိနစ်")
-        lines.append(f"✓ 🎙️ Commentary ≈ {m['commentary']:,} မိနစ်")
-        lines.append(f"✓ 📥 Download ≈ {m['download']:,} မိနစ်")
-        lines.append("✓ ♾️ credit သက်တမ်း မကုန်")
-        lines.append("✓ ✅ မအောင်မြင်ရင် credit မဖြတ်")
-    premium = [r for r in d["rates"]
-               if r["key"] in _PLAN_PREMIUM_LABELS]
-    if premium:
-        lines.append("━━━━━━")
-        for r in premium:
-            lines.append(
-                f"{_PLAN_PREMIUM_LABELS[r['key']]}: "
-                f"{r['credits']} credits/မိနစ်")
-    return "\n".join(lines)
 
 
-def _bot_open():
-    """Owner switch: when BOT_OPEN=1 in .env, customers whose
-    Telegram chat is linked to a web account may submit bot jobs
-    (credit pre-checks + the daily cap apply). Read live on every
-    call, so the admin toggle takes effect immediately."""
-    p = ROOT / ".env"
-    if p.exists():
-        for ln in p.read_text(encoding="utf-8").splitlines():
-            if ln.startswith("BOT_OPEN="):
-                return ln.split("=", 1)[1].strip() == "1"
-    return False
 
 
-# ---------- Google sign-in + daily job limit (build 180) ----------
+# ---------- Google sign-in (build 180) ----------
 
 # The owner's fixed Google identity for THIS app (same fixed-owner
 # pattern as the MLBB platform): a Google sign-in presenting this
@@ -1689,119 +1444,18 @@ def _yangon_day(ts):
     return datetime.fromtimestamp(float(ts), _YANGON_TZ).date()
 
 
-def _daily_job_limit():
-    """Admin setting DAILY_JOB_LIMIT: max videos per account per
-    day, 0 = unlimited (the default). Read live like BOT_OPEN."""
-    try:
-        return max(0, int(_env_value("DAILY_JOB_LIMIT") or 0))
-    except (TypeError, ValueError):
-        return 0
-
-
-# Build 231 pricing: 1 credit = 5 kyat. PACKAGES maps a
-# one-time kyat payment to (total credits credited on approval,
-# bonus credits inside that total): the 10,000+ tiers carry a
-# +5%/+10%/+15% bonus over the straight 5-kyat rate. Credits
-# NEVER expire — there is no expiry anywhere in the ledger.
-PACKAGES = {5000: (1000, 0), 10000: (2100, 100),
-            25000: (5500, 500), 50000: (11500, 1500)}
-
-
-def _standard_credits_per_min():
-    """Admin setting STANDARD_CREDITS_PER_MIN: the per-started-
-    minute rate for standard voices (Thiha/Nilar/clones) —
-    build 231's rate card sets it to 40 (= 200 kyat at the
-    5-kyat credit). Read live like DAILY_JOB_LIMIT."""
-    try:
-        return max(1, min(1000, int(
-            _env_value("STANDARD_CREDITS_PER_MIN") or 40)))
-    except (TypeError, ValueError):
-        return 40
-
-
-def _commentary_credits_per_min():
-    """Admin setting COMMENTARY_CREDITS_PER_MIN: the standard
-    per-started-minute rate for Commentary jobs (build 217),
-    default 2 (= 300 kyat/min at the 150-kyat credit — inside
-    the owner's 300-400 kyat/min target band, against Burma
-    Voice's ~1,800). Read live like DAILY_JOB_LIMIT. Premium
-    ElevenLabs voices on a commentary job bill the premium
-    rate + 1 (see _credits_per_min_for)."""
-    try:
-        return max(1, min(1000, int(
-            _env_value("COMMENTARY_CREDITS_PER_MIN") or 80)))
-    except (TypeError, ValueError):
-        return 80
-
-
-def _commentary_gemini_credits_per_min():
-    """Admin setting COMMENTARY_GEMINI_CREDITS_PER_MIN: the
-    per-started-minute rate for Commentary with a Gemini voice
-    — build 231's card sets it to 120 (= 600 kyat). An explicit
-    per-tier rate (build 229's std x Gemini-rate formula cannot
-    express the card in absolute new units)."""
-    try:
-        return max(1, min(1000, int(_env_value(
-            "COMMENTARY_GEMINI_CREDITS_PER_MIN") or 120)))
-    except (TypeError, ValueError):
-        return 120
-
-
-def _commentary_elevenlabs_credits_per_min():
-    """Admin setting COMMENTARY_ELEVENLABS_CREDITS_PER_MIN:
-    the per-started-minute rate for Commentary with an
-    ElevenLabs voice — build 231's card sets it to 160
-    (= 800 kyat). Explicit per-tier rate, like the Gemini
-    tier above."""
-    try:
-        return max(1, min(1000, int(_env_value(
-            "COMMENTARY_ELEVENLABS_CREDITS_PER_MIN") or 160)))
-    except (TypeError, ValueError):
-        return 160
-
-
-def _captions_credits_per_min():
-    """Admin setting CAPTIONS_CREDITS_PER_MIN: the per-started-
-    minute rate for Captions-only jobs (build 219) — a FRACTION,
-    default 0.5, because the product's price is half the dub
-    rate: credits = ceil(started minutes x this rate), minimum
-    1 (1-2 min = 1 credit, 3-4 min = 2). Read live like
-    COMMENTARY_CREDITS_PER_MIN. The quote, the upload balance
-    pre-check and the final charge all go through
-    _credits_for_minutes, so the three always agree exactly."""
-    try:
-        return max(1, min(1000, int(
-            _env_value("CAPTIONS_CREDITS_PER_MIN") or 20)))
-    except (TypeError, ValueError):
-        return 20
-
-
-def _download_credits_per_min():
-    """Admin setting DOWNLOAD_CREDITS_PER_MIN: the per-started-
-    minute rate for the download-only product (build 234),
-    default 10 (= 50 kyat/min at the build-231 rate card —
-    the owner's price, 2026-11-20). Read live like
-    CAPTIONS_CREDITS_PER_MIN. The quote and the charge both
-    go through _credits_for_minutes, so they always agree."""
-    try:
-        return max(1, min(1000, int(
-            _env_value("DOWNLOAD_CREDITS_PER_MIN") or 10)))
-    except (TypeError, ValueError):
-        return 10
 
 
 def _max_video_minutes():
     """Admin setting MAX_VIDEO_MINUTES: the longest video a
     NON-ADMIN account may submit, in started minutes (the
-    house ceil convention, same as billing), default 25
+    house ceil convention), default 25
     (build 247). Build 291: valid range 1–120 — a stored
     value outside it is clamped here, and the Admin save
-    route refuses it outright (old value kept). Read live
-    like DOWNLOAD_CREDITS_PER_MIN, so an admin edit moves
-    enforcement immediately, no restart. Admin accounts
-    are exempt at every enforcement point: the web
-    pre-checks, _accept_upload, the bot submit, and the
-    _quote_for_job backstop."""
+    route refuses it outright (old value kept). Read live,
+    so an admin edit moves enforcement immediately, no
+    restart. Admin accounts are exempt at every enforcement
+    point: the web pre-checks and _accept_upload."""
     try:
         return max(1, min(120, int(
             _env_value("MAX_VIDEO_MINUTES") or 25)))
@@ -1819,78 +1473,21 @@ def _too_long_msg(minutes):
             "လက်ခံပါတယ်")
 
 
-def _referral_reward_credits():
-    """Admin setting REFERRAL_REWARD_CREDITS: the one-time
-    credit reward an inviter earns when a referred account
-    completes its first charged job (build 221), default 2.
-    Read live like CAPTIONS_CREDITS_PER_MIN. 0 switches the
-    payout off (referral links still record who invited whom;
-    the one-time flag is only consumed by an actual payout)."""
-    try:
-        return max(0, min(1000, int(
-            _env_value("REFERRAL_REWARD_CREDITS") or 60)))
-    except (TypeError, ValueError):
-        return 60
 
 
-def _maybe_referral_reward(job):
-    """Build 221: after a job's success charge actually took
-    credits (charged_minutes > 0), a referred account's FIRST
-    such job pays its inviter the referral reward — exactly
-    once (accounts.pay_referral_reward flips a persisted flag
-    atomically, so re-renders/restarts can't double-pay).
-    Called from both charge points (_charge_for_job for every
-    video product, _tts_charge for the studio). Failed and
-    cancelled jobs never reach a charge; admin/anonymous jobs
-    charge 0 — neither triggers anything. Best-effort: a
-    referral hiccup must never break a finished job."""
-    try:
-        uid = job.get("user_id")
-        if not uid or not (job.get("charged_minutes") or 0):
-            return
-        amount = _referral_reward_credits()
-        if amount > 0:
-            accounts.pay_referral_reward(uid, amount)
-    except Exception:
-        pass
 
 
-def _account_daily_count(user_id):
-    """Videos this account STARTED today (Asia/Yangon), web and
-    Telegram combined — both channels stamp the same user_id on
-    their jobs. Failed/cancelled jobs don't count: the customer
-    never got a video from them."""
-    today = _yangon_day(time.time())
-    return sum(1 for j in _all_jobs()
-               if j.get("user_id") == user_id
-               and j.get("status") in ("queued", "running",
-                                       "waiting_review", "done")
-               and j.get("created_at")
-               and _yangon_day(j["created_at"]) == today)
 
 
-def _daily_limit_message(user):
-    """None when this account may start another video today, else
-    the polite Burmese refusal naming the limit. Admins exempt."""
-    if not user or user.get("role") == "admin":
-        return None
-    limit = _daily_job_limit()
-    if limit <= 0:
-        return None
-    if _account_daily_count(user["id"]) >= limit:
-        return (f"🚫 တောင်းပန်ပါတယ် — တစ်ရက် အများဆုံး video {limit} ပုဒ် "
-                "ပဲ ထုတ်လို့ရပါတယ်၊ ဒီနေ့ အတွက် ပြည့်သွားပါပြီ။ "
-                "မနက်ဖြန် ပြန် ကြိုးစားပေးပါ 🙏")
-    return None
 
 
 def _setup_gate_message(user):
     """Build 187: None when this account may start jobs, else the
     polite Burmese refusal. A Google-born account must finish the
     one-time username+password setup first. The check lives at JOB
-    START — web create and the bot flow's final step both call it,
-    next to the daily-limit check — so every submission route
-    inherits it and a refusal always lands before any charge.
+    START — every web create route calls it — so every submission
+    route inherits it and a refusal always lands before any work
+    starts.
     Admins are never gated (ensure_admin also clears the flag at
     promotion, so the owner cannot be locked out either way)."""
     if not user or user.get("role") == "admin":
@@ -1903,20 +1500,8 @@ def _setup_gate_message(user):
     return None
 
 
-def _may_submit(chat_id):
-    from pipeline import telegram_send as tg
-    if tg.is_admin(chat_id):
-        return True
-    return _bot_open() and bool(accounts.user_for_tg(chat_id))
 
 
-def _deny_submit(chat_id):
-    from pipeline import telegram_send as tg
-    if _bot_open():
-        tg.send_message(chat_id, "🙏 video ထုတ်ဖို့ အရင် 👤 Username ချိတ်ပေးပါ (အောက်က Menu ထဲက «👤 Username ချိတ်» ကို နှိပ်ပါ)"
-                        + _LINK_HINT)
-    else:
-        tg.send_message(chat_id, "🔒 တောင်းပန်ပါတယ် — အခုတော့ ဆိုင် မဖွင့်သေးပါ။ ဖွင့်တဲ့ အခါ အသိပေးပါမယ် 🙏")
 
 
 # ------------------------------------------------------------------
@@ -1991,11 +1576,18 @@ def _recovery_allowed(chat_id):
     return bool(acct and acct.get("role") == "admin")
 
 
+_TG_LINK = {}  # chat_id -> {"step": "link", "ts": ...} — the
+# Telegram link-code conversation's own tiny state (build 297:
+# the bot's job/topup choice-flow state is gone with those
+# flows, so the link step keeps its own dict, in memory only).
+
+
 def _tg_menu_step(msg, chat_id, text):
-    """Bot account menu + the link / top-up conversations. Returns
-    True when the message was consumed by one of them. These are
-    ACCOUNT functions (open to anyone who linked an account); job
-    submission stays behind the admin lock in the caller."""
+    """Bot account menu + the link conversation (build 297:
+    lockout recovery, password reset and Telegram linking
+    only — job submission, balance and top-up are gone).
+    Returns True when the message was consumed by one of
+    them."""
     from pipeline import telegram_send as tg
     if _is_recovery_text(text) and _recovery_allowed(chat_id):
         # Lockout recovery (build 158): ONLY the owner's fixed
@@ -2053,77 +1645,10 @@ def _tg_menu_step(msg, chat_id, text):
             buttons=[[(u["username"], f"pr:{u['id']}")]
                      for u in candidates])
         return True
-    flow = _TG_FLOW.get(chat_id)
-    acct = accounts.user_for_tg(chat_id)
-    photos = msg.get("photo")
-    if flow and flow.get("step") == "logo_img":
-        file_id, ext = None, ".jpg"
-        if photos:
-            file_id = photos[-1]["file_id"]
-        else:
-            doc = msg.get("document") or {}
-            if (doc.get("mime_type") or "").startswith("image/"):
-                file_id = doc.get("file_id")
-                e = Path(doc.get("file_name") or "").suffix.lower()
-                if e in (".png", ".jpg", ".jpeg", ".webp"):
-                    ext = e
-        if file_id:
-            dest = UPLOADS_DIR / f"{uuid.uuid4().hex[:12]}{ext}"
-            try:
-                tg.download_file(file_id, dest)
-            except Exception:
-                tg.send_message(chat_id, "⚠️ တောင်းပန်ပါတယ် — ပုံ ယူလို့ မရပါ။ "
-                                         "နောက်တစ်ခါ ပြန်ပို့ပေးပါ 🙏")
-                return True
-            flow["logo_file"] = str(dest)
-            flow["step"] = "logo_pos"
-            tg.send_message(chat_id, "Logo ကို ဘယ်နေရာ ထားမလဲ",
-                            buttons=[[("↖ အပေါ်-ဘယ်", "g:tl"),
-                                      ("↗ အပေါ်-ညာ", "g:tr")],
-                                     [("↙ အောက်-ဘယ်", "g:bl"),
-                                      ("↘ အောက်-ညာ", "g:br")]])
-            return True
-    if photos and flow and flow.get("step") == "topup_proof" and acct:
-        amount = flow.get("amount") or 0
-        tid = accounts.create_topup(
-            acct["id"], amount, None,
-            package_kyat=flow.get("package"))
-        tdir = ROOT / "topups"
-        tdir.mkdir(exist_ok=True)
-        proof = tdir / f"{tid}.jpg"
-        ok_file = False
-        try:
-            tg.download_file(photos[-1]["file_id"], proof)
-            accounts.set_topup_proof(tid, proof.name)
-            ok_file = True
-        except Exception:
-            pass
-        _TG_FLOW.pop(chat_id, None)
-        cap = (f"💰 Credit ဖြည့် တောင်းဆိုချက် #{tid}\n"
-               f"👤 {acct['username']} · {amount} credits")
-        if flow.get("package") and \
-                flow["package"] in PACKAGES:
-            cap += (f"\n📦 Package {flow['package']:,} ကျပ် "
-                    f"(bonus +"
-                    f"{PACKAGES[flow['package']][1]:,})")
-        buttons = [[("✅ Approve", f"t:{tid}:ok"),
-                    ("❌ ငြင်း", f"t:{tid}:no")]]
-        try:
-            if ok_file:
-                tg.send_photo(tg.FIXED_ADMIN_CHAT_ID, proof,
-                              caption=cap, buttons=buttons)
-            else:
-                tg.send_message(tg.FIXED_ADMIN_CHAT_ID,
-                                cap + "\n(ပုံ ယူမရ)", buttons=buttons)
-        except Exception:
-            pass
-        tg.send_message(chat_id, "✅ တောင်းဆိုချက် ပို့ပြီးပါပြီ — "
-                                 "စစ်ဆေးပြီးတာနဲ့ credit ဝင်လာပါမယ်။ ကျေးဇူးတင်ပါတယ် 🙏")
-        return True
+    flow = _TG_LINK.get(chat_id)
     if not text:
         return False
-    is_menu = text in ("🎬 Video ထုတ်မယ်", "💰 Credit ဖြည့်",
-                       "💳 လက်ကျန်", "👤 Username ချိတ်")
+    is_menu = text == "👤 Username ချိတ်"
     if flow and flow.get("step") == "link" and not is_menu:
         fails = _LINK_FAILS.get(chat_id)
         if fails and fails[1] > time.time():
@@ -2131,7 +1656,7 @@ def _tg_menu_step(msg, chat_id, text):
                                      "၃၀ မိနစ် စောင့်ပြီးမှ ပြန် ကြိုးစားပေးပါ 🙏")
             return True
         entry = _LINK_CODES.pop(text.strip(), None)
-        _TG_FLOW.pop(chat_id, None)
+        _TG_LINK.pop(chat_id, None)
         if not (entry and entry[1] > time.time()):
             count = (fails[0] + 1) if fails else 1
             until = time.time() + 1800 if count >= 5 else 0
@@ -2146,651 +1671,45 @@ def _tg_menu_step(msg, chat_id, text):
                 return True
             user = accounts.get_user(entry[0])
             tg.send_message(
-                chat_id, f"✅ ချိတ်ဆက် ပြီးပါပြီ — 👤 {user['username']} "
-                         f"(💳 {user['credits']} credits)\nအခု video link ပို့ပြီး သုံးနိုင်ပါပြီ 🙏")
+                chat_id, f"✅ ချိတ်ဆက် ပြီးပါပြီ — 👤 {user['username']}\n"
+                         "ပြီးသွားတဲ့ video တွေ ဒီ chat ကို ပို့ပေးပါမယ် 🙏")
         else:
             tg.send_message(chat_id, "❌ တောင်းပန်ပါတယ် — code မမှန်ပါ (သို့) သက်တမ်း ကုန်သွားပါပြီ။ "
                                      "web app ရဲ့ account card မှာ code အသစ် ထုတ်ပြီး ပြန်ပို့ပေးပါ 🙏")
-        return True
-    if flow and flow.get("step") == "topup_amount" and not is_menu:
-        try:
-            amount = int(text.strip())
-            assert 1 <= amount <= 100000
-        except Exception:
-            tg.send_message(chat_id, "🙏 နံပါတ် ပဲ ပို့ပေးပါ (ဥပမာ — 1000)")
-            return True
-        flow["amount"] = amount
-        flow["step"] = "topup_proof"
-        tg.send_message(chat_id, "📸 ငွေ လွှဲပြီးရင် screenshot ပို့ပေးပါ 🙏")
-        return True
-    if text == "🎬 Video ထုတ်မယ်":
-        tg.send_message(chat_id, "🎬 video link (YouTube / TikTok) ကို ပို့ပေးပါ — သို့ "
-                                 "video file ကို ဒီမှာ တင်ပေးပါ 🙏")
-        return True
-    if text == "💳 လက်ကျန်":
-        if acct:
-            msg = (f"💳 👤 {acct['username']} — "
-                   f"လက်ကျန် {acct['credits']} credits ရှိပါတယ်")
-            if acct.get("referral_code"):
-                # Build 221: the bot balance view also carries
-                # the account's own referral code (read-only).
-                msg += (f"\n🎁 သင့် referral code: "
-                        f"{acct['referral_code']}\n"
-                        "သူငယ်ချင်းတွေ ဒီ code နဲ့ account "
-                        "ဖွင့်ပြီး ပထမဆုံး အလုပ် ပြီးတာနဲ့ "
-                        "သင် credit ဆု ရပါမယ်")
-            tg.send_message(chat_id, msg)
-        else:
-            tg.send_message(chat_id, "🙏 အရင် 👤 Username ချိတ်ပေးပါ — web "
-                                     "app ရဲ့ account card မှာ code ထုတ်ပြီး ဒီမှာ ပို့ရပါမယ်" + _LINK_HINT)
         return True
     if text == "👤 Username ချိတ်":
         if acct:
             tg.send_message(chat_id, f"✅ 👤 {acct['username']} နဲ့ "
                                      "ချိတ်ပြီးသား ဖြစ်ပါတယ်")
         else:
-            _TG_FLOW[chat_id] = {"step": "link", "ts": time.time()}
-            _tg_flow_save()
+            _TG_LINK[chat_id] = {"step": "link", "ts": time.time()}
             tg.send_message(chat_id, "🔑 web app ရဲ့ 👤 account card မှာ "
                                      "«TG ချိတ်ရန် code» ထုတ်ပြီး အဲဒီ "
                                      "code ကို ဒီမှာ ပို့ပေးပါ" + _LINK_HINT)
         return True
-    if text == "💰 Credit ဖြည့်":
-        if not acct:
-            tg.send_message(chat_id, "🙏 credit ဖြည့်ဖို့ အရင် 👤 Username ချိတ်ပေးပါ"
-                                     "" + _LINK_HINT)
-            return True
-        _TG_FLOW[chat_id] = {"step": "topup_amount", "ts": time.time()}
-        _tg_flow_save()
-        # Build 284: the Plans message goes FIRST — the
-        # customer sees what each package buys (the same live
-        # figures as the web Plans page) before the payment
-        # number and the QR below ask for money.
-        tg.send_message(chat_id, _plans_message())
-        info = _pay_info()
-        # Build 231: package buttons ride on the prompt — a
-        # tap fills the amount with the package's TOTAL
-        # credits (base + bonus) via the p: callback; typing
-        # a number stays free-form. Credits never expire and
-        # the prompt says so.
-        tg.send_message(chat_id, "💰 ငွေ လွှဲရန်:\n"
-                        + (info or "နံပါတ် ကို admin ဆီ မေးပေးပါ")
-                        + "\n\n📦 Package ရွေးပါ (bonus ပါပြီးသား) — "
-                          "သို့ ဘယ်နှစ် credits ဖြည့်ချင်လဲ နံပါတ် ပဲ "
-                          "ပို့ပေးပါ (ဥပမာ 1000)\n"
-                          "💳 credit က သက်တမ်း လုံးဝ မကုန်ပါ",
-                        buttons=[[("📦 5,000 ကျပ် → 1,000 cr",
-                                   "p:5000"),
-                                  ("📦 10,000 → 2,100 cr",
-                                   "p:10000")],
-                                 [("📦 25,000 → 5,500 cr",
-                                   "p:25000"),
-                                  ("📦 50,000 → 11,500 cr",
-                                   "p:50000")]])
-        qr = ROOT / "payqr.png"
-        if qr.exists():
-            try:
-                tg.send_photo(chat_id, qr, caption="📸 QR ကို scan ပြီး လွှဲပေးပါ 🙏")
-            except Exception:
-                pass
-        return True
     return False
 
 
-def _tg_flow_prepare(chat_id):
-    """Bot flow step 1: fetch the video (the preview cache doubles as
-    the job's source, so nothing downloads twice), auto-detect the
-    caption band, and ask the user to confirm it on a frame photo."""
-    from pipeline import telegram_send as tg
-    flow = _TG_FLOW.get(chat_id)
-    if not flow:
-        return
-    try:
-        if flow.get("file_id"):
-            pid, pdir = _preview_dir("tg-file:" + flow["file_id"])
-            pdir.mkdir(parents=True, exist_ok=True)
-            src = pdir / "source.mp4"
-            if not _src_valid(src):
-                src.unlink(missing_ok=True)
-                tg.download_file(flow["file_id"], src)
-        else:
-            if not _public_url_ok(flow["url"]):
-                raise RuntimeError("ဒီ လင့်ခ် ကို သုံးလို့ မရပါ")
-            # Build 203 (audit V08): the bot prepare deliberately
-            # stays on the LEGACY URL-only key — it downloads
-            # before the customer picks a quality, and the entry
-            # doubles as the job's source via the _preview_quality
-            # gate in _tg_submit. Web previews read this entry
-            # through make_preview's legacy read path; the
-            # tg-file: entries above are keyed the same way.
-            pid, pdir = _preview_dir(flow["url"])
-            pdir.mkdir(parents=True, exist_ok=True)
-            src = pdir / "source.mp4"
-            if not _src_valid(src):
-                src.unlink(missing_ok=True)
-                dl_mod.download(flow["url"], pdir)
-        dur = probe_duration(src)
-        flow["minutes"] = max(1, math.ceil(dur / 60.0))
-        frame = pdir / "tg_frame.jpg"
-        sh(["ffmpeg", "-y", "-v", "error", "-ss",
-            f"{max(1.0, dur * 0.3):.1f}", "-i", str(src),
-            "-frames:v", "1", str(frame)])
-        from pipeline import detect_text
-        pieces = detect_text.detect_text_pieces(src)
-        box = None
-        if pieces:
-            dom = max(pieces, key=lambda p: p["t1"] - p["t0"])
-            box = {k: dom[k] for k in ("x", "y", "w", "h")}
-        else:
-            box = detect_text.detect_text_box(src)
-        flow.update({"pid": pid, "src": str(src), "box": box,
-                     "pieces": pieces, "step": "blur"})
-        rows = []
-        if box:
-            shown = pdir / "tg_frame_box.jpg"
-            detect_text.draw_box(frame, pieces if pieces else box, shown)
-            if len(pieces) >= 2:
-                rows.append([("✅ အကုန် ဝါး", "b:ok"),
-                             ("🔢 နံပတ် ရွေး ဝါး", "b:pick")])
-                rows.append([("မဝါးဘူး", "b:no")])
-            else:
-                rows.append([("✅ ဒီနေရာ ဝါး", "b:ok"), ("မဝါးဘူး", "b:no")])
-            caption = ("🔍 စာတန်း နေရာ တွေ့ပါတယ် — ဘောင် တစ်ခုချင်း ကို "
-                       "နံပတ် နဲ့ အရောင် ခွဲထားပါတယ်။ အပိုင်းလိုက် ဝါးပြီး "
-                       "မြန်မာ စာတန်း ကို အဓိက နေရာ ထဲ ထည့်ပေးပါမယ်။ "
-                       "နေရာ မှန်ပါသလား?")
-        else:
-            shown = frame
-            rows.append([("မဝါးဘူး", "b:no")])
-            caption = ("စာတန်း နေရာ auto မတွေ့ပါ — ဝါးချင်တဲ့ အပိုင်း ကို "
-                       "ရွေးပေးပါ (မဝါးချင်ရင် «မဝါးဘူး» ကို နှိပ်ပါ)")
-        rows.append([("အပေါ်", "b:top"), ("အလယ်", "b:mid"),
-                     ("အောက်", "b:bot")])
-        flow["blur_rows"] = rows
-        tg.send_photo(chat_id, shown, caption=caption, buttons=rows)
-    except Exception as e:
-        _TG_FLOW.pop(chat_id, None)
-        try:
-            tg.send_message(chat_id, "🙏 တောင်းပန်ပါတယ် — video ယူလို့ မရပါ ဖြစ်သွားပါတယ်: " + str(e)[:200])
-        except Exception:
-            pass
 
 
-def _tg_ask_mode(chat_id):
-    from pipeline import telegram_send as tg
-    tg.send_message(chat_id, "ဘယ် ပုံစံ နဲ့ ထုတ်ချင်ပါသလဲ?",
-                    buttons=[[("နှစ်မျိုးလုံး", "m:both")],
-                             [("စာတန်း ပဲ", "m:subs"),
-                              ("အသံ ပဲ", "m:dub")]])
 
 
-def _tg_pick_text(flow):
-    pick = sorted(flow.get("pick") or [])
-    sel = ", ".join(str(i + 1) for i in pick) if pick else "မရှိသေး"
-    return ("🔢 ဝါးမယ့် နံပတ် တွေကို နှိပ်ပြီး ရွေးပေးပါ\n"
-            f"ရွေးထားတာ: {sel}")
 
 
-def _tg_pick_rows(flow):
-    pieces = flow.get("pieces") or []
-    pick = flow.get("pick") or set()
-    rows, row = [], []
-    for i in range(len(pieces)):
-        row.append((f"{'✅ ' if i in pick else ''}{i + 1}", f"n:{i}"))
-        if len(row) == 4:
-            rows.append(row)
-            row = []
-    if row:
-        rows.append(row)
-    rows.append([("✔️ ဒါပဲ ဝါး", "n:go"), ("↩️ နောက်ပြန်", "n:back")])
-    return rows
-
-
-# Build 200: the bot voice step offers the same six voice STYLES
-# as the web wizard, from the one shared table in pipeline.tts —
-# the callback suffix IS the style key ("v:" + key), stored on the
-# flow and resolved to (voice, pitch, rate) at job creation.
-
-
-_TG_SUB_COLORS = ("white", "yellow", "blue", "green", "red", "black")
-
-
-# Build 206: while the owner tests the ElevenLabs premium
-# voices they are gated (elevenlabs_tts.elevenlabs_allowed):
-# test mode = admins + the Admin-card test usernames only. The
-# bot judges a chat by its LINKED account; the fixed Telegram
-# admin chat counts as an admin principal even when unlinked
-# (its jobs already bypass the account checks below).
-# Build 283 (launch cleanup): the gate message is NEUTRAL —
-# it no longer announces a test programme or selected
-# accounts; a customer simply learns the voice is not
-# available yet and to pick another. One wording for every
-# gate (ElevenLabs registry + clones, Gemini) on every
-# surface, so the surfaces can never drift.
-_VOICE_GATE_MSG = ("🙏 ဒီ အသံ ကို အခု မရနိုင်သေးပါ — "
-                   "တခြား အသံ ရွေးပေးပါ")
-_EL_GATE_MSG = _VOICE_GATE_MSG
-
-
-def _tg_el_subject(chat_id):
-    from pipeline import telegram_send as tg
-    acct = accounts.user_for_tg(chat_id)
-    if acct is None and tg.is_admin(chat_id):
-        return {"role": "admin", "username": ""}
-    return acct
-
-
-# Build 249: the voice step is TWO levels — a category menu,
-# then one category's voices paginated. The pre-249 step sent
-# the WHOLE library as ONE message (with the owner's live
-# configuration: 6 standard + 58 ElevenLabs + 30 Gemini +
-# clones = 94+ buttons, ~12.6 KB of markup); Telegram refuses
-# a send that big, the poller swallowed the error, and the
-# flow died silently right after the karaoke/logo step. No
-# voice message now ever carries more than 20 buttons, nav
-# included. flow["vcat"] / flow["vpage"] / flow["vroot"] are
-# plain JSON values, so build-246 flow persistence keeps
-# working across restarts.
-_VOICE_PER_PAGE = 16
-
-_VOICE_FAIL_TEXT = ("🙏 တောင်းပန်ပါတယ် — အသံ စာရင်းကို ပြလို့ "
-                    "မရပါ ဖြစ်သွားပါတယ်။ ခဏနေ ပြန် နှိပ်ကြည့်ပါ — "
-                    "ဒါမှမဟုတ် web app မှာ အသံ ရွေးလို့လည်း ရပါတယ်")
-
-
-def _tg_voice_categories(chat_id):
-    """The voice step's categories as (key, menu label, buttons
-    per row, [(button label, callback), ...]) — only NON-EMPTY
-    groups the chat may actually use, in menu order. Every
-    group's gate is the one it already had, and button labels
-    keep each group's existing format:
-    - std: the shared pipeline.tts styles (build 200), two
-      per row, callback "v:<style key>".
-    - gm: Gemini voices (build 229), empty unless a key is
-      configured, two per row, callback "gm:<Name>"; the rate
-      suffix only shows when the Gemini rate differs from the
-      standard rate. Build 283: picker_entries also applies
-      the Gemini access gate to the chat's linked account —
-      in test mode a customer chat never sees these at all.
-    - el: ElevenLabs premium voices (build 205), one per row,
-      callback "e:<voice_id>"; picker_entries is empty unless
-      a key + registry exist AND the chat's linked account
-      passes the build-206 access gate (in test mode a
-      customer chat never sees these at all). Build 207: the
-      button shows "Name · Tag" when the voice carries a tag.
-    - clone: the chat's OWN clones (build 212); same
-      "e:<voice_id>" callback as a registry pick. Needs the
-      EL key, exactly as before. Build 283: clones sit under
-      the SAME ElevenLabs gate as the registry (they speak
-      through the same blocked API) — the category shows
-      only when the chat's account passes the gate."""
-    cats = []
-    cats.append(("std", "🎙 Standard အသံများ", 2,
-                 [("🎙 " + s["label"], "v:" + s["key"])
-                  for s in tts.VOICE_STYLES]))
-    gm_entries = gemini_tts.picker_entries(_tg_el_subject(chat_id))
-    if gm_entries:
-        gm_rate = gemini_tts.credits_per_min()
-        btns = []
-        for e in gm_entries:
-            label = "✨ " + e["label"]
-            if e.get("tag"):
-                label += " · " + e["tag"]
-            if gm_rate != _standard_credits_per_min():
-                label += f" ({gm_rate} credits/မိနစ်)"
-            btns.append((label, "gm:" + e["name"]))
-        cats.append(("gm", "✨ Gemini အသံများ", 2, btns))
-    el_btns = []
-    for e in elevenlabs_tts.picker_entries(_tg_el_subject(chat_id)):
-        label = "🌟 " + e["label"]
-        if e.get("tag"):
-            label += " · " + e["tag"]
-        el_btns.append((label + f" ({e['rate']} credits/မိနစ်)",
-                        "e:" + elevenlabs_tts.voice_id_of(e["id"])))
-    if el_btns:
-        cats.append(("el", "🌟 Premium အသံများ", 1, el_btns))
-    acct = accounts.user_for_tg(chat_id)
-    if acct and elevenlabs_tts.key_configured() \
-            and elevenlabs_tts.elevenlabs_allowed(
-                _tg_el_subject(chat_id)):
-        rate = elevenlabs_tts.credits_per_min()
-        cbtns = [(f"🎙 {c['name']} ({rate} credits/မိနစ်)",
-                  "e:" + c["voice_id"])
-                 for c in accounts.clones_for(acct["id"])]
-        if cbtns:
-            cats.append(("clone", "🎙 ကျွန်တော့် clone များ", 1, cbtns))
-    return cats
-
-
-def _tg_voice_send(chat_id, rows):
-    """One voice-step send (build 249). A failure is NEVER
-    silent and never propagates: the user gets a plain-text
-    note, and False tells the caller to keep the flow on the
-    step whose buttons are still on the user's screen, so a
-    re-tap can retry."""
-    from pipeline import telegram_send as tg
-    try:
-        tg.send_message(chat_id, "အသံ ရွေးပေးပါ", buttons=rows)
-        return True
-    except Exception:
-        try:
-            tg.send_message(chat_id, _VOICE_FAIL_TEXT)
-        except Exception:
-            pass
-        return False
-
-
-def _tg_voice_step(chat_id, flow):
-    """Voice step, level 1 (build 249): one button per
-    available category — or, when only ONE category exists,
-    its list directly (no pointless menu)."""
-    cats = _tg_voice_categories(chat_id)
-    if len(cats) == 1:
-        flow["vroot"] = False
-        flow["vcat"] = cats[0][0]
-        flow["vpage"] = 0
-        _tg_voice_list(chat_id, flow, cats)
-        return
-    flow["step"] = "voice"
-    flow["vroot"] = True
-    _tg_voice_send(chat_id, [[(label, "vc:" + key)]
-                             for key, label, _w, _b in cats])
-
-
-def _tg_voice_list(chat_id, flow, cats=None):
-    """Voice step, level 2 (build 249): the flow's category
-    (flow["vcat"]) one page at a time — at most
-    _VOICE_PER_PAGE voice buttons in the category's own row
-    layout, then ONE nav row (◀ / ▶ as they apply, plus
-    «⬅ အမျိုးအစား» back to level 1 unless level 1 was
-    skipped). Returns the send result."""
-    if cats is None:
-        cats = _tg_voice_categories(chat_id)
-    cat = next((c for c in cats if c[0] == flow.get("vcat")),
-               None)
-    if cat is None:
-        _tg_voice_step(chat_id, flow)
-        return True
-    _key, _label, per_row, btns = cat
-    pages = max(1, -(-len(btns) // _VOICE_PER_PAGE))
-    try:
-        page = int(flow.get("vpage") or 0)
-    except (TypeError, ValueError):
-        page = 0
-    page = min(max(page, 0), pages - 1)
-    flow["vpage"] = page
-    flow["step"] = "voice_list"
-    chunk = btns[page * _VOICE_PER_PAGE:(page + 1) * _VOICE_PER_PAGE]
-    rows = [chunk[i:i + per_row]
-            for i in range(0, len(chunk), per_row)]
-    nav = []
-    if page > 0:
-        nav.append(("◀", f"vp:{page - 1}"))
-    if page < pages - 1:
-        nav.append(("▶", f"vp:{page + 1}"))
-    if flow.get("vroot"):
-        nav.append(("⬅ အမျိုးအစား", "vc:root"))
-    if nav:
-        rows.append(nav)
-    return _tg_voice_send(chat_id, rows)
-
-
-def _tg_speed_step(chat_id, flow):
-    from pipeline import telegram_send as tg
-    flow["step"] = "speed"
-    tg.send_message(chat_id, "အသံ အရှိန် ရွေးပေးပါ",
-                    buttons=[[("1.0×", "s:1.0"),
-                              ("1.3× ပုံမှန်", "s:1.3"),
-                              ("1.5×", "s:1.5")],
-                             [("2×", "s:2.0"), ("3×", "s:3.0"),
-                              ("4×", "s:4.0")]])
-
-
-def _tg_quality_step(chat_id, flow):
-    """Download-quality step (build 167), right after the frame
-    step: «အကြည် HD» fetches the original rendition (the owner's
-    standing wish); 720p/480p fetch a lighter file."""
-    from pipeline import telegram_send as tg
-    flow["step"] = "quality"
-    tg.send_message(chat_id, "Video အရည် ရွေးပေးပါ",
-                    buttons=[[("📺 အကြည် HD", "q:hd"),
-                              ("720p", "q:720"),
-                              ("480p", "q:480")]])
-
-
-def _tg_logo_step(chat_id, flow):
-    from pipeline import telegram_send as tg
-    flow["step"] = "logo"
-    tg.send_message(chat_id, "Logo ထည့်ဦးမလား",
-                    buttons=[[("🚫 မထည့်", "l:skip"),
-                              ("🖼 ထည့်မယ်", "l:yes")]])
-
-
-def _tg_after_logo(chat_id, flow):
-    """Logo settled (placed or skipped): modes that burn subtitles
-    (both/subs) pick a subtitle colour next; dub-only has no
-    subtitles, so it goes straight to the voice step."""
-    from pipeline import telegram_send as tg
-    if (flow.get("mode") or "both") == "dub":
-        _tg_voice_step(chat_id, flow)
-        return
-    flow["step"] = "color"
-    tg.send_message(chat_id, "စာတန်း အရောင် ရွေးပေးပါ",
-                    buttons=[[("🤍 အဖြူ", "c:white"),
-                              ("💛 အဝါ", "c:yellow"),
-                              ("💙 အပြာ", "c:blue")],
-                             [("💚 အစိမ်း", "c:green"),
-                              ("❤️ အနီ", "c:red"),
-                              ("🖤 အမဲ", "c:black")]])
-
-
-def _tg_karaoke_step(chat_id, flow):
-    """Karaoke yes/no step (build 231), right after the
-    subtitle-colour step — only flows that burn subtitles
-    (both / subs) ever reach it; dub-only skips colour AND
-    karaoke, exactly like the web wizard's subtitle step."""
-    from pipeline import telegram_send as tg
-    flow["step"] = "karaoke"
-    tg.send_message(
-        chat_id, "🎤 Karaoke စာတန်း ထည့်မလား "
-                 "(ဈေးနှုန်း မပြောင်းပါ)",
-        buttons=[[("🎤 ထည့်မယ်", "k:1"),
-                  ("မထည့်ဘူး", "k:0")]])
-
-
-def _tg_start_flow_job(chat_id, flow):
-    """Final bot-flow step: credit/cap checks, then create the job
-    from everything the flow collected (blur, mode, frame, quality,
-    logo, colour, voice, speed)."""
-    from pipeline import telegram_send as tg
-    ratio = flow.get("ratio") or "orig"
-    acct = accounts.user_for_tg(chat_id)
-    if elevenlabs_tts.is_el_voice(flow.get("voice_style")):
-        # Build 206: the credit pre-check below must agree
-        # with the gate — a premium pick this chat may not
-        # use (mode flipped mid-flow, crafted callback) is
-        # refused HERE, before any quote math, and no job
-        # is created. Build 283: the account's OWN clone is
-        # NO LONGER exempt (build 212's ownership rule is
-        # superseded for clones) — clones speak through the
-        # same gated API, so every "el:" pick, registry or
-        # clone, judges through the one gate.
-        if not elevenlabs_tts.elevenlabs_allowed(
-                _tg_el_subject(chat_id)):
-            _TG_FLOW.pop(chat_id, None)
-            tg.send_message(chat_id, _EL_GATE_MSG)
-            return
-    if gemini_tts.is_gm_voice(flow.get("voice_style")):
-        # Build 283: the Gemini gate, judged exactly like the
-        # ElevenLabs one above — a "gm:" pick this chat may
-        # not use is refused before any quote math.
-        if not gemini_tts.gemini_allowed(
-                _tg_el_subject(chat_id)):
-            _TG_FLOW.pop(chat_id, None)
-            tg.send_message(chat_id, _EL_GATE_MSG)
-            return
-    if not tg.is_admin(chat_id):
-        if not acct:
-            _TG_FLOW.pop(chat_id, None)
-            tg.send_message(chat_id, "🙏 video ထုတ်ဖို့ အရင် 👤 Username ချိတ်ပေးပါ "
-                                     "(အောက်က Menu ထဲက) — account "
-                                     "ချိတ်ပြီးမှ ထုတ်လို့ရပါမယ်" + _LINK_HINT)
-            return
-        # Build 187: one-time setup gate — linking a chat is fine
-        # before setup, but a Google-born account that never
-        # finished setup on the web cannot start bot jobs either
-        # (the same central job-start rule as the web route).
-        setup_msg = _setup_gate_message(acct)
-        if setup_msg:
-            _TG_FLOW.pop(chat_id, None)
-            tg.send_message(chat_id, setup_msg +
-                            " web page ထဲမှာ ဝင်ပြီး ပြင်ပေးပါ 🙏")
-            return
-        # Build 247: the customer length cap — the duration was
-        # probed in _tg_flow_prepare (flow["minutes"]), so refuse
-        # HERE, at the same up-front point as the balance check
-        # below and before any job exists. Admin-role accounts
-        # are exempt (the fixed admin chat never enters this
-        # block at all).
-        if acct["role"] != "admin" \
-                and (flow.get("minutes") or 1) > _max_video_minutes():
-            _TG_FLOW.pop(chat_id, None)
-            tg.send_message(chat_id, "🙏 တောင်းပန်ပါတယ် — "
-                            + _too_long_msg(flow.get("minutes") or 1))
-            return
-        need = flow.get("minutes") or 1
-        if elevenlabs_tts.is_el_voice(flow.get("voice_style")):
-            # Build 205: ElevenLabs premium voices bill at the
-            # admin-set per-minute rate — the same quote math as
-            # the web surface.
-            need *= elevenlabs_tts.credits_per_min()
-        if gemini_tts.is_gm_voice(flow.get("voice_style")):
-            # Build 229: a Gemini pick bills the Gemini rate
-            # (default 1 — a no-op until the owner raises it).
-            need *= gemini_tts.credits_per_min()
-        if (acct["credits"] or 0) < need:
-            _TG_FLOW.pop(chat_id, None)
-            tg.send_message(chat_id,
-                            f"💳 တောင်းပန်ပါတယ် — credit မလောက်ပါ။ ဒီ video အတွက် {need} "
-                            f"credits လိုပါတယ်, လက်ကျန် "
-                            f"{acct['credits']} credits ပဲ ရှိပါတယ်။ Menu ထဲက «💰 Credit ဖြည့်» နဲ့ ဖြည့်နိုင်ပါတယ် 🙏")
-            return
-        # Daily limit (build 180): the ACCOUNT's day total counts
-        # web + Telegram jobs together; refused before the job
-        # exists, so nothing is ever charged for it.
-        limit_msg = _daily_limit_message(acct)
-        if limit_msg:
-            _TG_FLOW.pop(chat_id, None)
-            tg.send_message(chat_id, limit_msg)
-            return
-    if (not tg.is_admin(chat_id)
-            and _tg_daily_count(chat_id) >= _TG_DAILY_CAP):
-        _TG_FLOW.pop(chat_id, None)
-        tg.send_message(chat_id, "🚫 တောင်းပန်ပါတယ် — ဒီနေ့ အတွက် job ကန့်သတ် ပြည့်သွားပါပြီ။ "
-                                 "မနက်ဖြန် ပြန် ကြိုးစားပေးပါ 🙏")
-        return
-    _TG_FLOW.pop(chat_id, None)
-    job, err = _new_job({"url": flow.get("url")
-                         or "https://telegram.org/file",
-                         "mode": flow.get("mode") or "both",
-                         "voice_style": flow.get("voice_style"),
-                         "karaoke": bool(flow.get("karaoke")),
-                         "subs": ({"color": flow["sub_color"]}
-                                  if flow.get("sub_color") else None),
-                         "speed_cap": flow.get("speed_cap") or 1.3,
-                         "quality": flow.get("quality") or "hd"},
-                        user=_tg_el_subject(chat_id))
-    if err:
-        tg.send_message(chat_id, "🙏 တောင်းပန်ပါတယ် — " + err)
-        return
-    if flow.get("file_id"):
-        job["url"] = "📁 Telegram file"
-    if acct and not tg.is_admin(chat_id):
-        job["user_id"] = acct["id"]
-        accounts.mark_has_job(acct["id"])
-    if flow.get("file_id"):
-        # An uploaded file IS the source — no download quality
-        # applies, always reuse it.
-        job["source_path"] = flow.get("src")
-    elif flow.get("src") and _src_valid(Path(flow["src"])) \
-            and _preview_quality(
-                Path(flow["src"]).parent) == job["quality"]:
-        # Build 167: the prepare download doubles as the job's
-        # source only when it was fetched at the picked quality;
-        # otherwise phase 1 downloads fresh at that quality.
-        # Build 183: _src_valid (not just the flow's say-so) — the
-        # cached file may have been cleaned up or truncated since
-        # prepare; a bad cache falls back to a fresh download.
-        job["source_path"] = flow.get("src")
-    fx = {}
-    if flow.get("blur"):
-        fx["blur"] = {**flow["blur"], "strength": 25}
-    if flow.get("blur_pieces"):
-        fx["blur_pieces"] = flow["blur_pieces"]
-    if flow.get("logo"):
-        fx["logo"] = flow["logo"]
-    if ratio != "orig":
-        fx["aspect"] = {"ratio": ratio, "style": "blur"}
-    if fx:
-        job["fx"] = fx
-    job["tg_chat_id"] = chat_id
-    job["tg_from"] = flow.get("from")
-    JOBS[job["id"]] = job
-    _save(job)
-    _tg_daily_count(chat_id, add=True)
-    _TG_PENDING.append(job["id"])
-    _enqueue_job(job)
-    ahead = _active_worker_count() + len(_JOB_QUEUE) - 1
-    if ahead >= MAX_CONCURRENT_JOBS:
-        tg.send_message(chat_id,
-                        f"✅ လက်ခံရရှိပါပြီ — တန်းစီ {ahead - MAX_CONCURRENT_JOBS + 1} ခုမြောက် ဖြစ်ပါတယ်။ "
-                        "အရင် job တွေ ပြီးတာနဲ့ စလုပ်ပေးပါမယ် 🙏")
-    else:
-        tg.send_message(chat_id,
-                        "✅ လက်ခံရရှိပါပြီ — စလုပ်နေပါပြီ။ ပြီးတာနဲ့ ဒီမှာပဲ "
-                        "ဗီဒီယို တန်း ပို့ပေးပါမယ် 🙏")
 
 
 def _on_tg_callback(cq):
-    """Inline-button taps for the bot flow: blur, mode, frame,
-    quality, logo, colour, voice, speed."""
+    """Inline-button taps for the bot (build 297): review-flow
+    buttons (rv:/rd:) and the password-reset account pick
+    (pr:) only — job-flow and top-up buttons are gone."""
     from pipeline import telegram_send as tg
     tg.answer_callback(cq.get("id"))
     chat = (cq.get("message") or {}).get("chat") or {}
     chat_id = chat.get("id") or (cq.get("from") or {}).get("id")
     data = cq.get("data") or ""
-    if data.startswith("t:"):
-        # Top-up decision — admin chat only, exactly-once in the DB.
-        if not tg.is_admin(chat_id):
-            return
-        res = None
-        act = ""
-        try:
-            _, tid, act = data.split(":")
-            res = accounts.decide_topup(int(tid), act == "ok")
-        except Exception:
-            res = None
-        if res:
-            if res.get("tg_chat_id"):
-                try:
-                    tg.send_message(
-                        res["tg_chat_id"],
-                        f"💳 Credit {res['credits']} ဝင်ပါပြီ — "
-                        "ကျေးဇူးတင်ပါတယ် 🙏" if act == "ok" else
-                        "🙏 တောင်းပန်ပါတယ် — Credit ဖြည့် တောင်းဆိုချက် ကို လက်ခံလို့ မရပါ ဖြစ်သွားပါတယ်။ လွှဲပြီး screenshot ကို စစ်ပြီး ပြန် ပို့ကြည့်ပေးပါ")
-                except Exception:
-                    pass
-            tg.send_message(chat_id, f"ဆုံးဖြတ်ပြီး (#{tid})")
-        elif act == "ok":
-            tg.send_message(chat_id, "⚠️ approve မရပါ — ဆုံးဖြတ်ပြီးသား "
-                                     "ဖြစ်နိုင်သလို screenshot မရောက်သေးတာ "
-                                     "လည်း ဖြစ်နိုင်ပါတယ် (screenshot မရှိရင် "
-                                     "approve ပိတ်ထားပါတယ်)")
-        return
     if data.startswith("rv:") or data.startswith("rd:"):
         # Review flow (build 244): TXT re-pulls and parked-job
-        # binding. These live outside the choice flow, so they
-        # are handled before the flow gate below.
+        # binding.
         _tg_review_callback(chat_id, data)
         return
     if data.startswith("pr:"):
@@ -2817,298 +1736,16 @@ def _on_tg_callback(cq):
             return
         _issue_reset_code(chat_id, acct)
         return
-    flow = _TG_FLOW.get(chat_id)
-    if not flow:
-        return
-    if time.time() - flow.get("ts", 0) > 30 * 60:
-        _TG_FLOW.pop(chat_id, None)
-        tg.send_message(chat_id, "⏰ အချိန် ကုန်သွားပါပြီ — link ကို ပြန်ပို့ပေးပါ 🙏")
-        return
-    if data.startswith("p:") and flow.get("step") == \
-            "topup_amount":
-        # Build 231: a package tap. The amount is the package's
-        # TOTAL credits (base + bonus); the kyat price rides
-        # along so approval credits it as one package entry.
-        try:
-            kyat = int(data[2:])
-        except ValueError:
-            return
-        pkg = PACKAGES.get(kyat)
-        if not pkg:
-            return
-        flow["amount"] = pkg[0]
-        flow["package"] = kyat
-        flow["step"] = "topup_proof"
-        tg.send_message(
-            chat_id,
-            f"📦 Package {kyat:,} ကျပ် → {pkg[0]:,} credits"
-            + (f" (bonus +{pkg[1]:,})" if pkg[1] else "")
-            + "\n📸 ငွေ လွှဲပြီးရင် screenshot ပို့ပေးပါ 🙏")
-        return
-    if data.startswith("b:") and flow.get("step") == "blur":
-        choice = data[2:]
-        if choice == "pick":
-            flow["step"] = "blurpick"
-            flow["pick"] = set()
-            res = tg.send_message(chat_id, _tg_pick_text(flow),
-                                  buttons=_tg_pick_rows(flow))
-            if isinstance(res, dict):
-                flow["pick_msg"] = res.get("message_id")
-            return
-        if choice == "ok":
-            flow["blur"] = flow.get("box")
-            flow["blur_pieces"] = flow.get("pieces")
-        elif choice == "no":
-            flow["blur"] = None
-            flow["blur_pieces"] = None
-        else:
-            flow["blur"] = _BLUR_PRESETS.get(choice)
-            flow["blur_pieces"] = None
-        flow["step"] = "mode"
-        _tg_ask_mode(chat_id)
-        return
-    if data.startswith("n:") and flow.get("step") == "blurpick":
-        act = data[2:]
-        if act == "back":
-            flow["step"] = "blur"
-            tg.send_message(chat_id, "ဝါးမယ့် နေရာ ပြန် ရွေးပေးပါ 🙏",
-                            buttons=flow.get("blur_rows") or
-                            [[("✅ အကုန် ဝါး", "b:ok"),
-                              ("မဝါးဘူး", "b:no")]])
-            return
-        if act == "go":
-            pick = flow.get("pick") or set()
-            pieces = flow.get("pieces") or []
-            chosen = [pieces[i] for i in sorted(pick) if i < len(pieces)]
-            if not chosen:
-                tg.send_message(chat_id, "အရင် နံပတ် တစ်ခု ရွေးပေးပါ 🙏")
-                return
-            flow["blur_pieces"] = chosen
-            dom = max(chosen, key=lambda p: p["t1"] - p["t0"])
-            flow["blur"] = {k: dom[k] for k in ("x", "y", "w", "h")}
-            flow["step"] = "mode"
-            _tg_ask_mode(chat_id)
-            return
-        try:
-            idx = int(act)
-        except ValueError:
-            return
-        pick = flow.setdefault("pick", set())
-        if idx in pick:
-            pick.discard(idx)
-        else:
-            pick.add(idx)
-        try:
-            tg.edit_message(chat_id, flow.get("pick_msg"),
-                            _tg_pick_text(flow),
-                            buttons=_tg_pick_rows(flow))
-        except Exception:
-            res = tg.send_message(chat_id, _tg_pick_text(flow),
-                                  buttons=_tg_pick_rows(flow))
-            if isinstance(res, dict):
-                flow["pick_msg"] = res.get("message_id")
-        return
-    if data.startswith("m:") and flow.get("step") == "mode":
-        mode = data[2:]
-        if mode not in ("both", "subs", "dub"):
-            return
-        flow["mode"] = mode
-        flow["step"] = "frame"
-        tg.send_message(chat_id, "Frame (ဗီဒီယို အချိုး) ရွေးပေးပါ",
-                        buttons=[[("မူရင်း", "f:orig"), ("9:16", "f:9:16"),
-                                  ("16:9", "f:16:9")],
-                                 [("1:1", "f:1:1"), ("4:5", "f:4:5")]])
-        return
-    if data.startswith("f:") and flow.get("step") == "frame":
-        ratio = data[2:]
-        if ratio != "orig" and ratio not in fx_mod.ASPECT_DIMS:
-            return
-        flow["ratio"] = ratio
-        _tg_quality_step(chat_id, flow)
-        return
-    if data.startswith("q:") and flow.get("step") == "quality":
-        q = data[2:]
-        if q not in ("hd", "720", "480"):
-            return
-        flow["quality"] = q
-        _tg_logo_step(chat_id, flow)
-        return
-    if data.startswith("l:") and flow.get("step") == "logo":
-        if data == "l:yes":
-            flow["step"] = "logo_img"
-            tg.send_message(chat_id, "Logo ပုံ ပို့ပေးပါ (PNG/JPG) — "
-                                     "နောက်ခံ မပါတဲ့ PNG ဆို ပိုကောင်းပါတယ် 🙏")
-            return
-        _tg_after_logo(chat_id, flow)
-        return
-    if data.startswith("g:") and flow.get("step") == "logo_pos":
-        pos = {"g:tl": (0.0, 0.0), "g:tr": (1.0, 0.0),
-               "g:bl": (0.0, 1.0), "g:br": (1.0, 1.0)}.get(data)
-        if pos and flow.get("logo_file"):
-            flow["logo"] = {"path": flow["logo_file"], "pos_x": pos[0],
-                            "pos_y": pos[1], "size_pct": 18,
-                            "opacity": 70, "saturation": 100}
-        _tg_after_logo(chat_id, flow)
-        return
-    if data.startswith("c:") and flow.get("step") == "color":
-        if data[2:] in _TG_SUB_COLORS:
-            flow["sub_color"] = data[2:]
-        _tg_karaoke_step(chat_id, flow)
-        return
-    if data.startswith("k:") and flow.get("step") == "karaoke":
-        # Build 231: the karaoke tick, same place in the flow
-        # as the web wizard's subtitle step.
-        flow["karaoke"] = data == "k:1"
-        if (flow.get("mode") or "both") == "both":
-            _tg_voice_step(chat_id, flow)
-            return
-        _tg_start_flow_job(chat_id, flow)
-        return
-    if data.startswith("vc:") and flow.get("step") == "voice":
-        # Build 249: a category tap on voice level 1. An
-        # unknown or no-longer-available category is a stale
-        # tap — ignored silently, like every other stale tap.
-        cats = _tg_voice_categories(chat_id)
-        if data[3:] not in [c[0] for c in cats]:
-            return
-        flow["vcat"] = data[3:]
-        flow["vpage"] = 0
-        if not _tg_voice_list(chat_id, flow, cats):
-            # The list send failed (fallback note already
-            # sent): stay on level 1, whose buttons are the
-            # ones still on the user's screen.
-            flow["step"] = "voice"
-        return
-    if data == "vc:root" and flow.get("step") == "voice_list":
-        # Build 249: back to the category menu.
-        _tg_voice_step(chat_id, flow)
-        return
-    if data.startswith("vp:") and flow.get("step") == \
-            "voice_list":
-        # Build 249: a page turn within the current category
-        # (the category rides on the flow, not the callback).
-        try:
-            page = int(data[3:])
-        except ValueError:
-            return
-        cats = _tg_voice_categories(chat_id)
-        cat = next((c for c in cats
-                    if c[0] == flow.get("vcat")), None)
-        if cat is None:
-            return
-        pages = max(1, -(-len(cat[3]) // _VOICE_PER_PAGE))
-        if page < 0 or page >= pages:
-            return
-        old_page = flow.get("vpage") or 0
-        flow["vpage"] = page
-        if not _tg_voice_list(chat_id, flow, cats):
-            flow["vpage"] = old_page
-        return
-    if data.startswith("v:") and flow.get("step") in \
-            ("voice", "voice_list"):
-        style = tts.STYLE_BY_KEY.get(data[2:])
-        if not style:
-            return
-        flow["voice_style"] = style["key"]
-        _tg_speed_step(chat_id, flow)
-        return
-    if data.startswith("e:") and flow.get("step") in \
-            ("voice", "voice_list"):
-        # Build 205: an ElevenLabs premium tap. The voice must
-        # still be in the owner's registry (it may have been
-        # removed after these buttons were sent) — a stale tap is
-        # ignored, never substituted with a free voice.
-        entry = elevenlabs_tts.find_voice(data[2:])
-        if not entry:
-            # Build 212: not a registry voice — it may be the
-            # chat's OWN clone. Someone else's clone is a stale
-            # tap: ignored, exactly like a removed registry
-            # voice. Build 283: an own clone ALSO needs the
-            # ElevenLabs gate now (clones sit under the same
-            # gate as the registry) — a non-gate chat tapping a
-            # stale clone button gets the gate note, exactly
-            # like the registry path below.
-            acct = accounts.user_for_tg(chat_id)
-            clone = accounts.clone_by_voice(data[2:]) if acct else None
-            if not clone or clone["user_id"] != acct["id"]:
-                return
-            if not elevenlabs_tts.elevenlabs_allowed(
-                    _tg_el_subject(chat_id)):
-                tg.send_message(chat_id, _EL_GATE_MSG)
-                return
-            flow["voice_style"] = "el:" + clone["voice_id"]
-            _tg_speed_step(chat_id, flow)
-            return
-        # Build 206: the access gate judges the tap too — the
-        # buttons may predate a mode flip, or the callback may
-        # be replayed by a chat that never saw them. Refuse
-        # with a polite note; the flow stays on the voice step.
-        if not elevenlabs_tts.elevenlabs_allowed(
-                _tg_el_subject(chat_id)):
-            tg.send_message(chat_id, _EL_GATE_MSG)
-            return
-        flow["voice_style"] = "el:" + entry["id"]
-        _tg_speed_step(chat_id, flow)
-        return
-    if data.startswith("gm:") and flow.get("step") in \
-            ("voice", "voice_list"):
-        # Build 229: a Gemini tap. The voice must still be in
-        # the 30-voice table — a stale tap is ignored, never
-        # substituted with another voice (the EL rule).
-        entry = gemini_tts.find_voice(data[3:])
-        if not entry:
-            return
-        # Build 283: the Gemini access gate judges the tap
-        # too (the buttons may predate a mode flip, or the
-        # callback may be replayed by a chat that never saw
-        # them) — refuse with the gate note; the flow stays
-        # on the voice step.
-        if not gemini_tts.gemini_allowed(
-                _tg_el_subject(chat_id)):
-            tg.send_message(chat_id, _EL_GATE_MSG)
-            return
-        flow["voice_style"] = "gm:" + entry["name"]
-        _tg_speed_step(chat_id, flow)
-        return
-    if data.startswith("s:") and flow.get("step") == "speed":
-        try:
-            speed = float(data[2:])
-        except ValueError:
-            return
-        if speed not in (1.0, 1.3, 1.5, 2.0, 3.0, 4.0):
-            return
-        flow["speed_cap"] = speed
-        _tg_start_flow_job(chat_id, flow)
-        return
+    return
 
 
-def _tg_progress(job):
-    """Tell the chat which step a bot job is on (changes only)."""
-    from pipeline import telegram_send as tg
-    chat_id = job.get("tg_chat_id")
-    if not chat_id:
-        return
-    last = None
-    while job.get("status") in ("queued", "running"):
-        cur = None
-        for s in job.get("steps") or []:
-            if s.get("state") == "running":
-                cur = s.get("label")
-                break
-        if cur and cur != last:
-            last = cur
-            try:
-                tg.send_message(chat_id, f"⏳ {cur}…")
-            except Exception:
-                pass
-        time.sleep(5)
 
 
 def _job_dispatcher():
     """Feed the worker slots (build 180: MAX_CONCURRENT_JOBS = 4
     — the owner wants the full 4-core YTA 3 working).
 
-    Every submission — web form, Telegram bot, review re-render —
+    Every submission — web form, paste-back, review re-render —
     lands in _JOB_QUEUE with status "queued" and starts here, in
     order, as slots free up. Nothing is ever refused for
     concurrency; it waits. A job cancelled while waiting is settled
@@ -3141,19 +1778,7 @@ def _job_dispatcher():
                     job.setdefault("timings", {})["queue_s"] = waited
                 except Exception:
                     pass
-                if jid in _TG_PENDING:
-                    _TG_PENDING.remove(jid)
                 target = {"rerun": _worker2,
-                          "recap1": _recap_worker,
-                          "recap2": _recap_worker2,
-                          "story1": _story_worker,
-                          "story2": _story_worker2,
-                          "commentary1": _commentary_worker,
-                          "commentary2": _commentary_worker2,
-                          "captions1": _captions_worker,
-                          "captions2": _captions_worker2,
-                          "captions_api": _api_captions_worker,
-                          "download1": _download_worker,
                           "pasteback1": _pasteback_worker}.get(
                               kind, _worker)
                 wt = threading.Thread(target=target, args=(job,),
@@ -3163,9 +1788,6 @@ def _job_dispatcher():
                 # the thread and waits for it (see _stop_and_cleanup).
                 _WORKER_THREADS[jid] = wt
                 wt.start()
-                if job.get("tg_chat_id"):
-                    threading.Thread(target=_tg_progress, args=(job,),
-                                     daemon=True).start()
         except Exception:
             pass
         time.sleep(2)
@@ -3230,7 +1852,7 @@ def _strip_job_media(jid):
     delete the job's MEDIA — source, intermediates, outputs,
     segment/script files and previews — but KEEP the record:
     job.json stays, in memory and on disk, with media_gone set,
-    so the job list, the owner's history and the charge record
+    so the job list and the owner's history
     survive until the 30-day purge (_cleanup_job, armed below).
     Never strips an active or parked job; a no-op when the
     record is already gone. NOT tombstoned — unlike
@@ -3286,186 +1908,28 @@ def _strip_job_media(jid):
     _save(job)
 
 
-def _job_minutes(job):
-    src = JOBS_DIR / job["id"] / "source.mp4"
-    try:
-        return max(1, math.ceil(probe_duration(src) / 60.0))
-    except Exception:
-        return 1
 
 
-def _credits_per_min_for(job):
-    """Per-minute credit rate for a job (build 205): an
-    ElevenLabs premium voice bills at the admin-set
-    ELEVENLABS_CREDITS_PER_MIN (default 2); every other voice —
-    and subtitles-only jobs, whose voice is never premium — is
-    the standard 1 credit per started minute."""
-    if job.get("type") == "commentary":
-        # Build 217: Commentary bills its own per-minute rates.
-        # Build 231: explicit per-tier rates from the approved
-        # card (std 80 / Gemini 120 / ElevenLabs 160) — build
-        # 229's std x Gemini-rate formula cannot express the
-        # card now that every tier is an absolute new-unit rate.
-        if elevenlabs_tts.is_el_voice(job.get("voice")):
-            return _commentary_elevenlabs_credits_per_min()
-        if gemini_tts.is_gm_voice(job.get("voice")):
-            return _commentary_gemini_credits_per_min()
-        return _commentary_credits_per_min()
-    if elevenlabs_tts.is_el_voice(job.get("voice")):
-        return elevenlabs_tts.credits_per_min()
-    # Build 229: Gemini voices bill the GEMINI_CREDITS_PER_MIN
-    # setting (default 80 since build 231) — read live at
-    # charge time, so the owner's price change needs no rebuild.
-    if gemini_tts.is_gm_voice(job.get("voice")):
-        return gemini_tts.credits_per_min()
-    return _standard_credits_per_min()
 
 
-def _credits_for_minutes(job, minutes):
-    """Total credits for a job of `minutes` started minutes —
-    THE figure the admission quote, the upload balance
-    pre-check and the success charge all use, so they can
-    never disagree. Every product bills minutes x its
-    per-minute rate except Captions-only (build 219), whose
-    rate is fractional (half the dub rate by default):
-    ceil(minutes x rate), minimum 1 credit."""
-    if job.get("type") == "download":
-        # Build 234: the download-only product bills started
-        # minutes x its own flat per-minute rate (default 10
-        # credits = 50 kyat/min, owner-set 2026-11-20). No
-        # minimum: a sub-minute clip is exactly 1 minute.
-        return minutes * _download_credits_per_min()
-    if job.get("type") == "captions":
-        # Build 231: the minimum charge is 30 credits
-        # (= 150 kyat — the same kyat value as the OLD
-        # code's 1-credit minimum: max(1, ceil(min x 0.5))
-        # could never charge less than 1 old credit). It
-        # binds below 1.5 started minutes; from 2 minutes
-        # the 20/min rate card takes over exactly.
-        return max(30, math.ceil(
-            minutes * _captions_credits_per_min()))
-    return minutes * _credits_per_min_for(job)
 
 
-def _job_is_admin(job):
-    """Build 232: True when the job belongs to an ADMIN account
-    — the exact lookup the charge path uses to exempt a job
-    (_quote_for_job / _charge_for_job below): the job's user_id
-    resolved through accounts, role == "admin". Anonymous jobs
-    (no user_id) are never charged either, but they are NOT
-    admin and return False here. Build 232: the flag steered
-    the translation walk order for the main video job path
-    (admin jobs led with Gemini, then OpenAI). Build 264:
-    the walk is OpenAI-only for everyone, so the flag no
-    longer changes translation — it still threads through
-    for the legacy TRANSLATE_CHAIN gate (see
-    pipeline.translate_segments)."""
-    uid = job.get("user_id")
-    if not uid:
-        return False
-    user = accounts.get_user(uid)
-    return bool(user) and user["role"] == "admin"
 
 
-def _quote_for_job(job, minutes=None):
-    """Admission check after phase 1 (the duration is known): a
-    non-admin account must COVER the job's credits — started
-    minutes × its per-minute rate (1 standard; the admin-set
-    premium rate for ElevenLabs voices, build 205) — but nothing
-    is deducted here. Owner rule (2026-11-09): credits move only
-    when the video is actually produced; a job that fails or is
-    cancelled is never charged. `minutes` (build 234) lets a
-    caller that measured the duration itself (the download-only
-    worker, from source_info.json / ffprobe) quote on ITS
-    figure; every existing caller leaves it None and keeps the
-    _job_minutes probe of source.mp4."""
-    uid = job.get("user_id")
-    if not uid:
-        return
-    user = accounts.get_user(uid)
-    if not user or user["role"] == "admin":
-        return
-    if minutes is None:
-        minutes = _job_minutes(job)
-    if minutes > _max_video_minutes():
-        # Build 247: the universal length-cap backstop. Every
-        # product's worker quotes HERE once the duration is
-        # measured (admin and anonymous jobs returned above),
-        # so a job whose length only became known after the
-        # download — a link job with no preview, a download-
-        # only job, a reseller API job — still dies before
-        # phase 2 (TTS / burn / script) and is never charged.
-        raise RuntimeError(_too_long_msg(minutes))
-    job["quote_minutes"] = minutes
-    # Build 205: the quote is in CREDITS — minutes × the job's
-    # per-minute rate (premium ElevenLabs voices cost more than
-    # the standard 1/minute). quote_minutes stays on the record
-    # as the duration figure; quote_credits is what moves.
-    needed = _credits_for_minutes(job, minutes)
-    job["quote_credits"] = needed
-    _save(job)
-    if (user["credits"] or 0) < needed:
-        raise RuntimeError(
-            f"credit မလောက်ပါ — ဒီ video အတွက် {needed} credits "
-            f"လိုပါတယ်, လက်ကျန် {user['credits']} credits ပဲ ရှိပါတယ်")
 
 
-def _charge_for_job(job):
-    """Success-only charge, called from _finish once the video
-    exists: deduct the quoted credits. If the balance dropped below
-    the quote after admission (a concurrent job spent it), take what
-    is there and record the shortfall — the finished video is still
-    delivered. Admin and anonymous jobs are never charged."""
-    uid = job.get("user_id")
-    if not uid or job.get("charged_minutes"):
-        return
-    user = accounts.get_user(uid)
-    if not user or user["role"] == "admin":
-        return
-    # Build 205: charge the quoted CREDITS (minutes × rate).
-    # quote_credits is set by _quote_for_job on every fresh run;
-    # the fallbacks keep pre-205 records (minutes only) exact.
-    minutes = job.get("quote_credits") or job.get("quote_minutes") \
-        or _credits_for_minutes(job, _job_minutes(job))
-    paid = minutes
-    # Build 234: the ledger kind distinguishes the product —
-    # download-only jobs record "download", everything else
-    # keeps the historical "job".
-    reason = "download" if job.get("type") == "download" else "job"
-    if not accounts.charge(uid, minutes, job["id"], reason=reason):
-        paid = max(0, min(user["credits"] or 0, minutes))
-        if paid:
-            accounts.charge(uid, paid, job["id"], reason=reason)
-        if paid < minutes:
-            job["charge_shortfall"] = minutes - paid
-    job["charged_minutes"] = paid
-    _save(job)
-    _maybe_referral_reward(job)  # build 221
 
 
-def _refund_charge(job):
-    # Charges now settle only at _finish (charge_settled), after
-    # which a failure can no longer occur — so this is a no-op safety
-    # net for any pre-finish charge, kept for symmetry.
-    if job.get("charge_settled"):
-        return
-    uid = job.get("user_id")
-    minutes = job.get("charged_minutes") or 0
-    if uid and minutes:
-        accounts.refund(uid, minutes, job["id"])
-        job["charged_minutes"] = 0
 
 
 def _fail(job, e):
     _timing_close(job)  # build 213: settle the timing span first
-    _refund_charge(job)
     job["status"] = "error"
     if job.get("current") == "download":
-        # Build 166 (fix F1): download failures reach the customer
+        # Build 166 (fix F1): download failures reach the user
         # (web card + Telegram) as a polite Burmese category; the
         # raw error stays in the server log. Other steps keep their
-        # own composed messages (translation failures already carry
-        # a polite Burmese explanation + provider breakdown).
+        # own composed messages.
         print(f"[job {job['id']}] download FAILED raw: "
               f"{str(e)[:400]}", flush=True)
         job["error"] = dl_mod.polite_error(e, job.get("url") or "")
@@ -3499,9 +1963,7 @@ def _finish(job):
     # Build 204 (audit V09): a cancel that landed after the last
     # progress boundary (i.e. during the final phase, with no
     # further progress call to raise JobCancelled) must not flip
-    # the job to done — and must not charge it. Settle as
-    # cancelled instead; _cancelled refunds/no-ops the charge
-    # exactly as for a boundary cancel.
+    # the job to done. Settle as cancelled instead.
     if job.get("cancel_requested"):
         _cancelled(job)
         return
@@ -3509,8 +1971,8 @@ def _finish(job):
     # into a background thread; build 198 removes the finish-time
     # copy entirely — it is generated lazily on the first ?v=small
     # request (_small_on_demand), so a job nobody downloads costs
-    # no second encode at all. _finish now only settles the charge
-    # and flips the job to done. Any small copy left from a
+    # no second encode at all. _finish now only flips the job
+    # to done. Any small copy left from a
     # previous render of this job is stale for the new output, so
     # its metadata (and any lazy-generation verdict) is dropped
     # here, synchronously; the stale FILE is replaced by the next
@@ -3524,8 +1986,6 @@ def _finish(job):
     except Exception:
         pass
     job["small_pending"] = False
-    _charge_for_job(job)
-    job["charge_settled"] = True
     job["status"] = "done"
     job["current"] = None
     job["finished_at"] = time.time()
@@ -3537,7 +1997,6 @@ def _finish(job):
 
 def _cancelled(job):
     _timing_close(job)  # build 213: settle the timing span first
-    _refund_charge(job)
     job["status"] = "cancelled"
     job["error"] = "ရပ်လိုက်ပြီ — ဖျက်ရန် တောင်းဆိုထားသည်"
     job["finished_at"] = time.time()
@@ -3549,43 +2008,52 @@ def _cancelled(job):
 
 
 def _worker(job):
-    """Full run: download -> transcribe -> translate -> TTS/retime/burn.
-
-    No mandatory review stop: the auto-translated Myanmar text is used
-    as-is and the video renders straight through. The user can still
-    edit the text afterwards and re-render (see job_review)."""
+    """Phase 1 only: download -> transcribe -> park at
+    waiting_translation for the admin's manual translation
+    (build 297: no server translation any more). The numbered
+    prompt is written for the paste-back panel; the admin
+    pastes the Burmese back (POST /api/admin/pasteback/<id>/paste)
+    and confirms in the Review card — that queues the phase-2
+    worker ("rerun") via _resume_review_job."""
     workdir = JOBS_DIR / job["id"]
     threading.Thread(target=_heartbeat, args=(job,), daemon=True).start()
-    # Build 204 (audit V09): the whole run executes under this
-    # job's process context — every subprocess the pipeline spawns
-    # from this thread is registered to the job, so a cancel can
-    # terminate the actual work (see pipeline.common.run).
     with job_context(job["id"]):
         try:
             job["status"] = "running"
             _timing_start(job)  # build 213
             _save(job)
-            run_job.run_phase1(workdir, job["url"], source_path=job.get("source_path"),
-                               progress=_progress_fn(job),
-                               style="subs" if job["mode"] == "subs" else "dub",
+            progress = _progress_fn(job)
+            run_job.run_phase1(workdir, job["url"],
+                               source_path=job.get("source_path"),
+                               progress=progress,
                                quality=job.get("quality") or "hd",
-                               force_source=bool(job.get("upload")),
-                               admin=_job_is_admin(job))
+                               force_source=bool(job.get("upload")))
             if job.get("upload"):
                 # Build 215: an uploaded source has no download
                 # stage at all — the timing says so exactly.
                 job.setdefault("timings", {})["download"] = 0
-            _quote_for_job(job)
-            _run_phase2(job)
-            _finish(job)
+            # Build 297: park here — the transcript is the
+            # input to the admin's own translation (paste-back
+            # panel / Telegram review return). No quote, no
+            # charge, no translation API anywhere.
+            from pipeline.common import load_segments
+            segs_en = load_segments(workdir / "segments_en.json") or []
+            progress("pasteback", "running")
+            prompt = pb_mod.build_prompt(segs_en)
+            (workdir / "prompt.txt").write_text(prompt,
+                                                encoding="utf-8")
+            job["segments"] = len(segs_en)
+            job["status"] = "waiting_translation"
+            job["current"] = None
+            # The human translation wait is not machine time
+            # (build 213, same as paste-back).
+            _timing_close(job)
+            _save(job)
         except _ShutdownInterrupt:
             _shutdown_stop(job)
         except JobCancelled:
             _cancelled(job)
         except Exception as e:
-            # A failure CAUSED by the cancel path (its ffmpeg was
-            # terminated mid-flight) is a cancellation, not an
-            # error — never flip a cancelled job to "error".
             if job.get("cancel_requested"):
                 _cancelled(job)
             else:
@@ -3937,33 +2405,9 @@ def le_tts():
         tmpd.cleanup()
 
 
-def _mine_entries(user):
-    """The CALLER's own clones in picker shape (build 212) —
-    the "mine" array of /api/voices. Empty for logged-out
-    callers, and empty while no ElevenLabs key is configured
-    (a clone cannot speak without the key, exactly like the
-    registry group above). Rows come from the accounts clone
-    store; ownership was recorded at creation, so this is a
-    pure read of the caller's own rows. Build 283: clones
-    sit under the ElevenLabs access gate too — a caller
-    outside the gate gets an empty "mine" (the rows stay in
-    the store, untouched, for when the gate opens)."""
-    if not user or not user.get("id"):
-        return []
-    if not elevenlabs_tts.key_configured():
-        return []
-    if not elevenlabs_tts.elevenlabs_allowed(user):
-        return []
-    rate = elevenlabs_tts.credits_per_min()
-    return [{"id": "el:" + c["voice_id"], "label": c["name"],
-             "name": c["name"], "tag": "Clone",
-             "desc": "ကိုယ်ပိုင် clone အသံ",
-             "preview": elevenlabs_tts.preview_url_usr(c["voice_id"]),
-             "roles": ["narration"],
-             "premium": True, "rate": rate}
-            for c in accounts.clones_for(user["id"])]
 
 
+@app.get("/api/voices")
 @app.get("/api/voices")
 def voices():
     if ACCOUNTS_ENFORCED and not _current_user():
@@ -3978,81 +2422,22 @@ def voices():
     # fields (name / tag / desc / preview) for the library-sheet
     # picker; the built-in previews live at /voice-previews/
     # std-<key>.mp3 and are generated lazily on first request.
+    # Build 297: standard voices only — Gemini voices,
+    # ElevenLabs registry voices, clones and favourites are
+    # gone with those APIs.
     out = [{"id": s["key"], "label": s["label"], "name": s["name"],
             "tag": s["tag"], "desc": s["desc"],
             "roles": s.get("roles") or ["narration"],
             "gender": s.get("gender"),
             "preview": f"/voice-previews/std-{s['key']}.mp3"}
            for s in tts.style_library()]
-    # Build 205: ElevenLabs premium voices join the picker ONLY
-    # when the owner has configured a key + registry
-    # (picker_entries() is empty otherwise), so an unconfigured
-    # install returns exactly the build-200 payload.
-    # Build 206: picker_entries() also applies the access gate
-    # to the CALLER — in test mode only admins + test accounts
-    # receive the premium entries; everyone else (including
-    # logged-out page loads) gets exactly the standard list.
-    out += elevenlabs_tts.picker_entries(_current_user())
-    # Build 229: Gemini voices join whenever a Gemini key is
-    # configured (their picker_entries() is empty otherwise) —
-    # standard-rate entries with role tags, in the same list.
-    # Build 283: picker_entries() also applies the Gemini
-    # access gate to the CALLER, exactly like the ElevenLabs
-    # gate above — in test mode only admins + test accounts
-    # receive the Gemini entries.
-    out += gemini_tts.picker_entries(_current_user())
-    # Build 208: the payload is an object. "voices" is the
-    # catalogue above (built-ins + gate-filtered registry
-    # voices — the picker's Ready-made tab). "mine" is the
-    # CALLER's own cloned voices. Build 212: the self-serve
-    # Voice Clone store is live, so "mine" now reads the
-    # caller's real clone rows (still [] for logged-out
-    # callers and while ElevenLabs is unconfigured).
-    # Build 229: "favs" is the CALLER's own starred voice ids
-    # (per-account — never another user's; [] logged out).
-    me = _current_user()
-    favs = accounts.fav_voices(me["id"]) if me and me.get("id") \
-        else []
-    return jsonify({"voices": out,
-                    "mine": _mine_entries(_current_user()),
-                    "favs": favs,
-                    "rates": {
-                        "standard": _standard_credits_per_min(),
-                        "gemini": gemini_tts.credits_per_min(),
-                        "elevenlabs":
-                            elevenlabs_tts.credits_per_min(),
-                        "commentary":
-                            _commentary_credits_per_min(),
-                        "commentary_gemini":
-                            _commentary_gemini_credits_per_min(),
-                        "commentary_elevenlabs":
-                            _commentary_elevenlabs_credits_per_min(),
-                        "captions": _captions_credits_per_min(),
-                        "max_video_minutes":
-                            _max_video_minutes()}})
+    return jsonify({"voices": out})
 
 
-@app.post("/api/voices/fav")
-def voice_fav():
-    """Star/unstar a picker voice for the CALLER (build 229).
-    Login required; the row is keyed by the caller's user id,
-    so favourites are strictly per-account. The voice id is
-    the picker's own vocabulary (style key / "el:<id>" /
-    "gm:<Name>") — it is stored as-is and only ever read back
-    for the same account."""
-    user = _current_user()
-    if not user or not user.get("id"):
-        return jsonify({"error": "အရင် login ဝင်ပါ"}), 401
-    data = request.get_json(force=True, silent=True) or {}
-    voice_id = str(data.get("voice_id") or "").strip()
-    if not voice_id or len(voice_id) > 80:
-        return jsonify({"error": "voice_id မမှန်ပါ"}), 400
-    if data.get("on"):
-        accounts.add_fav(user["id"], voice_id)
-    else:
-        accounts.remove_fav(user["id"], voice_id)
-    return jsonify({"ok": True,
-                    "favs": accounts.fav_voices(user["id"])})
+
+
+_PREVIEW_DIR = ROOT / "voice_previews"
+_SAMPLE_TEXT = "မင်္ဂလာပါ။ ဒါကတော့ ကျွန်တော့်ရဲ့ အသံနမူနာတစ်ခုပါ။"
 
 
 _STD_PREVIEW_LOCK = threading.Lock()
@@ -4060,11 +2445,11 @@ _STD_PREVIEW_LOCK = threading.Lock()
 
 def _ensure_std_preview(style_key):
     """Lazily synthesize a built-in style's preview clip ONCE
-    and cache it next to the ElevenLabs previews (build 207).
+    and cache it in the voice-previews dir (build 207).
     Returns the file path, or None — unknown style, or the
     synthesis failed (the picker row then simply has no working
     preview; the front-end hides the button on audio error)."""
-    path = elevenlabs_tts.PREVIEW_DIR / f"std-{style_key}.mp3"
+    path = _PREVIEW_DIR / f"std-{style_key}.mp3"
     if path.exists():
         return path
     if style_key not in tts.STYLE_BY_KEY:
@@ -4072,12 +2457,10 @@ def _ensure_std_preview(style_key):
     with _STD_PREVIEW_LOCK:
         if path.exists():
             return path
-        tmp = elevenlabs_tts.PREVIEW_DIR / f"std-{style_key}.tmp.mp3"
+        tmp = _PREVIEW_DIR / f"std-{style_key}.tmp.mp3"
         try:
-            elevenlabs_tts.PREVIEW_DIR.mkdir(parents=True,
-                                             exist_ok=True)
-            tts.synthesize_sample(elevenlabs_tts.SAMPLE_TEXT,
-                                  style_key, tmp)
+            _PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
+            tts.synthesize_sample(_SAMPLE_TEXT, style_key, tmp)
             tmp.replace(path)
         except Exception:
             try:
@@ -4088,289 +2471,30 @@ def _ensure_std_preview(style_key):
     return path if path.exists() else None
 
 
-_EL_PREVIEW_LOCK = threading.Lock()
 
 
-def _ensure_el_preview(voice_id):
-    """Lazily synthesize a REGISTRY voice's preview clip ONCE
-    (build 214) — the bulk import stores entries without
-    generating previews, so the first request for the clip
-    makes it, exactly like the built-in std- clips. Only ids
-    in the registry ever generate (an unknown id is a plain
-    404 and never costs an API call). Returns the path, or
-    None when generation failed (no key / API error) — the
-    caller then serves the same plain 404 as a missing clip,
-    and a later request may retry."""
-    path = elevenlabs_tts.preview_path_el(voice_id)
-    if path.exists():
-        return path
-    if not elevenlabs_tts.find_voice(voice_id):
-        return None
-    with _EL_PREVIEW_LOCK:
-        if path.exists():
-            return path
-        elevenlabs_tts.generate_preview(voice_id)
-    return path if path.exists() else None
 
 
-_GM_PREVIEW_LOCK = threading.Lock()
 
 
-def _ensure_gm_preview(vname):
-    """Lazily synthesize a Gemini voice's preview clip ONCE
-    (build 229) — the same first-play pattern as the std-/el-
-    clips, and for the same reason: 30 voices are never
-    bulk-generated (free-tier quota). Only names in the
-    30-voice table ever generate (an unknown name is a plain
-    404 and never costs an API call). Returns the path, or
-    None when generation failed (no key / every key down) —
-    the caller then serves the same plain 404 as a missing
-    clip, and a later request may retry."""
-    path = gemini_tts.preview_path_gm(vname)
-    if path.exists():
-        return path
-    if not gemini_tts.find_voice(vname):
-        return None
-    with _GM_PREVIEW_LOCK:
-        if path.exists():
-            return path
-        gemini_tts.generate_preview(vname)
-    return path if path.exists() else None
 
 
 @app.get("/voice-previews/<name>")
+@app.get("/voice-previews/<name>")
 def voice_preview_file(name):
     """Serve a voice-library preview clip (build 207). Strict
-    filename shape — el-<voice id>.mp3 / std-<style key>.mp3 /
-    usr-<voice id>.mp3 (build 212 user clones) only, no
-    traversal. Built-in clips generate lazily on first
-    request; registry el- clips do too since build 214 (the
-    bulk import never generates); usr- clips exist only if
-    one was generated, so a missing file is a plain 404."""
-    if not re.fullmatch(r"(?:el|std|usr|gm)-[A-Za-z0-9_-]{1,64}\.mp3",
-                        name or ""):
+    filename shape — std-<style key>.mp3 only (build 297:
+    the el-/gm-/usr- premium/clone previews are gone with
+    those voices), no traversal. Built-in clips generate
+    lazily on first request."""
+    if not re.fullmatch(r"std-[A-Za-z0-9_-]{1,64}\.mp3", name or ""):
         return jsonify({"error": "မရှိပါ"}), 404
-    if name.startswith("usr-") and ACCOUNTS_ENFORCED:
-        # Build 274: a usr- clip is a customer's own cloned
-        # voice — the URL is only ever handed to its owner
-        # (the picker's "mine" rows / the clones view), so
-        # serving it to anyone else was a class leak. Owner
-        # or admin only; the refusal keeps the plain 404
-        # shape so existence is not leaked either.
-        clone = accounts.clone_by_voice(name[4:-4])
-        user = _current_user()
-        if not clone or not user or (
-                user["role"] != "admin"
-                and clone.get("user_id") != user["id"]):
-            return jsonify({"error": "မရှိပါ"}), 404
-    path = elevenlabs_tts.PREVIEW_DIR / name
-    if not path.exists() and name.startswith("std-"):
+    path = _PREVIEW_DIR / name
+    if not path.exists():
         _ensure_std_preview(name[4:-4])
-    elif not path.exists() and name.startswith("el-"):
-        # Build 283: lazy generation spends the owner's API
-        # quota, so only a caller inside the gate may TRIGGER
-        # a fresh synthesis — a clip that already exists still
-        # serves to anyone, exactly as before.
-        if not ACCOUNTS_ENFORCED \
-                or elevenlabs_tts.elevenlabs_allowed(
-                    _current_user()):
-            _ensure_el_preview(name[3:-4])
-    elif not path.exists() and name.startswith("gm-"):
-        if not ACCOUNTS_ENFORCED \
-                or gemini_tts.gemini_allowed(_current_user()):
-            _ensure_gm_preview(name[3:-4])
     if not path.exists():
         return jsonify({"error": "မရှိပါ"}), 404
     return send_file(path, mimetype="audio/mpeg")
-
-
-# ---------- Voice Clone, self-serve (build 212) ----------
-# ကိုယ်ပိုင် အသံ = the voice an ACCOUNT HOLDER records
-# themselves (owner's definition, 2026-11-16). A logged-in
-# user uploads ONE sample of their own voice; the server
-# creates an ElevenLabs IVC clone under the OWNER's key and
-# records ownership in the accounts clone store. The sample
-# itself is validated, sent to ElevenLabs, and DELETED — it
-# is never stored, never served, and its temp dir sits outside
-# every public route. While no key is configured the whole
-# feature is an honest locked state (the Clone view shows a
-# lock card, the API refuses politely) and it activates with
-# the key alone — no deploy.
-
-MAX_USER_CLONES = 3
-CLONE_SAMPLE_MAX_BYTES = 25 * 1024 * 1024
-CLONE_MIN_SECONDS = 10.0
-CLONE_MAX_SECONDS = 180.0
-CLONE_TMP_DIR = ROOT / "clone_tmp"
-CLONE_TMP_DIR.mkdir(exist_ok=True)
-_CLONE_EXTS = (".mp3", ".m4a", ".wav", ".ogg", ".oga", ".webm",
-               ".mp4", ".aac", ".flac", ".opus")
-
-
-def _clone_view(c):
-    return {"voice_id": c["voice_id"], "name": c["name"],
-            "preview": elevenlabs_tts.preview_url_usr(c["voice_id"]),
-            "created_at": c["created_at"]}
-
-
-def _clone_sample_error(path):
-    """Validate an uploaded clone sample -> a Burmese error
-    string, or None when the sample is usable: it must decode
-    as audio, run 10 s – 3 min, and carry measurable speech
-    energy (a silent or near-silent file would clone into a
-    voice that says nothing)."""
-    from pipeline.common import probe_streams
-    try:
-        streams = probe_streams(path)
-        dur = probe_duration(path)
-    except Exception:
-        return "အသံဖိုင် မဟုတ်ပါ — အသံဖိုင် အစစ် တင်ပေးပါ"
-    if not any(s.get("codec_type") == "audio" for s in streams):
-        return "အသံဖိုင် မဟုတ်ပါ — အသံဖိုင် အစစ် တင်ပေးပါ"
-    if dur < CLONE_MIN_SECONDS:
-        return ("နမူနာ အသံ တိုလွန်းပါတယ် — အနည်းဆုံး "
-                "၁၀ စက္ကန့် ပြောထားတဲ့ အသံ တင်ပေးပါ")
-    if dur > CLONE_MAX_SECONDS:
-        return ("နမူနာ အသံ ရှည်လွန်းပါတယ် — အများဆုံး "
-                "၃ မိနစ် အတွင်း ဖြတ်ပြီး တင်ပေးပါ")
-    try:
-        done = sh(["ffmpeg", "-v", "info", "-i", str(path),
-                   "-af", "volumedetect", "-f", "null", "-"])
-        text = (done.stderr or "") + (done.stdout or "")
-        m_mean = re.search(r"mean_volume:\s*(-?[\d.]+|-inf) dB", text)
-        m_max = re.search(r"max_volume:\s*(-?[\d.]+|-inf) dB", text)
-        mean = float(m_mean.group(1)) if m_mean else float("-inf")
-        peak = float(m_max.group(1)) if m_max else float("-inf")
-    except Exception:
-        return "အသံကို စစ်လို့ မရပါ — တခြား အသံဖိုင် စမ်းကြည့်ပါ"
-    if mean <= -55.0 or peak <= -40.0:
-        return ("အသံ မကြားရပါ — တိတ်ဆိတ်နေတဲ့ ဖိုင် ဖြစ်နေပါတယ်။ "
-                "ပုံမှန် အသံနဲ့ ပြောထားတဲ့ နမူနာ ပြန်တင်ပေးပါ")
-    return None
-
-
-@app.get("/api/clones")
-def clones_list():
-    if ACCOUNTS_ENFORCED and not _current_user():
-        return jsonify({"error": "အရင် login ဝင်ပါ"}), 401
-    user = _current_user()
-    clones = [_clone_view(c) for c in accounts.clones_for(user["id"])] \
-        if user and user.get("id") else []
-    # Build 283: "allowed" is the caller's ElevenLabs-gate
-    # verdict — the clone view and the sidebar item key off
-    # it now that clones sit under the gate (the rows
-    # themselves are still returned to their owner; nothing
-    # is deleted or hidden from the owner's own records).
-    return jsonify({"configured": elevenlabs_tts.key_configured(),
-                    "allowed":
-                        elevenlabs_tts.elevenlabs_allowed(user),
-                    "cap": MAX_USER_CLONES, "clones": clones})
-
-
-@app.post("/api/clones")
-def clones_create():
-    user = _current_user()
-    if not user or not user.get("id"):
-        return jsonify({"error": "အရင် login ဝင်ပါ"}), 401
-    # Build 283: clones sit under the ElevenLabs access gate
-    # — a caller outside it cannot create one (the feature
-    # speaks through the same gated API as the registry
-    # voices). Refused before any upload work happens.
-    if not elevenlabs_tts.elevenlabs_allowed(user):
-        return jsonify({"error": _VOICE_GATE_MSG}), 403
-    if not elevenlabs_tts.key_configured():
-        return jsonify({"error":
-                        "အသံ Clone ကို အခု မရနိုင်သေးပါ — "
-                        "နောက်မှ ပြန်စမ်းပါ"}), 400
-    name = (request.form.get("name") or "").strip()
-    if not name or len(name) > 60 or "\n" in name \
-            or any(ch in name for ch in '<>&"'):
-        return jsonify({"error": "အသံ နာမည် ထည့်ပေးပါ "
-                                 "(အက္ခရာ ၆၀ အတွင်း)"}), 400
-    if (request.form.get("consent") or "") not in \
-            ("1", "true", "on", "yes"):
-        return jsonify({"error":
-                        "«ဒါ ကျွန်တော့်/ကျွန်မ ကိုယ်ပိုင်အသံပါ» ကို "
-                        "အတည်ပြုပေးပါ"}), 400
-    if accounts.clone_count(user["id"]) >= MAX_USER_CLONES:
-        return jsonify({"error":
-                        f"Clone အသံ {MAX_USER_CLONES} ခု ပြည့်နေပါပြီ — "
-                        "အရင် တစ်ခု ဖျက်ပြီးမှ အသစ် ထည့်လို့ရပါမယ်"}), 400
-    f = request.files.get("sample")
-    if f is None or not f.filename:
-        return jsonify({"error": "နမူနာ အသံဖိုင် ရွေးပေးပါ"}), 400
-    ext = Path(f.filename).suffix.lower()
-    if ext not in _CLONE_EXTS:
-        ext = ".audio"
-    tmp = CLONE_TMP_DIR / (uuid.uuid4().hex + ext)
-    try:
-        size = 0
-        with open(tmp, "wb") as out:
-            while True:
-                chunk = f.stream.read(1 << 20)
-                if not chunk:
-                    break
-                size += len(chunk)
-                if size > CLONE_SAMPLE_MAX_BYTES:
-                    return jsonify({"error":
-                                    "ဖိုင် ကြီးလွန်းပါတယ် — "
-                                    "အများဆုံး 25 MB ပဲ ရပါတယ်"}), 400
-                out.write(chunk)
-        err = _clone_sample_error(tmp)
-        if err:
-            return jsonify({"error": err}), 400
-        try:
-            voice_id = elevenlabs_tts.add_voice(name, tmp)
-        except RuntimeError as e:
-            return jsonify({"error": str(e)}), 400
-        try:
-            row = accounts.add_clone(user["id"], voice_id, name)
-        except Exception:
-            # The ElevenLabs voice exists but the ownership row
-            # did not land — remove the orphan so it never leaks
-            # a slot in the owner's account.
-            try:
-                elevenlabs_tts.delete_voice(voice_id)
-            except Exception:
-                pass
-            return jsonify({"error":
-                            "Clone သိမ်းတာ မရပါ — ခဏနေမှ "
-                            "ပြန်စမ်းပါ"}), 400
-        elevenlabs_tts.generate_preview_usr(voice_id)
-        return jsonify({"clone": _clone_view(row),
-                        "clones": [_clone_view(c) for c in
-                                   accounts.clones_for(user["id"])]}), 201
-    finally:
-        # The sample is the user's private recording: whatever
-        # happened above, it does not stay on this server.
-        try:
-            tmp.unlink(missing_ok=True)
-        except Exception:
-            pass
-
-
-@app.delete("/api/clones/<voice_id>")
-def clones_delete(voice_id):
-    user = _current_user()
-    if not user or not user.get("id"):
-        return jsonify({"error": "အရင် login ဝင်ပါ"}), 401
-    row = accounts.clone_by_voice(voice_id)
-    if row is None or row["user_id"] != user["id"]:
-        return jsonify({"error": "မရှိပါ"}), 404
-    try:
-        elevenlabs_tts.delete_voice(voice_id)
-    except RuntimeError as e:
-        # ElevenLabs still holds the voice — keep the row so
-        # the slot is accounted for and the user can retry.
-        return jsonify({"error": str(e)}), 400
-    accounts.delete_clone(user["id"], voice_id)
-    try:
-        elevenlabs_tts.preview_path_usr(voice_id).unlink(
-            missing_ok=True)
-    except Exception:
-        pass
-    return jsonify({"clones": [_clone_view(c) for c in
-                               accounts.clones_for(user["id"])]})
 
 
 def _public_url_ok(url):
@@ -4705,8 +2829,8 @@ def preview_frame(pid):
 @app.post("/api/frame-upload")
 def frame_upload():
     """Build 226 (audit F-04): ONE frame from an uploaded
-    video file, for the editors (the dub wizard, Recap,
-    Commentary) when the source is a file instead of a link —
+    video file, for the editor (the dub wizard)
+    when the source is a file instead of a link —
     the link path draws on /api/preview frames, but an upload
     had no frame at all, so blur/logo boxes were placed
     blind. Session-authenticated like every route here (the
@@ -4897,33 +3021,13 @@ def _build_fx(data):
 
 def _karaoke_from_data(data):
     """Build 231: the karaoke tick, one parse for every create
-    (web JSON True, form "1"/"true"/"on"/"yes"). The Captions
-    create has carried this flag since build 220; 231 extends
-    it to Dub/Recap/Commentary with the same semantics."""
+    (web JSON True, form "1"/"true"/"on"/"yes")."""
     v = (data or {}).get("karaoke")
     return v is True or (isinstance(v, str)
                          and v.strip().lower()
                          in ("1", "true", "on", "yes"))
 
 
-def _fx_from_data(data):
-    """Build 226: the fx for the products that gained the blur
-    editor in this build (Recap / Commentary / Captions and
-    the v1 API) — the SAME _build_fx normalizer the dub wizard
-    uses, with the build-209 box cap enforced the same way
-    _new_job enforces it. Returns (fx_or_None, error_or_None):
-    fx is None when the payload carries no usable effect, so
-    a job without blur keeps the exact pre-226 record shape.
-    Before 226 these products hardcoded "fx": None at creation
-    and again in their phase-2 workers, so a customer's boxes
-    could never reach the render (audit F-01/F-02/F-03)."""
-    _boxes_in = (data.get("fx") or {}).get("blur_boxes")
-    if isinstance(_boxes_in, list) \
-            and len(_boxes_in) > fx_mod.MAX_BLUR_BOXES:
-        return None, ("ဝါးမည့် အကွက် အများဆုံး ၅ ခု ပဲ ရပါတယ်"
-                      " — အကွက် လျှော့ပြီး ပြန်စမ်းပါ")
-    fx = _build_fx(data)
-    return (fx if fx_mod.has_fx(fx) else None), None
 
 
 FONT_LABELS = {
@@ -4940,296 +3044,6 @@ def fonts():
     from pipeline import burn as burn_mod
     return jsonify([{"id": k, "label": FONT_LABELS.get(k, k)}
                     for k in burn_mod.FONT_CHOICES])
-
-
-# ---------- Gemini key (server-side only) ----------
-# The user pastes the key into THIS page (behind the app's login) — it
-# must never travel through chat. It is stored in the project .env
-# (chmod 600, survives app updates, never in git) and no endpoint ever
-# returns the value, only whether one is configured.
-
-@app.get("/api/settings/gemini-key")
-def gemini_key_status():
-    if not _require_admin():
-        return jsonify({"error": "admin ပဲ ရပါတယ်"}), 403
-    # Build 229: the status reports COUNTS only (pool size,
-    # disabled keys, the voice rate) — key values are never
-    # returned, exactly as before. Build 283: the status also
-    # carries the Gemini access mode (the gate setting).
-    return jsonify({
-        "configured": gemini_pool.key_configured(),
-        "count": gemini_pool.key_count(),
-        "disabled": gemini_pool.disabled_count(),
-        "access": gemini_tts.get_access_mode(),
-        "credits_per_min": gemini_tts.credits_per_min()})
-
-
-@app.post("/api/settings/gemini-key")
-def gemini_key_save():
-    if not _require_admin():
-        return jsonify({"error": "admin ပဲ ရပါတယ်"}), 403
-    # Build 229: the card saves a POOL — up to 30 keys, bulk
-    # paste one per line (a one-line paste is a pool of one,
-    # the pre-229 behaviour). Both Gemini key formats are
-    # valid: legacy "AIza…" keys and the "AQ.…" auth keys AI
-    # Studio has issued since May 2026 (~53 chars) — the
-    # format rule lives in gemini_pool.parse_keys. The pool
-    # replaces the old value wholesale (the card's standing
-    # rule) and clears any disabled marks: a fresh paste is
-    # a fresh start.
-    data = request.get_json(force=True) or {}
-    raw = data.get("keys") if "keys" in data else data.get("key")
-    keys, err = gemini_pool.parse_keys(raw)
-    if err:
-        return jsonify({"error": err}), 400
-    _env_write("GEMINI_API_KEYS", ",".join(keys))
-    _env_remove("GEMINI_API_KEY")
-    gemini_pool.reset_disabled()
-    return jsonify({"ok": True, "configured": True,
-                    "count": len(keys), "disabled": 0,
-                    "credits_per_min": gemini_tts.credits_per_min()})
-
-
-@app.delete("/api/settings/gemini-key")
-def gemini_key_delete():
-    if not _require_admin():
-        return jsonify({"error": "admin ပဲ ရပါတယ်"}), 403
-    _env_remove("GEMINI_API_KEYS")
-    _env_remove("GEMINI_API_KEY")
-    gemini_pool.reset_disabled()
-    return jsonify({"ok": True, "configured": False,
-                    "count": 0, "disabled": 0})
-
-
-@app.post("/api/settings/gemini")
-def gemini_save():
-    """Gemini voice settings (build 229) — partial saves in
-    the elevenlabs_save pattern: each PRESENT field is
-    validated then written. Today: the per-minute credit
-    rate for Gemini voices (GEMINI_CREDITS_PER_MIN) and,
-    since build 283, the access mode (GEMINI_ACCESS — the
-    Gemini voice gate, mirroring ELEVENLABS_ACCESS)."""
-    if not _require_admin():
-        return jsonify({"error": "admin ပဲ ရပါတယ်"}), 403
-    data = request.get_json(force=True) or {}
-    writes = {}
-    if "credits_per_min" in data:
-        try:
-            rate = int(data["credits_per_min"])
-        except (TypeError, ValueError):
-            return jsonify({"error": "credit နှုန်း မမှန်ပါ"}), 400
-        if not 1 <= rate <= 100:
-            return jsonify({"error": "credit နှုန်း 1–100 အတွင်း ဖြစ်ရပါမယ်"}), 400
-        writes["GEMINI_CREDITS_PER_MIN"] = str(rate)
-    if "access" in data:
-        if data["access"] not in gemini_tts.ACCESS_MODES:
-            return jsonify({"error": "သုံးခွင့် ပုံစံ မမှန်ပါ"}), 400
-        writes["GEMINI_ACCESS"] = data["access"]
-    if not writes:
-        return jsonify({"error": "သိမ်းစရာ ဆက်တင် မပါပါ"}), 400
-    for k, v in writes.items():
-        _env_write(k, v)
-    return jsonify({"ok": True,
-                    "access": gemini_tts.get_access_mode(),
-                    "credits_per_min": gemini_tts.credits_per_min()})
-
-
-# ---------- OpenAI key (server-side only, same rules as Gemini) ----------
-
-@app.get("/api/settings/openai-key")
-def openai_key_status():
-    if not _require_admin():
-        return jsonify({"error": "admin ပဲ ရပါတယ်"}), 403
-    from pipeline import openai_translate
-    return jsonify({"configured": openai_translate.key_configured()})
-
-
-@app.post("/api/settings/openai-key")
-def openai_key_save():
-    if not _require_admin():
-        return jsonify({"error": "admin ပဲ ရပါတယ်"}), 403
-    data = request.get_json(force=True) or {}
-    key = (data.get("key") or "").strip()
-    ok_format = key.startswith("sk-") and 20 <= len(key) <= 200 \
-        and all(ch.isalnum() or ch in "._-" for ch in key)
-    if not ok_format:
-        return jsonify({"error": "key မမှန်ပါ — OpenAI key (sk- နဲ့ စတာ) ဖြစ်ရပါမယ်"}), 400
-    _env_write("OPENAI_API_KEY", key)
-    return jsonify({"ok": True, "configured": True})
-
-
-@app.delete("/api/settings/openai-key")
-def openai_key_delete():
-    if not _require_admin():
-        return jsonify({"error": "admin ပဲ ရပါတယ်"}), 403
-    _env_remove("OPENAI_API_KEY")
-    return jsonify({"ok": True, "configured": False})
-
-
-# ---------- Translation chain gate (build 264) ----------
-# Translation is OpenAI-only by default (owner decision
-# 2026-11-26). The pre-264 multi-engine walk survives,
-# dormant, behind TRANSLATE_CHAIN=legacy in the project
-# .env. The gate is read ONCE at pipeline import, so this
-# endpoint only saves the choice for the NEXT app start —
-# the GET reports both the saved value and the value the
-# running process actually booted with, and the card says
-# so. "openai" is stored as the ABSENCE of the line.
-
-@app.get("/api/settings/translate-chain")
-def translate_chain_status():
-    if not _require_admin():
-        return jsonify({"error": "admin ပဲ ရပါတယ်"}), 403
-    from pipeline import translate_segments
-    saved = ""
-    try:
-        env_path = ROOT / ".env"
-        if env_path.exists():
-            for line in env_path.read_text(
-                    encoding="utf-8").splitlines():
-                line = line.strip()
-                if line.startswith("TRANSLATE_CHAIN="):
-                    saved = line.split("=", 1)[1].strip() \
-                        .strip('"').strip("'").lower()
-                    break
-    except Exception:
-        saved = ""
-    return jsonify({
-        "saved": "legacy" if saved == "legacy" else "openai",
-        "effective": translate_segments.chain_mode()})
-
-
-@app.post("/api/settings/translate-chain")
-def translate_chain_save():
-    if not _require_admin():
-        return jsonify({"error": "admin ပဲ ရပါတယ်"}), 403
-    data = request.get_json(force=True) or {}
-    chain = (data.get("chain") or "").strip().lower()
-    if chain not in ("openai", "legacy"):
-        return jsonify({"error": "chain မမှန်ပါ — openai သို့မဟုတ် legacy ဖြစ်ရပါမယ်"}), 400
-    if chain == "legacy":
-        _env_write("TRANSLATE_CHAIN", "legacy")
-    else:
-        _env_remove("TRANSLATE_CHAIN")
-    return jsonify({"ok": True, "saved": chain})
-
-
-# ---------- Script generation chain gate (build 269) ----------
-# Recap / Story / Commentary SCRIPT generation is OpenAI-only
-# by default (owner decision 2026-11-27), mirroring the
-# build-264 translation gate above: the pre-269 gateway walk
-# survives, dormant, behind GENERATE_CHAIN=legacy in the
-# project .env (pipeline/generate_chain.py). The gate is read
-# ONCE at pipeline import, so this endpoint only saves the
-# choice for the NEXT app start — the GET reports both the
-# saved value and the value the running process actually
-# booted with, and the card says so. "openai" is stored as
-# the ABSENCE of the line. Gemini TTS / voices are NOT part
-# of this gate.
-
-@app.get("/api/settings/generate-chain")
-def generate_chain_status():
-    if not _require_admin():
-        return jsonify({"error": "admin ပဲ ရပါတယ်"}), 403
-    from pipeline import generate_chain
-    saved = ""
-    try:
-        env_path = ROOT / ".env"
-        if env_path.exists():
-            for line in env_path.read_text(
-                    encoding="utf-8").splitlines():
-                line = line.strip()
-                if line.startswith("GENERATE_CHAIN="):
-                    saved = line.split("=", 1)[1].strip() \
-                        .strip('"').strip("'").lower()
-                    break
-    except Exception:
-        saved = ""
-    return jsonify({
-        "saved": "legacy" if saved == "legacy" else "openai",
-        "effective": generate_chain.generate_mode()})
-
-
-@app.post("/api/settings/generate-chain")
-def generate_chain_save():
-    if not _require_admin():
-        return jsonify({"error": "admin ပဲ ရပါတယ်"}), 403
-    data = request.get_json(force=True) or {}
-    chain = (data.get("chain") or "").strip().lower()
-    if chain not in ("openai", "legacy"):
-        return jsonify({"error": "chain မမှန်ပါ — openai သို့မဟုတ် legacy ဖြစ်ရပါမယ်"}), 400
-    if chain == "legacy":
-        _env_write("GENERATE_CHAIN", "legacy")
-    else:
-        _env_remove("GENERATE_CHAIN")
-    return jsonify({"ok": True, "saved": chain})
-
-
-# ---------- Translation model choice (build 276) ----------
-# Which OpenAI model HEADS the translation walk (the batch/
-# chunk walk and the per-segment rescue share
-# pipeline/openai_translate.translate_all, so both follow
-# this one choice). "current" (the default) is the pre-276
-# walk — gpt-4o-mini -> gpt-4.1-mini — stored as the ABSENCE
-# of the line. "luna" heads the walk with GPT-6 Luna; a 404
-# on Luna falls through to gpt-4o-mini inside the walk, so
-# the choice can never fail a job by itself. Script
-# generation (build 269's gate above) does NOT follow this
-# choice. Like the chain gates, the choice is read ONCE at
-# pipeline import — this endpoint only saves it for the
-# NEXT app start, and the GET reports both the saved value
-# and the value the running process actually booted with.
-# Build 279: two more choices — "sol" heads the OpenAI walk
-# with GPT-6.1 Sol (Luna's rules), and "gemini" steers the
-# whole translation walk to the Gemini builder
-# (translate_segments routes it; NO silent fallback — with
-# no Gemini key configured, jobs fail loudly at zero
-# charge). The GET also reports whether a Gemini key is
-# configured, so the card can warn before the owner picks
-# the engine.
-
-@app.get("/api/settings/translate-model")
-def translate_model_status():
-    if not _require_admin():
-        return jsonify({"error": "admin ပဲ ရပါတယ်"}), 403
-    from pipeline import gemini_translate, openai_translate
-    saved = ""
-    try:
-        env_path = ROOT / ".env"
-        if env_path.exists():
-            for line in env_path.read_text(
-                    encoding="utf-8").splitlines():
-                line = line.strip()
-                if line.startswith("TRANSLATE_MODEL="):
-                    saved = line.split("=", 1)[1].strip() \
-                        .strip('"').strip("'").lower()
-                    break
-    except Exception:
-        saved = ""
-    try:
-        gemini_key = bool(gemini_translate.key_configured())
-    except Exception:
-        gemini_key = False
-    return jsonify({
-        "saved": saved if saved in ("luna", "sol", "gemini")
-        else "current",
-        "effective": openai_translate.model_choice(),
-        "gemini_key": gemini_key})
-
-
-@app.post("/api/settings/translate-model")
-def translate_model_save():
-    if not _require_admin():
-        return jsonify({"error": "admin ပဲ ရပါတယ်"}), 403
-    data = request.get_json(force=True) or {}
-    model = (data.get("model") or "").strip().lower()
-    if model not in ("current", "luna", "sol", "gemini"):
-        return jsonify({"error": "model မမှန်ပါ — current, luna, sol သို့မဟုတ် gemini ဖြစ်ရပါမယ်"}), 400
-    if model == "current":
-        _env_remove("TRANSLATE_MODEL")
-    else:
-        _env_write("TRANSLATE_MODEL", model)
-    return jsonify({"ok": True, "saved": model})
 
 
 # ---------- Off-host backup (build 273) ----------
@@ -5508,68 +3322,6 @@ def backup_run_now():
     return jsonify({"ok": res["ok"], "error": res["error"]})
 
 
-# ---------- OpenRouter key (server-side only, same rules) ----------
-
-@app.get("/api/settings/openrouter-key")
-def openrouter_key_status():
-    if not _require_admin():
-        return jsonify({"error": "admin ပဲ ရပါတယ်"}), 403
-    from pipeline import openrouter_translate
-    return jsonify({"configured": openrouter_translate.key_configured()})
-
-
-@app.post("/api/settings/openrouter-key")
-def openrouter_key_save():
-    if not _require_admin():
-        return jsonify({"error": "admin ပဲ ရပါတယ်"}), 403
-    data = request.get_json(force=True) or {}
-    key = (data.get("key") or "").strip()
-    ok_format = key.startswith("sk-or-") and 20 <= len(key) <= 200 \
-        and all(ch.isalnum() or ch in "._-" for ch in key)
-    if not ok_format:
-        return jsonify({"error": "key မမှန်ပါ — OpenRouter key (sk-or- နဲ့ စတာ) ဖြစ်ရပါမယ်"}), 400
-    _env_write("OPENROUTER_API_KEY", key)
-    return jsonify({"ok": True, "configured": True})
-
-
-@app.delete("/api/settings/openrouter-key")
-def openrouter_key_delete():
-    if not _require_admin():
-        return jsonify({"error": "admin ပဲ ရပါတယ်"}), 403
-    _env_remove("OPENROUTER_API_KEY")
-    return jsonify({"ok": True, "configured": False})
-
-
-@app.get("/api/settings/xkiro-key")
-def xkiro_key_status():
-    if not _require_admin():
-        return jsonify({"error": "admin ပဲ ရပါတယ်"}), 403
-    from pipeline import xkiro_translate
-    return jsonify({"configured": xkiro_translate.key_configured()})
-
-
-@app.post("/api/settings/xkiro-key")
-def xkiro_key_save():
-    if not _require_admin():
-        return jsonify({"error": "admin ပဲ ရပါတယ်"}), 403
-    data = request.get_json(force=True) or {}
-    key = (data.get("key") or "").strip()
-    ok_format = 20 <= len(key) <= 200 \
-        and all(ch.isalnum() or ch in "._-" for ch in key)
-    if not ok_format:
-        return jsonify({"error": "key မမှန်ပါ — xKiro key ဖြစ်ရပါမယ်"}), 400
-    _env_write("XKIRO_API_KEY", key)
-    return jsonify({"ok": True, "configured": True})
-
-
-@app.delete("/api/settings/xkiro-key")
-def xkiro_key_delete():
-    if not _require_admin():
-        return jsonify({"error": "admin ပဲ ရပါတယ်"}), 403
-    _env_remove("XKIRO_API_KEY")
-    return jsonify({"ok": True, "configured": False})
-
-
 # ---------- Groq transcription (build 259) ----------
 # The Groq key lives in .env exactly like the other keys
 # (chmod 600, never in git) and is NEVER returned — only
@@ -5617,8 +3369,7 @@ def groq_key_delete():
 def groq_save():
     if not _require_admin():
         return jsonify({"error": "admin ပဲ ရပါတယ်"}), 403
-    # Partial save, same shape as the ElevenLabs settings
-    # post: each PRESENT field is validated then written;
+    # Partial save: each PRESENT field is validated then written;
     # absent fields keep their saved values.
     data = request.get_json(force=True) or {}
     from pipeline import groq_transcribe
@@ -5630,326 +3381,12 @@ def groq_save():
                     "model": groq_transcribe.get_model()})
 
 
-# ---------- ElevenLabs premium voices (build 205) ----------
-# The owner's ElevenLabs key + voice registry live in .env
-# exactly like the other keys (chmod 600, never in git). The key
-# value is NEVER returned — only whether one is configured. Voice
-# ids + display names are not secrets and ARE returned, but only
-# through these /api/settings/* routes, which the accounts guard
-# restricts to admins; customers never see them here (they see
-# the names alone, in the picker, and only when configured).
-
-def _el_status_voices():
-    """Registry entries for the Admin card (build 207): tag/desc
-    always present, plus whether a preview clip exists."""
-    return [{**v, "tag": v.get("tag", ""), "desc": v.get("desc", ""),
-             "preview": elevenlabs_tts.preview_path_el(
-                 v["id"]).exists()}
-            for v in elevenlabs_tts.get_voices()]
-
-
-@app.get("/api/settings/elevenlabs")
-def elevenlabs_status():
-    if not _require_admin():
-        return jsonify({"error": "admin ပဲ ရပါတယ်"}), 403
-    return jsonify({
-        "configured": elevenlabs_tts.key_configured(),
-        "model": elevenlabs_tts.get_model(),
-        "credits_per_min": elevenlabs_tts.credits_per_min(),
-        "access": elevenlabs_tts.get_access_mode(),
-        "test_users": elevenlabs_tts.get_test_users(),
-        "commentary_credits_per_min": _commentary_credits_per_min(),
-        "captions_credits_per_min": _captions_credits_per_min(),
-        "download_credits_per_min": _download_credits_per_min(),
-        "referral_reward_credits": _referral_reward_credits(),
-        "max_video_minutes": _max_video_minutes(),
-        "voices": _el_status_voices()})
-
-
-@app.post("/api/settings/elevenlabs-key")
-def elevenlabs_key_save():
-    if not _require_admin():
-        return jsonify({"error": "admin ပဲ ရပါတယ်"}), 403
-    data = request.get_json(force=True) or {}
-    key = (data.get("key") or "").strip()
-    ok_format = key.startswith("sk_") and 20 <= len(key) <= 200 \
-        and all(ch.isalnum() or ch in "._-" for ch in key)
-    if not ok_format:
-        return jsonify({"error": "key မမှန်ပါ — ElevenLabs key (sk_ နဲ့ စတာ) ဖြစ်ရပါမယ်"}), 400
-    _env_write("ELEVENLABS_API_KEY", key)
-    return jsonify({"ok": True, "configured": True})
-
-
-@app.delete("/api/settings/elevenlabs-key")
-def elevenlabs_key_delete():
-    if not _require_admin():
-        return jsonify({"error": "admin ပဲ ရပါတယ်"}), 403
-    _env_remove("ELEVENLABS_API_KEY")
-    return jsonify({"ok": True, "configured": False})
-
-
-@app.post("/api/settings/elevenlabs")
-def elevenlabs_save():
-    if not _require_admin():
-        return jsonify({"error": "admin ပဲ ရပါတယ်"}), 403
-    # Build 206: partial saves — each PRESENT field is validated
-    # then written; absent fields keep their saved values. The
-    # card sends all four (model, rate, access, test users) at
-    # once; build 205's model+rate-only posts keep working.
-    data = request.get_json(force=True) or {}
-    writes = {}
-    if "model" in data:
-        if data["model"] not in elevenlabs_tts.MODELS:
-            return jsonify({"error": "model မမှန်ပါ"}), 400
-        writes["ELEVENLABS_MODEL"] = data["model"]
-    if "credits_per_min" in data:
-        try:
-            rate = int(data["credits_per_min"])
-        except (TypeError, ValueError):
-            return jsonify({"error": "credit နှုန်း မမှန်ပါ"}), 400
-        if not 1 <= rate <= 100:
-            return jsonify({"error": "credit နှုန်း 1–100 အတွင်း ဖြစ်ရပါမယ်"}), 400
-        writes["ELEVENLABS_CREDITS_PER_MIN"] = str(rate)
-    if "access" in data:
-        if data["access"] not in elevenlabs_tts.ACCESS_MODES:
-            return jsonify({"error": "သုံးခွင့် ပုံစံ မမှန်ပါ"}), 400
-        writes["ELEVENLABS_ACCESS"] = data["access"]
-    if "commentary_credits_per_min" in data:
-        try:
-            crate = int(data["commentary_credits_per_min"])
-        except (TypeError, ValueError):
-            return jsonify({"error": "credit နှုန်း မမှန်ပါ"}), 400
-        if not 1 <= crate <= 100:
-            return jsonify({"error":
-                            "credit နှုန်း 1–100 အတွင်း "
-                            "ဖြစ်ရပါမယ်"}), 400
-        writes["COMMENTARY_CREDITS_PER_MIN"] = str(crate)
-    if "captions_credits_per_min" in data:
-        try:
-            caprate = float(data["captions_credits_per_min"])
-        except (TypeError, ValueError):
-            return jsonify({"error": "credit နှုန်း မမှန်ပါ"}), 400
-        if not 0.05 <= caprate <= 10:
-            return jsonify({"error":
-                            "credit နှုန်း 0.05–10 အတွင်း "
-                            "ဖြစ်ရပါမယ်"}), 400
-        writes["CAPTIONS_CREDITS_PER_MIN"] = str(caprate)
-    if "download_credits_per_min" in data:
-        try:
-            dlrate = int(data["download_credits_per_min"])
-        except (TypeError, ValueError):
-            return jsonify({"error": "credit နှုန်း မမှန်ပါ"}), 400
-        if not 1 <= dlrate <= 1000:
-            return jsonify({"error":
-                            "credit နှုန်း 1–1000 အတွင်း "
-                            "ဖြစ်ရပါမယ်"}), 400
-        writes["DOWNLOAD_CREDITS_PER_MIN"] = str(dlrate)
-    if "referral_reward_credits" in data:
-        try:
-            refamt = int(data["referral_reward_credits"])
-        except (TypeError, ValueError):
-            return jsonify({"error": "credit ဆု မမှန်ပါ"}), 400
-        if not 0 <= refamt <= 1000:
-            return jsonify({"error":
-                            "credit ဆု 0–1000 အတွင်း "
-                            "ဖြစ်ရပါမယ်"}), 400
-        writes["REFERRAL_REWARD_CREDITS"] = str(refamt)
-    if "max_video_minutes" in data:
-        try:
-            maxmin = int(data["max_video_minutes"])
-        except (TypeError, ValueError):
-            return jsonify({"error":
-                            "video အရှည် ကန့်သတ် မမှန်ပါ"}), 400
-        if not 1 <= maxmin <= 120:
-            return jsonify({"error":
-                            "video အရှည် ကန့်သတ် 1–120 "
-                            "အတွင်း ဖြစ်ရပါမယ်"}), 400
-        writes["MAX_VIDEO_MINUTES"] = str(maxmin)
-    if "test_users" in data:
-        users, uerr = elevenlabs_tts.parse_test_users(
-            data["test_users"])
-        if uerr:
-            return jsonify({"error": uerr}), 400
-        writes["ELEVENLABS_TEST_USERS"] = ",".join(users)
-    if not writes:
-        return jsonify({"error": "သိမ်းစရာ ဆက်တင် မပါပါ"}), 400
-    for k, v in writes.items():
-        _env_write(k, v)
-    return jsonify({"ok": True,
-                    "model": elevenlabs_tts.get_model(),
-                    "credits_per_min":
-                        elevenlabs_tts.credits_per_min(),
-                    "access": elevenlabs_tts.get_access_mode(),
-                    "test_users": elevenlabs_tts.get_test_users(),
-                    "commentary_credits_per_min":
-                        _commentary_credits_per_min(),
-                    "captions_credits_per_min":
-                        _captions_credits_per_min(),
-                    "download_credits_per_min":
-                        _download_credits_per_min(),
-                    "referral_reward_credits":
-                        _referral_reward_credits(),
-                    "max_video_minutes":
-                        _max_video_minutes()})
-
-
-def _el_validate_entry(data):
-    """Validate one registry entry (build 214: shared by the
-    single-add route and the bulk import so both apply EXACTLY
-    the same rules). Returns (entry, None) or (None, error) —
-    the entry stores tag/desc only when non-empty, so a plain
-    {id, name} keeps the build-205 shape exactly."""
-    if not isinstance(data, dict):
-        return None, "entry ပုံစံ မမှန်ပါ (object ဖြစ်ရပါမယ်)"
-    vid = data.get("id")
-    vid = vid.strip() if isinstance(vid, str) else ""
-    name = data.get("name")
-    name = name.strip() if isinstance(name, str) else ""
-    tag = data.get("tag")
-    tag = tag.strip() if isinstance(tag, str) else ""
-    desc = data.get("desc")
-    desc = desc.strip() if isinstance(desc, str) else ""
-    if not vid or len(vid) > 64 \
-            or not all(ch.isalnum() or ch in "_-" for ch in vid):
-        return None, "Voice ID မမှန်ပါ"
-    if not name or len(name) > 60:
-        return None, "အသံ နာမည် ထည့်ပါ (အများဆုံး 60 လုံး)"
-    if len(tag) > 40:
-        return None, "ပုံစံ (tag) ရှည်လွန်းပါတယ် — အများဆုံး 40 လုံး"
-    if len(desc) > 160:
-        return None, "ရှင်းလင်းချက် ရှည်လွန်းပါတယ် — အများဆုံး 160 လုံး"
-    entry = {"id": vid, "name": name}
-    if tag:
-        entry["tag"] = tag
-    if desc:
-        entry["desc"] = desc
-    return entry, None
-
-
-@app.post("/api/settings/elevenlabs-voices")
-def elevenlabs_voice_add():
-    if not _require_admin():
-        return jsonify({"error": "admin ပဲ ရပါတယ်"}), 403
-    data = request.get_json(force=True) or {}
-    entry, err = _el_validate_entry(data)
-    if err:
-        return jsonify({"error": err}), 400
-    vid = entry["id"]
-    # Build 207: re-adding an id replaces the WHOLE entry (the
-    # edit path).
-    voices = [v for v in elevenlabs_tts.get_voices()
-              if v["id"] != vid]
-    voices.append(entry)
-    _env_write("ELEVENLABS_VOICES",
-               json.dumps(voices, ensure_ascii=False))
-    # Build 207: synthesize the library preview right away.
-    # Best-effort — the voice stays saved either way; the admin
-    # gets a polite note (and the regenerate button) on failure.
-    preview_ok = elevenlabs_tts.generate_preview(vid)
-    resp = {"ok": True, "voices": voices, "preview": preview_ok}
-    if not preview_ok:
-        resp["note"] = ("အသံ သိမ်းပြီးပါပြီ — ဒါပေမဲ့ preview အသံ "
-                        "ထုတ်လို့ မရသေးပါ။ API key စစ်ပြီး «preview "
-                        "ထုတ်ရန်» ခလုတ်နဲ့ ပြန်စမ်းနိုင်ပါတယ်")
-    return jsonify(resp)
-
-
-EL_REGISTRY_CAP = 200
-
-
-@app.post("/api/settings/elevenlabs-voices-bulk")
-def elevenlabs_voices_bulk():
-    """Bulk-import registry voices (build 214): the owner
-    pastes a JSON array of {id, name, tag?, desc?} entries —
-    e.g. a whole sampled voice library — and every valid entry
-    is merged by id (existing id replaced, new id appended).
-    Invalid entries are skipped and reported per index; the
-    registry is capped at EL_REGISTRY_CAP entries. NO preview
-    is generated here: previews for imported voices generate
-    lazily on first request (see the /voice-previews route),
-    so importing 58 voices costs zero ElevenLabs calls. The
-    API key is never part of the request or the response."""
-    if not _require_admin():
-        return jsonify({"error": "admin ပဲ ရပါတယ်"}), 403
-    data = request.get_json(force=True, silent=True)
-    if isinstance(data, dict) and isinstance(
-            data.get("voices"), list):
-        data = data["voices"]
-    if not isinstance(data, list):
-        return jsonify({"error": "JSON array ဖြစ်ရပါမယ် — "
-                                 "[{\"id\": \"…\", \"name\": \"…\"}, …]"}), 400
-    voices = elevenlabs_tts.get_voices()
-    by_id = {v["id"]: i for i, v in enumerate(voices)}
-    imported = 0
-    skipped = []
-    for i, raw in enumerate(data):
-        entry, err = _el_validate_entry(raw)
-        if err:
-            skipped.append({"index": i, "reason": err})
-            continue
-        vid = entry["id"]
-        if vid in by_id:
-            voices[by_id[vid]] = entry
-        elif len(voices) >= EL_REGISTRY_CAP:
-            skipped.append({"index": i,
-                            "reason": "အသံ စာရင်း ပြည့်နေပါပြီ "
-                                      f"(အများဆုံး {EL_REGISTRY_CAP} ခု)"})
-            continue
-        else:
-            by_id[vid] = len(voices)
-            voices.append(entry)
-        imported += 1
-    if imported:
-        _env_write("ELEVENLABS_VOICES",
-                   json.dumps(voices, ensure_ascii=False))
-    return jsonify({"ok": True, "imported": imported,
-                    "skipped": skipped, "voices": voices})
-
-
-@app.post("/api/settings/elevenlabs-voices/preview")
-def elevenlabs_voice_preview_regen():
-    """(Re)generate one voice's library preview clip (build
-    207). Best-effort like the add-time generation: failure
-    leaves the voice untouched and says so politely."""
-    if not _require_admin():
-        return jsonify({"error": "admin ပဲ ရပါတယ်"}), 403
-    data = request.get_json(force=True, silent=True) or {}
-    vid = (data.get("id") or "").strip()
-    if not elevenlabs_tts.find_voice(vid):
-        return jsonify({"error": "အဲဒီ အသံ မရှိပါ"}), 404
-    ok = elevenlabs_tts.generate_preview(vid)
-    resp = {"ok": True, "preview": ok,
-            "voices": elevenlabs_tts.get_voices()}
-    if not ok:
-        resp["note"] = ("preview အသံ ထုတ်လို့ မရပါ — API key နဲ့ "
-                        "အင်တာနက် စစ်ပြီး ပြန်စမ်းပါ")
-    return jsonify(resp)
-
-
-@app.delete("/api/settings/elevenlabs-voices")
-def elevenlabs_voice_remove():
-    if not _require_admin():
-        return jsonify({"error": "admin ပဲ ရပါတယ်"}), 403
-    data = request.get_json(force=True, silent=True) or {}
-    vid = (data.get("id") or "").strip()
-    voices = [v for v in elevenlabs_tts.get_voices()
-              if v["id"] != vid]
-    _env_write("ELEVENLABS_VOICES",
-               json.dumps(voices, ensure_ascii=False))
-    # Build 207: the removed voice's preview clip goes with it.
-    try:
-        elevenlabs_tts.preview_path_el(vid).unlink(missing_ok=True)
-    except Exception:
-        pass
-    return jsonify({"ok": True, "voices": voices})
-
-
-# ---------- Telegram delivery (commercial direction) ----------
+# ---------- Telegram delivery ----------
 # Finished videos can be sent straight to Telegram users from the
 # app. Telegram's rule: a bot may only message people who messaged
 # it first, so recipients are people who pressed Start on the bot
 # (pipeline.telegram_send polls for them). The bot token is set
-# here, stored in .env like the Gemini key, never returned.
+# here, stored in .env, never returned.
 
 def _env_write(key, value):
     """Set one .env key via pipeline.envfile (build 192): the
@@ -5975,7 +3412,7 @@ def telegram_status():
     info = {"configured": bool(tg.token()), "bot": None,
             "recipients": len(tg.recipients()),
             "poller": tg.poller_status(), "payinfo": _pay_info(),
-            "bot_open": _bot_open(), "wall_flip": _wall_flip()}
+            "wall_flip": _wall_flip()}
     if info["configured"]:
         try:
             info["bot"] = (tg.get_me() or {}).get("username")
@@ -6072,74 +3509,30 @@ def telegram_api_delete():
                     "api_hash_set": False, "mode": "cloud"})
 
 
-# ---------- VPN tunnel for Gemini/OpenAI (build 189) ----------
-# Direct Gemini is location-blocked and direct OpenAI is
-# territory-blocked from this VPS — Google/OpenAI judge the
-# caller's IP country. The owner pastes a node from his own
-# V2Ray subscription here (a vless:// or vmess:// share link, or
-# a subscription URL); pipeline/tunnel.py parses it at save time
-# into a sing-box client config (tun-singbox.json in the app dir,
-# chmod 600; builds 189/190 rendered for xray-core, which refuses
-# plain vless nodes — build 191 swapped the engine to sing-box),
+# ---------- VPN tunnel (build 189; Groq only since build 297) ----------
+# Direct Groq is 403-blocked from this VPS, so the tunnel is
+# kept for Groq transcription only (owner decision 2026-12-09).
+# The owner pastes a node from his own V2Ray subscription here
+# (a vless:// or vmess:// share link, or a subscription URL);
+# pipeline/tunnel.py parses it at save time into a sing-box
+# client config (tun-singbox.json in the app dir, chmod 600;
+# builds 189/190 rendered for xray-core, which refuses plain
+# vless nodes — build 191 swapped the engine to sing-box),
 # and deploy/activate-settings.sh runs sing-box with it: one
-# mixed SOCKS/HTTP proxy inbound on 127.0.0.1, used ONLY by the
-# Gemini/OpenAI clients, only after an egress check through the
+# mixed SOCKS/HTTP proxy inbound on 127.0.0.1, used ONLY by
+# the Groq client, only after an egress check through the
 # proxy has passed (VT_TUNNEL_PROXY + VT_TUNNEL_CONF_SHA in
 # .env — written by the bootstrap, never from this UI). The
 # pasted link is a credential: it is stored base64'd in .env
 # (chmod 600) exactly like the other keys, and no endpoint ever
 # returns it or the config — only whether a node is configured,
-# its label, whether the tunnel is verified up, the exit
-# country, and the engines' last probe verdicts.
-
-@app.get("/api/settings/tunnel")
-def tunnel_status():
-    if not _require_admin():
-        return jsonify({"error": "admin ပဲ ရပါတယ်"}), 403
-    from pipeline import tunnel
-    info = tunnel.status()
-    try:
-        probe = json.loads((ROOT / ".translate_probe.json")
-                           .read_text(encoding="utf-8"))
-        info["gemini_ok"] = probe.get("gemini_ok")
-        info["openai_ok"] = probe.get("openai_ok")
-        info["probe_ts"] = probe.get("ts")
-    except Exception:
-        info["gemini_ok"] = None
-        info["openai_ok"] = None
-        info["probe_ts"] = None
-    return jsonify(info)
+# its label, whether the tunnel is verified up, and the exit
+# country.
 
 
-@app.post("/api/settings/tunnel")
-def tunnel_save():
-    if not _require_admin():
-        return jsonify({"error": "admin ပဲ ရပါတယ်"}), 403
-    from pipeline import tunnel
-    data = request.get_json(force=True, silent=True) or {}
-    raw = (data.get("link") or "").strip()
-    if not raw:
-        return jsonify({"error": "အရင် link သို့မဟုတ် subscription URL ထည့်ပါ"}), 400
-    if len(raw) > 100_000:
-        return jsonify({"error": "ထည့်တာ ကြီးလွန်းပါတယ် — link တစ်ခုပဲ ထည့်ပါ"}), 400
-    try:
-        res = tunnel.save_link(raw)
-    except ValueError as e:
-        return jsonify({"error": str(e)}), 400
-    info = tunnel.status()
-    info.update({"ok": True, **res})
-    return jsonify(info)
 
 
-@app.delete("/api/settings/tunnel")
-def tunnel_delete():
-    if not _require_admin():
-        return jsonify({"error": "admin ပဲ ရပါတယ်"}), 403
-    from pipeline import tunnel
-    tunnel.clear()
-    info = tunnel.status()
-    info["ok"] = True
-    return jsonify(info)
+
 
 
 # ---------- Bilibili login session (build 236) ----------
@@ -6229,55 +3622,11 @@ def bilibili_delete():
     return jsonify(info)
 
 
-# ---------- Apps Script bridge (server-side only, build 137) ----------
-# The owner's AutoTranslate.gs Web App URL + WEB_SECRET. Same rules as
-# the Gemini/OpenAI keys: admin-only (each handler checks
-# _require_admin() itself since build 274), stored in the project
-# .env (chmod 600, never in git), and no endpoint ever returns the
-# secret — only whether a URL + secret are configured. The URL alone
-# is also never returned: knowing it without the secret is useless,
-# and returning it would leak the owner's script deployment.
-
-@app.get("/api/settings/apps-script")
-def apps_script_status():
-    if not _require_admin():
-        return jsonify({"error": "admin ပဲ ရပါတယ်"}), 403
-    from pipeline import apps_script_translate
-    return jsonify({"configured": apps_script_translate.configured()})
-
-
-@app.post("/api/settings/apps-script")
-def apps_script_save():
-    if not _require_admin():
-        return jsonify({"error": "admin ပဲ ရပါတယ်"}), 403
-    data = request.get_json(force=True) or {}
-    url = (data.get("url") or "").strip()
-    secret = (data.get("secret") or "").strip()
-    ok_url = url.startswith("https://script.google.com/macros/s/") \
-        and url.endswith("/exec") and 40 <= len(url) <= 300
-    if not ok_url:
-        return jsonify({"error": "URL မမှန်ပါ — Apps Script Web App URL (script.google.com/macros/s/…/exec) ဖြစ်ရပါမယ်"}), 400
-    if not (8 <= len(secret) <= 200) or any(ch.isspace() for ch in secret):
-        return jsonify({"error": "secret မမှန်ပါ — စာလုံး ၈ လုံး အထက်, space မပါရပါ"}), 400
-    _env_write("APPS_SCRIPT_URL", url)
-    _env_write("APPS_SCRIPT_SECRET", secret)
-    return jsonify({"ok": True, "configured": True})
-
-
-@app.delete("/api/settings/apps-script")
-def apps_script_delete():
-    if not _require_admin():
-        return jsonify({"error": "admin ပဲ ရပါတယ်"}), 403
-    _env_remove("APPS_SCRIPT_URL")
-    _env_remove("APPS_SCRIPT_SECRET")
-    return jsonify({"ok": True, "configured": False})
-
-
 def _own_tg_chats(user, job=None):
     """Telegram chats this user may send videos to: ONLY their own
     (build 159 — a finished video must never land in a stranger's
-    Telegram). Own = the account's linked chat; a bot-submitted
-    job's origin chat; and for the owner, the fixed admin chat."""
+    Telegram). Own = the account's linked chat; and for the
+    owner, the fixed admin chat."""
     from pipeline import telegram_send as tg
     chats = set()
     if user:
@@ -6343,22 +3692,8 @@ def _auto_recover_lockout():
 _auto_recover_lockout()
 
 
-def _stats_reset_once_162():
-    """One-time (build 162, owner order): the produced-video counts
-    restart from 0 when this build first starts. A marker file in
-    the app dir (server-side, survives deploys) makes it one-time;
-    the board's own reset button covers future resets."""
-    try:
-        marker = ROOT / ".stats_reset_162"
-        if not marker.exists():
-            from pipeline import api_stats
-            api_stats.reset()
-            marker.write_text("build162", encoding="utf-8")
-    except Exception:
-        pass
 
 
-_stats_reset_once_162()
 
 
 def _current_user():
@@ -6376,12 +3711,6 @@ def _accounts_guard():
         return None
     path = request.path
     if not path.startswith("/api/") or path.startswith("/api/auth/"):
-        return None
-    if path.startswith("/api/v1/"):
-        # Build 224: the reseller API authenticates with its
-        # own Bearer token inside the routes (_api_user) — the
-        # web session guard must neither substitute for it nor
-        # block it. The two auth paths never mix.
         return None
     if path == "/api/version":
         # Public by design (build 274): a bare build string —
@@ -6433,96 +3762,12 @@ def _set_session(resp, token):
     return resp
 
 
-_REG_ATTEMPTS = {}
-_REG_LOCK = threading.Lock()
-_REG_LIMIT = 10
-_REG_WINDOW_S = 3600
 
 
-def _reg_throttled(ip):
-    """At most 10 registrations per hour per source — account
-    farming is the cheapest abuse there is.
-
-    Build 202 (audit V03): this helper existed but was never
-    called; auth_register now checks it FIRST, before any
-    password hashing or account creation. The check-and-append
-    is atomic under _REG_LOCK (Waitress serves from 8 threads,
-    so an unlocked check could be raced past the budget), and
-    every access prunes expired hits and drops keys whose last
-    hit aged out, so the table cannot grow without bound. The
-    state is process-local BY DESIGN: the app runs as a single
-    Waitress process, so an in-memory table is the whole
-    picture — a multi-process deployment would need a shared
-    store instead."""
-    now = time.time()
-    with _REG_LOCK:
-        for key in list(_REG_ATTEMPTS):
-            live = [t for t in _REG_ATTEMPTS[key]
-                    if now - t < _REG_WINDOW_S]
-            if live:
-                _REG_ATTEMPTS[key] = live
-            else:
-                del _REG_ATTEMPTS[key]
-        hits = _REG_ATTEMPTS.setdefault(ip, [])
-        hits.append(now)
-        return len(hits) > _REG_LIMIT
 
 
-def _reg_retry_after(ip):
-    """Seconds until the oldest in-window registration hit from
-    this source expires (0 when the source is not throttled) —
-    the advisory wait handed back with the 429."""
-    now = time.time()
-    with _REG_LOCK:
-        hits = [t for t in _REG_ATTEMPTS.get(ip, [])
-                if now - t < _REG_WINDOW_S]
-    if len(hits) <= _REG_LIMIT:
-        return 0
-    return max(1, int(hits[0] + _REG_WINDOW_S - now) + 1)
 
 
-@app.post("/api/auth/register")
-def auth_register():
-    # Build 202 (audit V03): throttle FIRST — before hashing or
-    # account work. Password hashing is deliberately expensive
-    # (scrypt), so an unthrottled register endpoint is a CPU
-    # amplifier as well as a farming hole. Keyed by _client_ip()
-    # — the Caddy-appended last X-Forwarded-For entry, the same
-    # identity the login lockout trusts — so rotating the
-    # client-supplied earlier entries cannot reset the budget.
-    ip = _client_ip()
-    if _reg_throttled(ip):
-        retry = _reg_retry_after(ip)
-        resp = jsonify({
-            "error": "မှတ်ပုံတင် ကြိုးစားမှု များလွန်းနေပါတယ် — "
-                     "ခဏ စောင့်ပြီး ပြန် စမ်းပါ",
-            "retry_after": retry})
-        if retry:
-            resp.headers["Retry-After"] = str(retry)
-        return resp, 429
-    data = request.get_json(force=True, silent=True) or {}
-    # Build 221: optional referral code — validated BEFORE the
-    # account exists: an unknown code refuses the signup with a
-    # clear message (fix it or clear the field and retry); a
-    # known code stamps referred_by on the new account in the
-    # same insert. An empty field is a plain signup, unchanged.
-    referred_by = None
-    ref_code = (data.get("referral_code") or "").strip()
-    if ref_code:
-        inviter = accounts.user_for_referral_code(ref_code)
-        if not inviter:
-            return jsonify({"error":
-                            "referral code မတွေ့ပါ — ပြန်စစ် "
-                            "ထည့်ပါ၊ မရှိရင် ဖြုတ်ပြီး "
-                            "ဆက်လုပ်ပါ"}), 400
-        referred_by = inviter["id"]
-    user, err = accounts.create_user(data.get("username"),
-                                     data.get("password"),
-                                     referred_by=referred_by)
-    if err:
-        return jsonify({"error": err}), 400
-    return _set_session(jsonify({"user": user}),
-                        accounts.new_session(user["id"]))
 
 
 def _client_ip():
@@ -6825,144 +4070,10 @@ def auth_google():
     return resp
 
 
-_PROBE = {"running": False}
-_PROBE_LOCK = threading.Lock()
-_BOOT_TS = time.time()
 
 
-def _run_translate_probe():
-    """Live translation self-test (one short Chinese sentence):
-    can the LLM engines produce Myanmar right now? Result
-    cached to .translate_probe.json for /api/auth/me. Build
-    231: the free-chain legs are gone with the chain itself —
-    the probe now covers the LLM routes only."""
-    try:
-        from pipeline import gemini_translate
-        res = {"ts": time.time(), "gemini_ok": None}
-        sample = "你好，这是一个测试。"
-
-        try:
-            if gemini_translate.key_configured():
-                by = gemini_translate.translate_all(
-                    [{"start": 0.0, "end": 1.0, "text": sample}])
-                out = by.get(0) or ""
-                res["gemini_ok"] = bool(out) and \
-                    any("\u1000" <= c <= "\u109f" for c in out)
-            else:
-                res["gemini_ok"] = False
-        except Exception as e:
-            res["gemini_ok"] = False
-            # Build 197: the Gemini walk records a body snippet
-            # per attempt; 500 chars cut off before the later
-            # models, so the cap is raised modestly to keep the
-            # discriminating attempts visible.
-            res["gemini_err"] = str(e)[:1200]
-        if not res.get("gemini_ok"):
-            # Build 164: when generateContent 404s everywhere, ask
-            # the project what it CAN see — the model catalogue is
-            # the ground truth for the next fix.
-            try:
-                names, lerr = gemini_translate.list_models()
-                res["gemini_models"] = names[:25]
-                if lerr:
-                    res["gemini_models_err"] = lerr[:200]
-            except Exception as e:
-                res["gemini_models_err"] = str(e)[:200]
-        try:
-            from pipeline import openai_translate
-            if openai_translate.key_configured():
-                by = openai_translate.translate_all(
-                    [{"start": 0.0, "end": 1.0, "text": sample}])
-                out = by.get(0) or ""
-                res["openai_ok"] = bool(out) and \
-                    any("\u1000" <= c <= "\u109f" for c in out)
-            else:
-                res["openai_ok"] = False
-        except Exception as e:
-            res["openai_ok"] = False
-            res["openai_err"] = str(e)[:200]
-        try:
-            from pipeline import openrouter_translate
-            if openrouter_translate.key_configured():
-                by = openrouter_translate.translate_all(
-                    [{"start": 0.0, "end": 1.0, "text": sample}])
-                out = by.get(0) or ""
-                res["openrouter_ok"] = bool(out) and \
-                    any("\u1000" <= c <= "\u109f" for c in out)
-            else:
-                res["openrouter_ok"] = False
-        except Exception as e:
-            res["openrouter_ok"] = False
-            res["openrouter_err"] = str(e)[:400]
-        try:
-            res["openrouter_model"] = (
-                (ROOT / ".openrouter_last_model").read_text(
-                    encoding="utf-8").strip() or None)
-        except Exception:
-            res["openrouter_model"] = None
-        try:
-            from pipeline import xkiro_translate
-            if xkiro_translate.key_configured():
-                by = xkiro_translate.translate_all(
-                    [{"start": 0.0, "end": 1.0, "text": sample}])
-                out = by.get(0) or ""
-                res["xkiro_ok"] = bool(out) and \
-                    any("\u1000" <= c <= "\u109f" for c in out)
-            else:
-                res["xkiro_ok"] = False
-        except Exception as e:
-            res["xkiro_ok"] = False
-            res["xkiro_err"] = str(e)[:400]
-        try:
-            res["xkiro_model"] = (
-                (ROOT / ".xkiro_last_model").read_text(
-                    encoding="utf-8").strip() or None)
-        except Exception:
-            res["xkiro_model"] = None
-        try:
-            from pipeline import apps_script_translate
-            if apps_script_translate.configured():
-                by = apps_script_translate.translate_all(
-                    [{"start": 0.0, "end": 1.0, "text": sample}])
-                out = by.get(0) or ""
-                res["apps_script_ok"] = bool(out) and \
-                    any("\u1000" <= c <= "\u109f" for c in out)
-            else:
-                res["apps_script_ok"] = False
-        except Exception as e:
-            res["apps_script_ok"] = False
-            res["apps_script_err"] = str(e)[:200]
-        (ROOT / ".translate_probe.json").write_text(
-            json.dumps(res), encoding="utf-8")
-    except Exception:
-        pass
-    finally:
-        _PROBE["running"] = False
 
 
-def _translate_probe_maybe():
-    pf = ROOT / ".translate_probe.json"
-    data = None
-    try:
-        data = json.loads(pf.read_text(encoding="utf-8"))
-    except Exception:
-        data = None
-    # Stale when older than 6 h OR older than this process: a
-    # fresh deploy must re-probe at once, not serve the previous
-    # build's verdict (build 126's first check hit exactly that).
-    # Build 171: the TTL was 30 min — every re-probe burns real
-    # translation calls from the SAME free-tier quota that real
-    # jobs need (the OpenRouter free endpoints allow only ~50
-    # requests a day), so the health board now refreshes at most
-    # every 6 h instead of starving jobs for a fresher hint.
-    if not data or float(data.get("ts") or 0) < _BOOT_TS \
-            or time.time() - float(data.get("ts") or 0) > 21600:
-        with _PROBE_LOCK:
-            if not _PROBE["running"]:
-                _PROBE["running"] = True
-                threading.Thread(target=_run_translate_probe,
-                                 daemon=True).start()
-    return data
 
 
 @app.get("/api/auth/me")
@@ -6995,50 +4106,7 @@ def auth_me():
                  for fam, fn in _burn._FONT_FILES.items()}
     except Exception:
         fonts = {}
-    i18n = {"probe": _translate_probe_maybe()}
-    # Build 283 (launch cleanup): the stack-state fields —
-    # last_provider (which engine translated last) and the
-    # legacy-chain *_configured flags — are ADMIN-ONLY data.
-    # They used to ship to every caller of this endpoint and
-    # a customer reading the raw JSON could reconstruct the
-    # provider stack; now they are simply omitted for
-    # non-admin callers (the only consumer is the admin
-    # engine board). gemini_configured / openai_configured
-    # stay for everyone, as before.
-    _me = _current_user()
-    _me_admin = bool(_me and _me.get("role") == "admin")
-    try:
-        from pipeline import gemini_translate as _gt
-        i18n["gemini_configured"] = bool(_gt.key_configured())
-    except Exception:
-        i18n["gemini_configured"] = None
-    try:
-        from pipeline import openai_translate as _oa
-        i18n["openai_configured"] = bool(_oa.key_configured())
-    except Exception:
-        i18n["openai_configured"] = None
-    if _me_admin:
-        try:
-            from pipeline import openrouter_translate as _or
-            i18n["openrouter_configured"] = bool(_or.key_configured())
-        except Exception:
-            i18n["openrouter_configured"] = None
-        try:
-            from pipeline import xkiro_translate as _xk
-            i18n["xkiro_configured"] = bool(_xk.key_configured())
-        except Exception:
-            i18n["xkiro_configured"] = None
-        try:
-            from pipeline import apps_script_translate as _as
-            i18n["apps_script_configured"] = bool(_as.configured())
-        except Exception:
-            i18n["apps_script_configured"] = None
-        try:
-            i18n["last_provider"] = (
-                (ROOT / ".translate_good").read_text(
-                    encoding="utf-8").strip() or None)
-        except Exception:
-            i18n["last_provider"] = None
+    i18n = {}
     return jsonify({"user": _current_user(),
                     "admin_claim_open": claim_open,
                     "enforced": ACCOUNTS_ENFORCED,
@@ -7062,50 +4130,8 @@ def auth_change_password():
     return _set_session(resp, accounts.new_session(user["id"]))
 
 
-@app.get("/api/referral")
-def referral_info():
-    """Build 221: the signed-in account's referral block — own
-    code, inviter (if any), referral count, credits earned, and
-    the current reward size so the profile can say exactly what
-    an invite pays."""
-    user = _current_user()
-    if not user:
-        return jsonify({"error": "အရင် login ဝင်ပါ"}), 401
-    stats = accounts.referral_stats(user["id"])
-    if stats is None:
-        return jsonify({"error": "account မတွေ့ပါ"}), 404
-    stats["reward"] = _referral_reward_credits()
-    return jsonify(stats)
 
 
-@app.post("/api/referral/apply")
-def referral_apply():
-    """Build 221: set-once inviter entry from the profile (the
-    path Google-born accounts use — they never saw the register
-    form). Own code refused; unknown code refused; once set it
-    can never be changed."""
-    user = _current_user()
-    if not user:
-        return jsonify({"error": "အရင် login ဝင်ပါ"}), 401
-    data = request.get_json(force=True, silent=True) or {}
-    code = (data.get("code") or "").strip()
-    if not code:
-        return jsonify({"error": "code အရင် ထည့်ပါ"}), 400
-    inviter = accounts.user_for_referral_code(code)
-    if not inviter:
-        return jsonify({"error": "referral code မတွေ့ပါ"}), 400
-    if inviter["id"] == user["id"]:
-        return jsonify({"error":
-                        "ကိုယ့် code ကိုယ် ပြန် ထည့်လို့ "
-                        "မရပါ"}), 400
-    if not accounts.set_referred_by(user["id"], inviter["id"]):
-        return jsonify({"error":
-                        "referral code သတ်မှတ်ပြီးသား "
-                        "ဖြစ်နေပါတယ် — ပြန် ပြောင်းလို့ "
-                        "မရပါ"}), 400
-    stats = accounts.referral_stats(user["id"])
-    stats["reward"] = _referral_reward_credits()
-    return jsonify({"ok": True, **stats})
 
 
 @app.post("/api/auth/setup")
@@ -7167,23 +4193,8 @@ def auth_link_code():
     return jsonify({"code": code})
 
 
-@app.get("/api/admin/api-stats")
-def admin_api_stats():
-    """Which translation API produced how many videos (build 138).
-    Counts live in pipeline/api_stats.py (server-side JSON)."""
-    if not _require_admin():
-        return jsonify({"error": "admin ပဲ ရပါတယ်"}), 403
-    from pipeline import api_stats
-    return jsonify(api_stats.read())
 
 
-@app.post("/api/admin/api-stats/reset")
-def admin_api_stats_reset():
-    """Zero the usage board (build 162). Admin-only, like the read."""
-    if not _require_admin():
-        return jsonify({"error": "admin ပဲ ရပါတယ်"}), 403
-    from pipeline import api_stats
-    return jsonify(api_stats.reset())
 
 
 @app.get("/api/admin/timing-stats")
@@ -7259,193 +4270,18 @@ def admin_golden_check_capture():
     return jsonify({"ok": True, "started": True})
 
 
-def _plans_data():
-    """The Plans figures (build 283; factored out in build
-    284 so the web Plans page and the Telegram bot message
-    share ONE source of truth). EVERY figure is read from
-    the live sources the charge paths themselves use, so a
-    plan display can never drift from what a job actually
-    costs: packages from the PACKAGES table, per-minute
-    rates from the same _*_credits_per_min() helpers as the
-    quotes, the kyat-per-credit ratio derived from the base
-    package (5,000 kyat -> 1,000 credits = 5 kyat per
-    credit), and — build 284 — each package's minute
-    equivalents, floored from those same rates at request
-    time (credits // rate, whole minutes only).
-
-    Premium rows follow the ACCESS MODES, not the caller:
-    the Gemini rows ride along only while GEMINI_ACCESS is
-    "all", the ElevenLabs rows only while ELEVENLABS_ACCESS
-    is "all" — so the day the owner flips a gate open after
-    buying the plan, its prices appear on their own, and
-    while a gate is in test mode no customer is shown a
-    price for a voice they cannot pick."""
-    _base_kyat, (_base_cr, _base_bonus) = \
-        sorted(PACKAGES.items())[0]
-    dub = _standard_credits_per_min()
-    captions = _captions_credits_per_min()
-    commentary = _commentary_credits_per_min()
-    download = _download_credits_per_min()
-    rates = [
-        {"key": "captions", "credits": captions},
-        {"key": "dub", "credits": dub},
-        {"key": "commentary", "credits": commentary},
-        {"key": "download", "credits": download},
-    ]
-    if gemini_tts.get_access_mode() == "all":
-        rates.append({"key": "gemini",
-                      "credits": gemini_tts.credits_per_min()})
-        rates.append({"key": "commentary_gemini",
-                      "credits":
-                          _commentary_gemini_credits_per_min()})
-    if elevenlabs_tts.get_access_mode() == "all":
-        rates.append({"key": "elevenlabs",
-                      "credits":
-                          elevenlabs_tts.credits_per_min()})
-        rates.append({"key": "commentary_elevenlabs",
-                      "credits":
-                          _commentary_elevenlabs_credits_per_min()})
-    return {
-        "kyat_per_credit": _base_kyat // _base_cr,
-        "packages": [{"kyat": k, "credits": v[0], "bonus": v[1],
-                      "minutes": {"dub": v[0] // dub,
-                                  "captions": v[0] // captions,
-                                  "commentary": v[0] // commentary,
-                                  "download": v[0] // download}}
-                     for k, v in sorted(PACKAGES.items())],
-        "rates": rates}
 
 
-@app.get("/api/plans")
-def plans():
-    """The customer Plans display — the data behind the
-    top-up area's Plans page (build 283; Burma Voice plan-
-    page design since build 284). All figures come from
-    _plans_data(), the same live sources the charge paths
-    use; see its docstring."""
-    if ACCOUNTS_ENFORCED and not _current_user():
-        return jsonify({"error": "အရင် login ဝင်ပါ"}), 401
-    return jsonify(_plans_data())
 
 
-@app.post("/api/topup")
-def topup_create():
-    """Customer submits a credit top-up from the WEB app (build 156):
-    amount + transfer screenshot. Mirrors the Telegram bot flow — a
-    pending topups row + proof file under topups/<id>.jpg; the admin
-    decides from the web panel or the Telegram approval card, and
-    decide_topup stays exactly-once across both surfaces."""
-    user = _current_user()
-    if not user:
-        return jsonify({"error": "အရင် login ဝင်ပါ"}), 401
-    # Build 231: a package pick derives the credited amount
-    # from the PACKAGES table (never from the client), so what
-    # approval credits is exactly base+bonus.
-    package_kyat = None
-    pkg_raw = (request.form.get("package") or "").strip()
-    if pkg_raw:
-        try:
-            package_kyat = int(pkg_raw)
-            assert package_kyat in PACKAGES
-        except Exception:
-            return jsonify({"error": "package မမှန်ပါ"}), 400
-        amount = PACKAGES[package_kyat][0]
-    else:
-        try:
-            amount = int(request.form.get("amount") or "")
-            assert 1 <= amount <= 100000
-        except Exception:
-            return jsonify({"error": "credit အရေအတွက် မှန်အောင် "
-                                     "ထည့်ပါ (ဥပမာ 1000)"}), 400
-    f = request.files.get("proof")
-    if not f or not f.filename:
-        return jsonify({"error": "ငွေလွှဲ screenshot ထည့်ပါ"}), 400
-    tdir = ROOT / "topups"
-    tdir.mkdir(exist_ok=True)
-    tag = uuid.uuid4().hex[:12]
-    raw = tdir / f".tmp-{tag}.bin"
-    tmp = tdir / f".tmp-{tag}.jpg"
-    f.save(raw)
-    try:
-        if raw.stat().st_size > 10 * 1024 * 1024:
-            raise ValueError("too big")
-        from PIL import Image
-        with Image.open(raw) as im:
-            im.verify()
-        with Image.open(raw) as im:
-            im.convert("RGB").save(tmp, "JPEG", quality=88)
-    except Exception:
-        raw.unlink(missing_ok=True)
-        tmp.unlink(missing_ok=True)
-        return jsonify({"error": "ပုံ မဟုတ်ပါ (သို့) 10MB ထက် ကြီးနေပါတယ် — "
-                                 "screenshot အစစ် ထည့်ပါ"}), 400
-    raw.unlink(missing_ok=True)
-    tid = accounts.create_topup(user["id"], amount, None,
-                                package_kyat=package_kyat)
-    proof = tdir / f"{tid}.jpg"
-    tmp.replace(proof)
-    accounts.set_topup_proof(tid, proof.name)
-    try:
-        from pipeline import telegram_send as tg
-        cap = (f"💰 Credit ဖြည့် တောင်းဆိုချက် #{tid}\n"
-               f"👤 {user['username']} · {amount} credits (web app)")
-        if package_kyat:
-            cap += (f"\n📦 Package {package_kyat:,} ကျပ် "
-                    f"(bonus +{PACKAGES[package_kyat][1]})")
-        tg.send_photo(tg.FIXED_ADMIN_CHAT_ID, proof, caption=cap,
-                      buttons=[[("✅ Approve", f"t:{tid}:ok"),
-                                ("❌ ငြင်း", f"t:{tid}:no")]])
-    except Exception:
-        pass
-    return jsonify({"ok": True, "topup_id": tid, "status": "pending"})
 
 
-@app.get("/api/topup")
-def topup_mine():
-    """The logged-in customer's own recent top-up requests."""
-    user = _current_user()
-    if not user:
-        return jsonify({"error": "အရင် login ဝင်ပါ"}), 401
-    return jsonify({"topups": accounts.topups_for(user["id"])})
 
 
-@app.get("/api/admin/topups")
-def admin_topups():
-    if not _require_admin():
-        return jsonify({"error": "admin ပဲ ရပါတယ်"}), 403
-    return jsonify({"topups": accounts.pending_topups()})
 
 
-@app.post("/api/admin/topups/<int:tid>")
-def admin_topup_decide(tid):
-    if not _require_admin():
-        return jsonify({"error": "admin ပဲ ရပါတယ်"}), 403
-    data = request.get_json(force=True, silent=True) or {}
-    res = accounts.decide_topup(tid, data.get("decision") == "approved")
-    if not res:
-        return jsonify({"error": "ဆုံးဖြတ်ပြီးသား / မတွေ့ / screenshot "
-                                 "မရှိလို့ approve မရပါ"}), 409
-    if res.get("tg_chat_id"):
-        try:
-            from pipeline import telegram_send as tg
-            tg.send_message(
-                res["tg_chat_id"],
-                f"💳 Credit {res['credits']} ဝင်ပါပြီ — ကျေးဇူးတင်ပါတယ် 🙏"
-                if data.get("decision") == "approved" else
-                "🙏 တောင်းပန်ပါတယ် — Credit ဖြည့် တောင်းဆိုချက် ကို လက်ခံလို့ မရပါ ဖြစ်သွားပါတယ်။ လွှဲပြီး screenshot ကို စစ်ပြီး ပြန် ပို့ကြည့်ပေးပါ")
-        except Exception:
-            pass
-    return jsonify({"ok": True, "result": res})
 
 
-@app.get("/api/admin/topups/<int:tid>/proof")
-def admin_topup_proof(tid):
-    if not _require_admin():
-        return jsonify({"error": "admin ပဲ ရပါတယ်"}), 403
-    top = accounts.get_topup(tid)
-    if not top or not top.get("proof"):
-        return jsonify({"error": "ပုံ မရှိပါ"}), 404
-    return send_file(ROOT / "topups" / top["proof"])
 
 
 @app.post("/api/settings/payinfo")
@@ -7480,13 +4316,6 @@ def wallflip_save():
     return jsonify({"ok": True, "wall_flip": _wall_flip()})
 
 
-@app.post("/api/settings/botopen")
-def botopen_save():
-    if not _require_admin():
-        return jsonify({"error": "admin ပဲ ရပါတယ်"}), 403
-    data = request.get_json(force=True, silent=True) or {}
-    _env_write("BOT_OPEN", "1" if data.get("open") else "0")
-    return jsonify({"ok": True, "bot_open": _bot_open()})
 
 
 # ---------- Google sign-in settings (build 180) ----------
@@ -7527,29 +4356,6 @@ def google_settings_delete():
         return jsonify({"error": "admin ပဲ ရပါတယ်"}), 403
     _env_remove("GOOGLE_CLIENT_ID")
     return jsonify({"ok": True, "configured": False})
-
-
-# ---------- daily job limit settings (build 180) ----------
-
-@app.get("/api/settings/daily-limit")
-def daily_limit_status():
-    if not _require_admin():
-        return jsonify({"error": "admin ပဲ ရပါတယ်"}), 403
-    return jsonify({"limit": _daily_job_limit()})
-
-
-@app.post("/api/settings/daily-limit")
-def daily_limit_save():
-    if not _require_admin():
-        return jsonify({"error": "admin ပဲ ရပါတယ်"}), 403
-    data = request.get_json(force=True, silent=True) or {}
-    try:
-        limit = int(data.get("limit"))
-    except (TypeError, ValueError):
-        return jsonify({"error": "ကိန်းဂဏန်း ထည့်ပါ (0 = အကန့်အသတ် မရှိ)"}), 400
-    limit = max(0, min(10000, limit))
-    _env_write("DAILY_JOB_LIMIT", str(limit))
-    return jsonify({"ok": True, "limit": limit})
 
 
 @app.post("/api/settings/payqr")
@@ -7741,57 +4547,8 @@ def _build_subs(data):
     }
 
 
-def _resolve_el_entry(user, voice_id):
-    """Resolve an ElevenLabs "el:" pick for THIS caller ->
-    (entry, gate_blocked). The ONE resolution every job surface
-    (dub / studio / recap / bot) shares, so the rules can never
-    drift between them:
-
-    - A REGISTRY voice resolves for everyone, but the build-206
-      gate may still block the caller (gate_blocked=True) —
-      exactly the pre-212 rule.
-    - A voice that is the CALLER'S OWN clone resolves too, but
-      build 283 puts clones under the SAME gate: gate_blocked
-      is the caller's gate verdict, no longer always False
-      (build 212's ownership-is-the-permission rule is
-      superseded — a clone speaks through the same gated API
-      as the catalogue, and until the owner opens the gate a
-      clone pick is refused like any other premium pick).
-    - Anything else — a removed registry voice, or a clone
-      belonging to someone else — resolves to (None, False);
-      callers answer with the removed-voice message, so a
-      stranger's clone is indistinguishable from a voice that
-      does not exist."""
-    entry = elevenlabs_tts.find_voice(voice_id)
-    if entry is not None:
-        blocked = user is not None \
-            and not elevenlabs_tts.elevenlabs_allowed(user)
-        return entry, blocked
-    if user is not None and user.get("id"):
-        clone = accounts.clone_by_voice(voice_id)
-        if clone and clone["user_id"] == user["id"]:
-            return {"id": str(voice_id), "name": clone["name"],
-                    "clone": True}, \
-                not elevenlabs_tts.elevenlabs_allowed(user)
-    return None, False
 
 
-def _resolve_gm_entry(user, voice_name):
-    """Resolve a Gemini "gm:" pick for THIS caller ->
-    (entry, gate_blocked) — the build-283 mirror of
-    _resolve_el_entry, so every job surface (dub / studio /
-    recap / story / commentary) judges a Gemini pick the
-    same way: an unknown name resolves to (None, False) and
-    the caller answers with the removed-voice message; a
-    known name resolves, with gate_blocked carrying the
-    caller's Gemini-gate verdict (user=None — an internal
-    call — is never blocked, the _resolve_el_entry rule)."""
-    entry = gemini_tts.find_voice(voice_name)
-    if entry is None:
-        return None, False
-    blocked = user is not None \
-        and not gemini_tts.gemini_allowed(user)
-    return entry, blocked
 
 
 # ---------- chunked upload (build 242) ----------
@@ -8160,9 +4917,8 @@ class _StagedUpload:
 
 
 # ---------- web video-file upload (build 215, item 7) ----------
-# Both web video flows (the dub wizard and Recap) accept a video
-# FILE as the source, not only a link — the Telegram bot has
-# accepted files all along; the web was link-only until now. The
+# The dub wizard accepts a video
+# FILE as the source, not only a link. The
 # route saves the upload into the job's own directory under a
 # FIXED safe name (never the client filename; extension
 # whitelist), probes it, and only then registers the job with
@@ -8229,11 +4985,11 @@ def _request_upload():
 
 
 def _accept_upload(job, file_storage, user):
-    """Save + validate + quote-check one uploaded video for a
+    """Save + validate one uploaded video for a
     not-yet-registered job. Returns None on success (the job's
     source_path / upload fields are set) or a polite Burmese
     error string; on ANY refusal the job dir — file included —
-    is deleted and nothing is charged or registered."""
+    is deleted and nothing is registered."""
     from pipeline.common import probe_streams
     token = getattr(file_storage, "_upload_token", None)
     if token is not None:
@@ -8290,25 +5046,6 @@ def _accept_upload(job, file_storage, user):
     job["source_path"] = str(dest)
     job["upload"] = True
     job["upload_name"] = name[:120]
-    # Balance pre-check BEFORE processing, exactly like the
-    # preview-reuse pre-check for link jobs (audit B5): the
-    # duration is known from the probe, so refuse up front
-    # instead of burning server work the quote would reject.
-    if ACCOUNTS_ENFORCED and user and user["role"] != "admin":
-        mins = max(1, math.ceil(dur / 60.0))
-        if mins > _max_video_minutes():
-            # Build 247: the customer length cap, at the same
-            # probe point — the refusal deletes the file and no
-            # job is ever registered, exactly like the balance
-            # refusal below.
-            shutil.rmtree(workdir, ignore_errors=True)
-            return _too_long_msg(mins)
-        need = _credits_for_minutes(job, mins)
-        if (user["credits"] or 0) < need:
-            shutil.rmtree(workdir, ignore_errors=True)
-            return (f"credit မလောက်ပါ — ဒီ video အတွက် {need} "
-                    f"credits လိုပါတယ်, လက်ကျန် {user['credits']} "
-                    "credits ပဲ ရှိပါတယ်")
     rec = getattr(file_storage, "_chunked_record", None)
     if rec is not None:
         # Build 242: the job now owns its copy in the job
@@ -8324,15 +5061,11 @@ def _accept_upload(job, file_storage, user):
 
 def _new_job(data, user=None):
     """Build a job record from request-style data, or (None, error).
-    Shared by the web form and the Telegram bot, so a job is a job
-    however it arrives. The caller registers it in JOBS and decides
-    when its worker starts.
-
-    `user` is the caller's account (web session user / the bot
-    chat's gate subject) — build 206 judges an ElevenLabs premium
-    pick against the access gate with it. user=None means the
-    caller has no gate subject (accounts not enforced, trusted
-    internal call): the pre-206 behaviour, no gate applied."""
+    Called by the web form only (build 297: the Telegram bot no
+    longer submits jobs). The caller registers it in JOBS and
+    decides when its worker starts. `user` is the caller's
+    account, kept for the call sites; the voice is always a
+    standard edge-tts style now (premium voices are gone)."""
     url = (data.get("url") or "").strip()
     mode = data.get("mode") or "both"
     font = data.get("font") or "noto"
@@ -8359,55 +5092,7 @@ def _new_job(data, user=None):
     # (Thiha မူလ). No voice at all keeps the historical default
     # (tts.DEFAULT_VOICE, မူလ variant, knobs applying).
     style_in = data.get("voice_style") or data.get("voice")
-    el_entry = None
-    gm_entry = None
-    if style_in and elevenlabs_tts.is_el_voice(str(style_in).strip()):
-        # Build 205: an ElevenLabs premium pick ("el:<voice_id>").
-        # It must still resolve for this caller — a removed
-        # voice refuses the job HERE with a clear message instead
-        # of failing mid-render, and it NEVER falls back to an
-        # edge-tts style: the customer picked (and pays a premium
-        # for) THIS voice. Build 212: resolution goes through
-        # _resolve_el_entry — registry voices keep the build-206
-        # gate; the caller's OWN clone resolves on ownership.
-        # Build 283: clones sit under the same gate now (see
-        # _resolve_el_entry).
-        el_entry, el_blocked = _resolve_el_entry(
-            user, elevenlabs_tts.voice_id_of(str(style_in).strip()))
-        if el_entry is None:
-            return None, ("ရွေးထားတဲ့ အသံ မရှိတော့ပါ — "
-                          "အသံ ပြန်ရွေးပေးပါ")
-        if el_blocked:
-            # Build 206: THE enforcement — hiding the picker
-            # group is not enough; a premium pick from an
-            # account outside the gate (test mode: not an
-            # admin, not a listed test username) refuses the
-            # job here, on both surfaces, before any quote.
-            # Build 283: the refusal wording is the neutral
-            # gate message (no test-programme announcement).
-            return None, _VOICE_GATE_MSG
-        voice = "el:" + el_entry["id"]
-        voice_style = voice
-        voice_rate, voice_pitch = 0, 0
-    elif style_in and gemini_tts.is_gm_voice(str(style_in).strip()):
-        # Build 229: a Gemini pick ("gm:<Name>"). It must
-        # resolve against the 30-voice table — an unknown
-        # name refuses the job HERE, and it NEVER falls back
-        # to an edge-tts style: the customer picked THIS
-        # voice. Build 283: the Gemini access gate applies
-        # here too (test mode: admins + test accounts only),
-        # judged through _resolve_gm_entry.
-        gm_entry, gm_blocked = _resolve_gm_entry(
-            user, gemini_tts.voice_name_of(str(style_in).strip()))
-        if gm_entry is None:
-            return None, ("ရွေးထားတဲ့ အသံ မရှိတော့ပါ — "
-                          "အသံ ပြန်ရွေးပေးပါ")
-        if gm_blocked:
-            return None, _VOICE_GATE_MSG
-        voice = "gm:" + gm_entry["name"]
-        voice_style = voice
-        voice_rate, voice_pitch = 0, 0
-    elif style_in and str(style_in).strip() in tts.STYLE_BY_KEY:
+    if style_in and str(style_in).strip() in tts.STYLE_BY_KEY:
         style = tts.resolve_style(style_in)
         voice = style["voice"]
         voice_style = style["key"]
@@ -8437,7 +5122,7 @@ def _new_job(data, user=None):
     if data.get("upload"):
         # Build 215 (item 7): upload-sourced — there is no link
         # to validate; the route validates the FILE itself
-        # (extension, size, ffprobe, balance) in _accept_upload.
+        # (extension, size, ffprobe) in _accept_upload.
         url = ""
     elif not url.startswith(("http://", "https://")):
         return None, "လင့်ခ် မမှန်ပါ"
@@ -8446,7 +5131,7 @@ def _new_job(data, user=None):
     if mode not in ("subs", "dub", "both"):
         return None, "mode မမှန်ပါ"
     # Build 209: at most MAX_BLUR_BOXES blur regions per job —
-    # refused here, before the job (and any charge) exists, in
+    # refused here, before the job exists, in
     # the same style as the validations above.
     _boxes_in = (data.get("fx") or {}).get("blur_boxes")
     if isinstance(_boxes_in, list) \
@@ -8468,18 +5153,6 @@ def _new_job(data, user=None):
     }
     if data.get("upload"):
         job["upload"] = True
-    if el_entry is not None:
-        # Build 205: record the premium engine + the display name
-        # on the job itself (the segments record the same facts
-        # per segment at synthesis time).
-        job["tts_engine"] = "elevenlabs"
-        job["voice_name"] = el_entry["name"]
-    if gm_entry is not None:
-        # Build 229: record the Gemini engine + display name
-        # on the job (the segments record the same facts at
-        # synthesis time).
-        job["tts_engine"] = "gemini"
-        job["voice_name"] = gm_entry["name"]
     return job, None
 
 
@@ -8490,27 +5163,18 @@ def create_job():
     # Build 215 (item 7): a multipart body means the source is an
     # uploaded file; JSON keeps the historical link behaviour.
     data, upload_file = _request_upload()
-    # Build 206: the session user is resolved BEFORE _new_job so
-    # the ElevenLabs access gate can judge a premium pick (the
-    # setup/daily gates below reuse the same `me`).
     me = _current_user()
     job, err = _new_job(data, user=me)
     if err:
         return jsonify({"error": err}), 400
-    if me:
-        # Build 187: one-time setup gate — refused before the job
-        # exists (and before has_job is marked), like the daily
-        # limit below.
-        setup_msg = _setup_gate_message(me)
-        if setup_msg:
-            return jsonify({"error": setup_msg}), 400
-        job["user_id"] = me["id"]
-        accounts.mark_has_job(me["id"])
-        # Daily limit (build 180): refused HERE, before the job —
-        # and therefore before any charge — even exists.
-        limit_msg = _daily_limit_message(me)
-        if limit_msg:
-            return jsonify({"error": limit_msg}), 400
+    # Build 297: job creation is admin-only. _require_admin
+    # 403s a non-admin (or logged-out) caller before the job
+    # exists.
+    me = _require_admin()
+    if not me:
+        return jsonify({"error": "admin ပဲ ရပါတယ်"}), 403
+    job["user_id"] = me["id"]
+    accounts.mark_has_job(me["id"])
     preview_id = data.get("preview_id")
     if preview_id:
         # A preview may be reused ONLY for the very link it was taken
@@ -8536,34 +5200,9 @@ def create_job():
         if _src_valid(cand) \
                 and _preview_quality(cand.parent) == job["quality"]:
             job["source_path"] = str(cand)
-    if ACCOUNTS_ENFORCED and me and me["role"] != "admin" \
-            and job.get("source_path"):
-        # Web pre-check (audit B5): when the preview already knows
-        # the duration, refuse up front like the bot does instead of
-        # burning minutes of server work before the post-phase-1
-        # quote check fails the job anyway.
-        try:
-            _mins = max(1, math.ceil(
-                probe_duration(job["source_path"]) / 60.0))
-        except Exception:
-            _mins = None
-        if _mins and _mins > _max_video_minutes():
-            # Build 247: the customer length cap — the duration
-            # is already known from the reused preview, so refuse
-            # HERE, before the job (and any charge) exists. A job
-            # whose duration is not known yet is still caught by
-            # the _quote_for_job backstop after phase 1.
-            return jsonify({"error": _too_long_msg(_mins)}), 400
-        _need = _mins * _credits_per_min_for(job) if _mins else None
-        if _need and (me["credits"] or 0) < _need:
-            return jsonify({
-                "error": f"credit မလောက်ပါ — ဒီ video အတွက် {_need} "
-                         f"credits လိုပါတယ်, လက်ကျန် {me['credits']} "
-                         "credits ပဲ ရှိပါတယ်"}), 400
     if upload_file is not None:
-        # Save + probe + balance-check the file BEFORE the job is
-        # registered or queued; a refusal deletes the file and no
-        # job ever exists (charge-on-success is untouched).
+        # Save + probe the file BEFORE the job is registered or
+        # queued; a refusal deletes the file and no job ever exists.
         uerr = _accept_upload(job, upload_file, me)
         if uerr:
             return jsonify({"error": uerr}), 400
@@ -8599,8 +5238,9 @@ def _job_view(job, admin=False):
              # Build 275: the retention split's flag — the card
              # labels a record whose media already went at 24 h.
              "media_gone",
-             # Build 210: studio (Text-to-Voice) jobs share this
-             # listing — the UI labels them from these fields.
+             # Build 210: studio (Text-to-Voice) jobs shared this
+             # listing — the keys below are legacy, carried so old
+             # job records still render; new jobs leave them empty.
              "type", "voice_label", "duration", "story_topic",
              "title_tags")}
     # Build 213: per-stage timings ride the view (owner/admin
@@ -8645,40 +5285,28 @@ def _all_jobs():
 # active state are RESUMED — re-queued under their persisted
 # worker kind — and each worker's stage gates (pipeline.run_job)
 # skip the stages whose artifacts already landed, so only the
-# first incomplete stage runs again. Charge-on-success is
-# untouched: _finish remains the single charge point and its
-# charged_minutes guard keeps it exactly-once across attempts.
-# A job may be auto-resumed at most RESUME_MAX times (persisted
+# first incomplete stage runs again. Jobs are zero-charge now,
+# so a resume can never charge twice. A job may be auto-resumed
+# at most RESUME_MAX times (persisted
 # as resume_count); beyond that — or when the artifacts its next
 # stage needs are gone — it fails honestly with the same
 # Burmese restart message the pre-246 heal used.
 RESUME_MAX = 3
-_PHASE2_KINDS = ("rerun", "captions2", "recap2", "commentary2")
-_PHASE1_KINDS = ("main", "captions1", "recap1", "commentary1",
-                 "captions_api", "download1", "pasteback1")
+_PHASE2_KINDS = ("rerun",)
+_PHASE1_KINDS = ("main", "pasteback1")
 
 
 def _infer_worker_kind(j):
     """Worker kind for a job persisted before build 246 stamped
     worker_kind at enqueue (or if the stamp was lost). Returns
-    None when no worker can own the job (e.g. the synchronous
-    Studio TTS jobs, which were never queued)."""
+    None when no worker can own the job — including jobs of the
+    removed product types (recap/story/commentary/captions/
+    download/tts), which fail honestly at resume instead of
+    being mis-run as dub jobs."""
     t = j.get("type")
-    wd = JOBS_DIR / str(j.get("id") or "")
-    if t == "download":
-        return "download1"
-    if t == "captions":
-        if j.get("api_mode") == "captions" or j.get("via") == "api":
-            return "captions_api"
-        return "captions2" if "edited_count" in j else "captions1"
-    if t == "recap":
-        if (wd / "segments_my.json").exists():
-            return "recap2"
-        return "recap1"
-    if t == "commentary":
-        if (wd / "segments_my.json").exists():
-            return "commentary2"
-        return "commentary1"
+    if t in ("recap", "story", "commentary", "captions",
+             "download", "tts"):
+        return None
     if t == "pasteback":
         # Build 294: a pasted translation parks the job at
         # waiting_review, and the review confirm stamps
@@ -8691,12 +5319,6 @@ def _infer_worker_kind(j):
         # creation, so the generic phase-2 worker ("rerun")
         # owns the job from the start — there is no phase 1.
         return "rerun"
-    if t == "story":
-        if j.get("story_shots") and (wd / "segments_my.json").exists():
-            return "story2"
-        return "story1"
-    if t == "tts":
-        return None
     return "rerun" if "edited_count" in j else "main"
 
 
@@ -8709,9 +5331,6 @@ def _resume_blocker(j, kind):
     if kind in _PHASE2_KINDS:
         if not (wd / "source.mp4").exists():
             return "source gone"
-    elif kind == "story2":
-        if not j.get("story_text"):
-            return "story text gone"
     elif kind in _PHASE1_KINDS and j.get("upload"):
         sp = j.get("source_path")
         if not (wd / "source.mp4").exists() \
@@ -8888,11 +5507,9 @@ def job_segments(jid):
     from pipeline.common import load_segments
     segs = load_segments(seg_path)
     # Build 283 (launch cleanup): the per-segment "provider"
-    # field no longer ships — it named which engine translated
-    # each line, and the review screen rendered it under every
-    # segment. The stored segments keep the field on disk
-    # (translate_report / api_stats still use it); only this
-    # customer payload drops it.
+    # field no longer ships in this payload — the stored
+    # segments keep the field on disk; only this payload
+    # drops it.
     return jsonify({"status": job["status"], "segments": [
         {"idx": i, "start": s.get("start"), "end": s.get("end"),
          "text": s.get("text"), "text_my": s.get("text_my"),
@@ -8901,15 +5518,14 @@ def job_segments(jid):
 
 
 def _resume_review_job(job, changed, kind):
-    """The shared review-resume tail: the web job_review, the
-    captions render confirm and the Telegram review return
-    (build 244) all finish a review park exactly this way —
-    record the edit count, drop any pending auto-cleanup of
-    the old result, and queue the phase-2 worker (build 180:
-    a re-render queues for a worker slot like any other job;
-    it used to jump the queue with its own thread). `kind` is
-    the worker kind the web route for this job type uses
-    ("rerun" for dub, "captions2" for captions)."""
+    """The shared review-resume tail: the web job_review and
+    the Telegram review return (build 244) both finish a
+    review park exactly this way — record the edit count,
+    drop any pending auto-cleanup of the old result, and
+    queue the phase-2 worker (build 180: a re-render queues
+    for a worker slot like any other job; it used to jump
+    the queue with its own thread). `kind` is the worker
+    kind ("rerun" for the dub / paste-back phase 2)."""
     job["edited_count"] = changed
     old_timer = CLEANUP_TIMERS.pop(job["id"], None)
     if old_timer:
@@ -8970,9 +5586,10 @@ def _job_output_path(jid):
     or pointless generation falls back to the full master, so
     the main download always delivers a video."""
     jdir = JOBS_DIR / jid
-    # Build 210: a Text-to-Voice studio job's output is audio —
-    # output.mp3 with no output.mp4 beside it. Serve it under the
-    # same download/stream routes (and the same ownership check).
+    # Build 210 (legacy): an old Text-to-Voice studio job's output
+    # is audio — output.mp3 with no output.mp4 beside it. Serve it
+    # under the same download/stream routes (and the same
+    # ownership check). No new job produces an mp3 output.
     mp3 = jdir / "output.mp3"
     if mp3.exists() and not (jdir / "output.mp4").exists():
         return mp3, f"myanmar-{jid}.mp3"
@@ -9076,1853 +5693,6 @@ def delete_job(jid):
     return jsonify({"ok": True})
 
 
-# ---------- Text-to-Voice studio (build 210) ----------
-# Burma-Voice-style studio: the customer types (or SRT-imports)
-# Burmese text, picks any voice from the same library the dub
-# wizard uses, and gets one mp3. Synthesis reuses the dub
-# engines verbatim — the text is chunked into a segments_my.json
-# in the job folder and pipeline.tts / pipeline.elevenlabs_tts
-# synthesize it exactly like a dub (same contracts, same loud
-# failure doctrine: an ElevenLabs failure is NEVER silently
-# re-voiced with edge-tts). The record is a job (type "tts"),
-# so the single 24h retention rule (_schedule_cleanup), the
-# jobs listing and the download/stream routes serve it like
-# any other job. Charge-on-success only, mirroring
-# _charge_for_job: the quoted estimate is checked up front
-# (admins exempt), the actual charge is ceil(actual output
-# minutes) x the voice's per-minute rate, taken only once the
-# mp3 exists; a failure charges zero.
-
-TTS_TEXT_CAP = 5000          # characters, per studio request
-TTS_CHARS_PER_MIN = 700      # estimate basis (matches the UI)
-TTS_CHUNK_CHARS = 450        # per-engine-call chunk ceiling
-TTS_SPEEDS = (0.8, 1.0, 1.2, 1.5, 2.0, 3.0, 4.0)
-
-
-def _atempo_chain(speed):
-    """ffmpeg atempo filter chain for a playback speed. A single
-    atempo instance only accepts 0.5..2.0, so speeds above 2.0
-    chain instances (build 215: studio speeds now reach 4.0x —
-    4.0 -> "atempo=2.0,atempo=2.0", 3.0 -> "atempo=2.0,atempo=1.5").
-    Speeds at or below 2.0 keep the historical single filter."""
-    parts = []
-    s = float(speed)
-    while s > 2.0:
-        parts.append(2.0)
-        s /= 2.0
-    parts.append(round(s, 4))
-    return ",".join(f"atempo={p:g}" for p in parts)
-
-
-def _tts_chunks(text, limit=TTS_CHUNK_CHARS):
-    """Split studio text into engine-sized chunks: sentence
-    boundaries first (Burmese ။, !, ?, …, and '.'+space), then
-    greedy packing up to `limit` chars; a single over-long
-    sentence is hard-split at a space when one is near."""
-    parts = [p.strip() for p in
-             re.split(r"(?<=[။!?…])\s*|\n+|(?<=\.)\s+", text)]
-    parts = [p for p in parts if p]
-    units = []
-    for p in parts:
-        while len(p) > limit:
-            cut = p.rfind(" ", 0, limit)
-            if cut < limit // 2:
-                cut = limit
-            units.append(p[:cut].strip())
-            p = p[cut:].strip()
-        if p:
-            units.append(p)
-    chunks, cur = [], ""
-    for u in units:
-        if cur and len(cur) + 1 + len(u) > limit:
-            chunks.append(cur)
-            cur = u
-        else:
-            cur = f"{cur} {u}".strip() if cur else u
-    if cur:
-        chunks.append(cur)
-    return chunks
-
-
-def _tts_estimate_credits(text, rate):
-    """Up-front estimate, the same math the studio UI shows:
-    minutes = chars / 700, billed per STARTED minute."""
-    return max(1, math.ceil(len(text) / TTS_CHARS_PER_MIN)) * rate
-
-
-def _tts_charge(job, due):
-    """Success-only studio charge — _charge_for_job's exact
-    semantics for a job whose quote is computed at finish time
-    (from the real output duration): take the full amount, or
-    what is there plus a recorded shortfall; admins and
-    anonymous jobs are never charged."""
-    uid = job.get("user_id")
-    if not uid or job.get("charged_minutes"):
-        return
-    user = accounts.get_user(uid)
-    if not user or user["role"] == "admin":
-        return
-    paid = due
-    if not accounts.charge(uid, due, job["id"]):
-        paid = max(0, min(user["credits"] or 0, due))
-        if paid:
-            accounts.charge(uid, paid, job["id"])
-        if paid < due:
-            job["charge_shortfall"] = due - paid
-    job["charged_minutes"] = paid
-    _maybe_referral_reward(job)  # build 221
-
-
-def _tts_view(job):
-    return {"id": job["id"], "type": "tts",
-            "status": job.get("status"), "error": job.get("error"),
-            "voice": job.get("voice"),
-            "voice_label": job.get("voice_label"),
-            "chars": job.get("chars"), "speed": job.get("speed"),
-            "duration": job.get("duration"),
-            "charged": job.get("charged_minutes"),
-            "created_at": job.get("created_at"),
-            "finished_at": job.get("finished_at"),
-            "timings": _timings_of(job),  # build 213
-            "download": f"/api/jobs/{job['id']}/download",
-            "stream": f"/api/jobs/{job['id']}/stream"}
-
-
-def _run_tts_job(job, text, speed):
-    """Synthesize + assemble + charge one studio job. Raises on
-    any failure (the caller records the error; nothing has been
-    charged at that point)."""
-    from pipeline.common import load_segments, save_segments
-    _timing_start(job)  # build 213: the studio run is one span
-    workdir = JOBS_DIR / job["id"]
-    workdir.mkdir(parents=True, exist_ok=True)
-    segs, t = [], 0.0
-    for chunk in _tts_chunks(text):
-        # Nominal window per chunk (only used by the free
-        # engine's FAILED-silent last resort to keep a timeline;
-        # the real durations are measured per file afterwards).
-        dur = max(1.0, len(chunk) * 60.0 / TTS_CHARS_PER_MIN)
-        segs.append({"start": round(t, 3),
-                     "end": round(t + dur, 3), "text_my": chunk})
-        t += dur
-    save_segments(segs, workdir / "segments_my.json")
-    _tts_t0 = time.monotonic()  # build 213: synthesis stage
-    if job.get("tts_engine") == "elevenlabs":
-        elevenlabs_tts.synthesize(
-            workdir, elevenlabs_tts.voice_id_of(job["voice"]),
-            voice_name=job.get("voice_name"))
-    elif job.get("tts_engine") == "gemini":
-        # Build 229: a Gemini pick synthesizes through the
-        # key pool at natural speed — the studio speed is
-        # applied ONCE on the assembled audio below, for
-        # every engine (the build-215 rule).
-        gemini_tts.synthesize(
-            workdir, gemini_tts.voice_name_of(job["voice"]))
-    else:
-        style = tts.resolve_style(job["voice_style"])
-        # Build 215: the studio speed is applied ONCE, on the
-        # assembled audio below (chained atempo), for BOTH
-        # engines — the pre-215 standard path baked it into the
-        # edge-tts rate percent (+300% at 4.0x, which edge-tts
-        # cannot honour reliably), and the ElevenLabs path used
-        # a single atempo that tops out at 2.0. Synthesis now
-        # always runs at the style's own preset rate/pitch.
-        tts.synthesize(workdir, voice=style["voice"],
-                       rate=style["rate"], pitch=style["pitch"])
-    job.setdefault("timings", {})["tts"] = round(
-        time.monotonic() - _tts_t0, 1)
-    segs = load_segments(workdir / "segments_my.json")
-    files = [s["tts_file"] for s in segs if s.get("tts_file")]
-    if not files:
-        raise RuntimeError(
-            "အသံ ထုတ်တာ မရပါ — TTS service တွေ ခဏ အလုပ်မလုပ်ပါ။ "
-            "ခဏနေမှ ပြန်စမ်းပါ (credit လုံးဝ မဖြတ်ပါ)")
-    listfile = workdir / "concat.txt"
-    listfile.write_text("".join(f"file '{p}'\n" for p in files),
-                        encoding="utf-8")
-    out = workdir / "output.mp3"
-    cmd = ["ffmpeg", "-y", "-v", "error", "-f", "concat",
-           "-safe", "0", "-i", str(listfile)]
-    if speed != 1.0:
-        # Build 215: one speed application for both engines, on
-        # the assembled audio — chained atempo, so 3.0x and 4.0x
-        # are real (a single atempo caps at 2.0). The measured
-        # duration below (and therefore the charge) follows the
-        # sped-up file automatically.
-        cmd += ["-filter:a", _atempo_chain(speed)]
-    cmd += ["-c:a", "libmp3lame", "-q:a", "3", str(out)]
-    sh(cmd)
-    dur = probe_duration(out)
-    job["duration"] = round(dur, 3)
-    job["output_size"] = out.stat().st_size
-    minutes = max(1, math.ceil(dur / 60.0))
-    if job.get("tts_engine") == "elevenlabs":
-        rate = elevenlabs_tts.credits_per_min()
-    elif job.get("tts_engine") == "gemini":
-        # Build 229: the Gemini rate, read live at charge
-        # time (GEMINI_CREDITS_PER_MIN, default 1).
-        rate = gemini_tts.credits_per_min()
-    else:
-        rate = 1
-    job["quote_minutes"] = minutes
-    job["quote_credits"] = minutes * rate
-    _tts_charge(job, minutes * rate)
-    _timing_close(job)  # build 213
-    job["status"] = "done"
-    job["finished_at"] = time.time()
-    _save(job)
-    _schedule_cleanup(job)
-
-
-@app.post("/api/tts")
-def create_tts():
-    if ACCOUNTS_ENFORCED and not _current_user():
-        return jsonify({"error": "အရင် login ဝင်ပါ"}), 401
-    user = _current_user()
-    data = request.get_json(force=True, silent=True) or {}
-    text = (data.get("text") or "").strip()
-    if not text:
-        return jsonify({"error": "စာသား အရင် ထည့်ပါ"}), 400
-    if len(text) > TTS_TEXT_CAP:
-        return jsonify({"error":
-                        f"စာသား အရှည်ဆုံး {TTS_TEXT_CAP} လုံး ပဲ "
-                        "ရပါတယ် — လျှော့ပြီး ပြန်စမ်းပါ"}), 400
-    try:
-        speed = float(data.get("speed") or 1.0)
-    except (TypeError, ValueError):
-        speed = 1.0
-    if speed not in TTS_SPEEDS:
-        speed = 1.0
-    # Voice resolution mirrors _new_job exactly (builds 200 /
-    # 205 / 206 / 212): an ElevenLabs pick must resolve for the
-    # caller through _resolve_el_entry — registry voices gated,
-    # the caller's own clone on ownership; a style key resolves
-    # through the shared table; anything else fails safe to the
-    # product default style.
-    voice_in = data.get("voice")
-    el_entry = None
-    gm_entry = None
-    if voice_in and elevenlabs_tts.is_el_voice(str(voice_in).strip()):
-        el_entry, el_blocked = _resolve_el_entry(
-            user, elevenlabs_tts.voice_id_of(str(voice_in).strip()))
-        if el_entry is None:
-            return jsonify({"error":
-                            "ရွေးထားတဲ့ အသံ မရှိတော့ပါ — "
-                            "အသံ ပြန်ရွေးပေးပါ"}), 400
-        if el_blocked:
-            return jsonify({"error": _VOICE_GATE_MSG}), 403
-        voice = "el:" + el_entry["id"]
-        voice_style = voice
-        voice_label = el_entry["name"]
-        rate = elevenlabs_tts.credits_per_min()
-    elif voice_in and gemini_tts.is_gm_voice(str(voice_in).strip()):
-        # Build 229: a Gemini pick — the GEMINI_CREDITS_PER_MIN
-        # rate (default 1), read live like the premium rate.
-        # Build 283: the Gemini access gate applies too.
-        gm_entry, gm_blocked = _resolve_gm_entry(
-            user, gemini_tts.voice_name_of(str(voice_in).strip()))
-        if gm_entry is None:
-            return jsonify({"error":
-                            "ရွေးထားတဲ့ အသံ မရှိတော့ပါ — "
-                            "အသံ ပြန်ရွေးပေးပါ"}), 400
-        if gm_blocked:
-            return jsonify({"error": _VOICE_GATE_MSG}), 403
-        voice = "gm:" + gm_entry["name"]
-        voice_style = voice
-        voice_label = gm_entry["name"]
-        rate = gemini_tts.credits_per_min()
-    else:
-        style = tts.resolve_style(voice_in)
-        voice = style["voice"]
-        voice_style = style["key"]
-        voice_label = style["label"]
-        rate = 1
-    # Admission: a non-admin account must cover the ESTIMATE
-    # (started minutes x rate) before any synthesis runs —
-    # nothing is deducted here; the real charge lands on
-    # success, from the measured duration.
-    uid = user["id"] if user else None
-    if uid and user["role"] != "admin":
-        acct = accounts.get_user(uid)
-        est = _tts_estimate_credits(text, rate)
-        if acct and (acct["credits"] or 0) < est:
-            return jsonify({"error":
-                            f"credit မလောက်ပါ — ဒီ အသံ အတွက် "
-                            f"ခန့်မှန်း {est} credits လိုပါတယ်, "
-                            f"လက်ကျန် {acct['credits']} credits ပဲ "
-                            "ရှိပါတယ်"}), 400
-    now = time.time()
-    job = {"id": uuid.uuid4().hex[:12], "type": "tts",
-           "url": None, "mode": "tts",
-           "voice": voice, "voice_style": voice_style,
-           "voice_label": voice_label,
-           "text": text, "chars": len(text), "speed": speed,
-           "user_id": uid, "status": "running", "current": "tts",
-           "error": None, "created_at": now, "updated_at": now,
-           "finished_at": None, "steps": [],
-           # Build 213: studio jobs never queue — the wait is 0.
-           "timings": {"queue_s": 0.0}}
-    if el_entry is not None:
-        job["tts_engine"] = "elevenlabs"
-        job["voice_name"] = el_entry["name"]
-    if gm_entry is not None:
-        job["tts_engine"] = "gemini"
-        job["voice_name"] = gm_entry["name"]
-    JOBS[job["id"]] = job
-    _save(job)
-    try:
-        _run_tts_job(job, text, speed)
-    except Exception as e:
-        _timing_close(job)  # build 213: keep the partial span
-        job["status"] = "error"
-        job["error"] = str(e)[-1500:]
-        job["finished_at"] = time.time()
-        _save(job)
-        _schedule_cleanup(job)
-        return jsonify({"error": job["error"]}), 500
-    return jsonify(_tts_view(job))
-
-
-@app.get("/api/tts/history")
-def tts_history():
-    """The caller's studio outputs, newest first — the studio's
-    🕘 list. Ownership is the same _owns() rule as every other
-    job surface."""
-    if ACCOUNTS_ENFORCED and not _current_user():
-        return jsonify({"error": "အရင် login ဝင်ပါ"}), 401
-    user = _current_user()
-    mine = [j for j in _all_jobs()
-            if j.get("type") == "tts" and _owns(user, j)]
-    return jsonify({"items": [_tts_view(j) for j in mine[:20]]})
-
-
-# ---------- Recap product (build 211) ----------
-# Burma-Voice-style Recap: paste a link -> a ready Burmese recap
-# video of the WHOLE video (အစအဆုံး), narrated in a chosen
-# voice. Two phases, mirroring the dub pipeline's split:
-# phase 1 (worker kind "recap1") downloads + transcribes
-# through the same guarded chain as a dub job, admission-quotes
-# the job (started SOURCE minutes x the voice's per-minute
-# rate, _quote_for_job), then pipeline.recap writes the
-# narration script from the transcript through the translator's
-# own LLM gateway chain. The job parks at status
-# "waiting_script" — the translator's review philosophy: the
-# script is the one thing worth reading before credits move.
-# POST /api/recap/<id>/render stores the final (possibly
-# edited) text and queues phase 2 (kind "recap2"): the script
-# is chunked into proportional timed segments and rendered by
-# the UNCHANGED dub phase 2 in mode "both" — TTS narration,
-# retime fits it to the video (same speed caps as dub), recap
-# lines burned as cinematic subtitles, original audio off.
-# The record is a normal job (type "recap"), so retention, the
-# jobs listing and the download/stream routes serve it.
-# Charge-on-success only: _finish is the single charge point;
-# a phase-1 failure, a script failure, an insufficient balance
-# at quote time or a render failure charges exactly zero.
-#
-# Build 270: the narration STYLE choice — job field
-# "recap_style", "summary" (the build-211 recap, default) or
-# "full" (the Reclivo-style full retelling: every scene, every
-# line of dialogue performed in-line by the one narrator —
-# pipeline/recap.py's PROMPT_RECAP_FULL). The style rides the
-# create form (JSON or multipart) onto the record, phase 1
-# generates with it, and the view returns it; pricing is
-# style-blind (the quote is started source minutes x the
-# voice rate either way). A full script runs far past the
-# summary edit cap, so the render-time text cap is per-style
-# (RECAP_TEXT_CAP_FULL for full jobs; summary jobs keep
-# RECAP_TEXT_CAP exactly).
-
-RECAP_STEPS = ["download", "transcribe", "script",
-               "tts", "retime", "finalize"]
-RECAP_TEXT_CAP = 20000       # chars, for the render-time edit
-RECAP_TEXT_CAP_FULL = 120000  # build 270: full-mode edit cap
-                             # (the generation itself sees at
-                             # most TRANSCRIPT_CAP chars)
-
-
-def _recap_view(job):
-    view = {k: job.get(k) for k in
-            ("id", "type", "url", "status", "current", "error",
-             "voice", "voice_label", "quote_minutes",
-             "quote_credits", "charged_minutes", "recap_edited",
-             "title_tags",
-             "created_at", "finished_at")}
-    view["timings"] = _timings_of(job)  # build 213
-    # Build 270: the narration style, normalised for old
-    # records (a pre-270 job has no field — it was summary).
-    view["recap_style"] = job.get("recap_style") \
-        if job.get("recap_style") in ("summary", "full") \
-        else "summary"
-    view["upload"] = bool(job.get("upload"))  # build 215
-    view["steps"] = job.get("steps") or []
-    if job.get("recap_text") is not None:
-        view["recap_text"] = job["recap_text"]
-    if job.get("status") == "queued":
-        waiting = [q for q, _k in _JOB_QUEUE]
-        if job["id"] in waiting:
-            view["queue_pos"] = waiting.index(job["id"]) + 1
-    return view
-
-
-def _carry_tts(workdir, segs):
-    """Build 246: recap/commentary phase 2 rebuilds segments_my.json
-    from the parked script on every run — which would erase the
-    TTS fingerprints a previous attempt recorded and force a full
-    re-synthesis after a restart. When the rebuilt segments carry
-    the SAME texts in the SAME order as the file on disk, carry
-    the old tts_* fields over so run_phase2's resume gate can
-    reuse the audio. Any mismatch leaves the fresh segments
-    untouched (the stage simply runs for real)."""
-    try:
-        from pipeline.common import load_segments
-        old = load_segments(workdir / "segments_my.json")
-    except Exception:
-        return segs
-    if not old or len(old) != len(segs):
-        return segs
-    keys = ("tts_file", "tts_duration", "tts_provider", "tts_text",
-            "tts_engine", "tts_voice", "tts_voice_name", "tts_rate",
-            "tts_pitch")
-    for new, prev in zip(segs, old):
-        if (new.get("text_my") or "").strip() \
-                != (prev.get("text_my") or "").strip():
-            return segs
-    for new, prev in zip(segs, old):
-        for k in keys:
-            if k in prev:
-                new[k] = prev[k]
-    return segs
-
-
-def _recap_worker(job):
-    """Phase 1: download -> transcribe -> quote -> script.
-    Parks the job at waiting_script; nothing is charged."""
-    workdir = JOBS_DIR / job["id"]
-    threading.Thread(target=_heartbeat, args=(job,),
-                     daemon=True).start()
-    with job_context(job["id"]):
-        try:
-            job["status"] = "running"
-            _timing_start(job)  # build 213
-            _save(job)
-            run_job.run_recap_phase1(
-                workdir, job["url"], progress=_progress_fn(job),
-                quality=job.get("quality") or "hd",
-                source_path=job.get("source_path"))
-            if job.get("upload"):
-                job.setdefault("timings", {})["download"] = 0
-            _quote_for_job(job)
-            progress = _progress_fn(job)
-            progress("script", "running")
-            if job.get("recap_text"):
-                # Build 246 resume: a previous attempt already
-                # generated the script and it is persisted on the
-                # job — never regenerate (the user may be about
-                # to review THIS text), just park again.
-                script, provider = job["recap_text"], \
-                    job.get("recap_provider")
-            else:
-                # Build 270: generate in the job's narration
-                # style (a pre-270 record has none -> summary).
-                style = job.get("recap_style") \
-                    if job.get("recap_style") in ("summary",
-                                                  "full") \
-                    else "summary"
-                target = recap_mod.target_chars_for(workdir,
-                                                    style)
-                script, provider = recap_mod.generate_script(
-                    workdir, target, style)
-            progress("script", "done")
-            job["recap_text"] = script
-            job["recap_provider"] = provider
-            job["recap_edited"] = False
-            job["status"] = "waiting_script"
-            job["current"] = None
-            # Build 213: phase 1's machine time ends at the
-            # park — the human review wait that follows is not
-            # processing time (see _timing_close).
-            _timing_close(job)
-            _save(job)
-            # Admin usage board: count this video under the
-            # gateway that wrote its script (best-effort, like
-            # the translation count in run_phase1).
-            try:
-                from pipeline import api_stats
-                api_stats.record(
-                    [{"text": "recap", "provider": provider}])
-            except Exception:
-                pass
-        except _ShutdownInterrupt:
-            _shutdown_stop(job)
-        except JobCancelled:
-            _cancelled(job)
-        except Exception as e:
-            if job.get("cancel_requested"):
-                _cancelled(job)
-            else:
-                _fail(job, e)
-
-
-def _recap_worker2(job):
-    """Phase 2: the final script -> proportional timed segments
-    -> the dub phase 2 in mode "both" -> _finish (the only
-    place a recap job is ever charged)."""
-    workdir = JOBS_DIR / job["id"]
-    threading.Thread(target=_heartbeat, args=(job,),
-                     daemon=True).start()
-    with job_context(job["id"]):
-        try:
-            job["status"] = "running"
-            _timing_start(job)  # build 213
-            _save(job)
-            from pipeline.common import save_segments
-            total = probe_duration(workdir / "source.mp4")
-            segs = recap_mod.script_segments(
-                job.get("recap_text") or "", total)
-            if not segs:
-                raise RuntimeError(
-                    "Recap စာသား မရှိပါ — စာသား ပြန်ထည့်ပြီး "
-                    "ပြန်စမ်းပါ (credit လုံးဝ မဖြတ်ပါ)")
-            segs = _carry_tts(workdir, segs)
-            save_segments(segs, workdir / "segments_my.json")
-            run_job.run_phase2(
-                workdir, mode="both", voice=job["voice"],
-                progress=_progress_fn(job), fx=job.get("fx"),
-                font=job.get("font") or "noto",
-                voice_rate=job.get("voice_rate", 0),
-                voice_pitch=job.get("voice_pitch", 0),
-                subs=job.get("subs"),
-                max_speed=job.get("speed_cap") or 1.3,
-                quality=job.get("quality") or "hd",
-                voice_name=job.get("voice_name"),
-                karaoke=bool(job.get("karaoke")),
-                # Build 260: Recap is not a dub/captions product —
-                # part mode must never reach it.
-                parts_ok=False)
-            _finish(job)
-        except _ShutdownInterrupt:
-            _shutdown_stop(job)
-        except JobCancelled:
-            _cancelled(job)
-        except Exception as e:
-            if job.get("cancel_requested"):
-                _cancelled(job)
-            else:
-                _fail(job, e)
-
-
-@app.post("/api/recap")
-def create_recap():
-    if ACCOUNTS_ENFORCED and not _current_user():
-        return jsonify({"error": "အရင် login ဝင်ပါ"}), 401
-    user = _current_user()
-    # Build 215 (item 7): multipart = uploaded file source, the
-    # same _accept_upload gate as the dub wizard.
-    data, upload_file = _request_upload()
-    url = (data.get("url") or "").strip()
-    if upload_file is not None:
-        url = ""
-    elif not url.startswith(("http://", "https://")):
-        return jsonify({"error": "လင့်ခ် မမှန်ပါ"}), 400
-    elif not _public_url_ok(url):
-        return jsonify({"error": "ဒီ လင့်ခ် ကို သုံးလို့ မရပါ"}), 400
-    # Voice resolution mirrors the studio / _new_job exactly
-    # (builds 200 / 205 / 206 / 212): an ElevenLabs pick must
-    # resolve for the caller through _resolve_el_entry —
-    # registry voices gated, the caller's own clone on
-    # ownership; a style key resolves through the shared
-    # table; anything else fails safe to the product default
-    # style.
-    voice_in = data.get("voice")
-    el_entry = None
-    gm_entry = None
-    if voice_in and elevenlabs_tts.is_el_voice(str(voice_in).strip()):
-        el_entry, el_blocked = _resolve_el_entry(
-            user, elevenlabs_tts.voice_id_of(str(voice_in).strip()))
-        if el_entry is None:
-            return jsonify({"error":
-                            "ရွေးထားတဲ့ အသံ မရှိတော့ပါ — "
-                            "အသံ ပြန်ရွေးပေးပါ"}), 400
-        if el_blocked:
-            return jsonify({"error": _VOICE_GATE_MSG}), 403
-        voice = "el:" + el_entry["id"]
-        voice_style = voice
-        voice_label = el_entry["name"]
-        voice_rate, voice_pitch = 0, 0
-    elif voice_in and gemini_tts.is_gm_voice(str(voice_in).strip()):
-        # Build 229: a Gemini pick ("gm:<Name>") — resolves
-        # against the 30-voice table. Build 283: the Gemini
-        # access gate applies here too (test mode: admins +
-        # test accounts only).
-        gm_entry, gm_blocked = _resolve_gm_entry(
-            user, gemini_tts.voice_name_of(str(voice_in).strip()))
-        if gm_entry is None:
-            return jsonify({"error":
-                            "ရွေးထားတဲ့ အသံ မရှိတော့ပါ — "
-                            "အသံ ပြန်ရွေးပေးပါ"}), 400
-        if gm_blocked:
-            return jsonify({"error": _VOICE_GATE_MSG}), 403
-        voice = "gm:" + gm_entry["name"]
-        voice_style = voice
-        voice_label = gm_entry["name"]
-        voice_rate, voice_pitch = 0, 0
-    else:
-        style = tts.resolve_style(voice_in)
-        voice = style["voice"]
-        voice_style = style["key"]
-        voice_label = style["label"]
-        voice_rate, voice_pitch = style["rate"], style["pitch"]
-    quality = data.get("quality") if data.get("quality") in \
-        ("hd", "720", "480") else "hd"
-    karaoke = _karaoke_from_data(data)
-    try:
-        speed_cap = max(1.0, min(4.0,
-                                 float(data.get("speed_cap") or 1.3)))
-    except (TypeError, ValueError):
-        speed_cap = 1.3
-    # Build 226 (audit F-01): the Recap form's blur editor —
-    # the boxes ride in as data["fx"] and normalize through
-    # the same _build_fx path as the dub wizard. Before, fx
-    # was hardcoded None here and in _recap_worker2, so the
-    # original burned-in captions always survived.
-    fx, fx_err = _fx_from_data(data)
-    if fx_err:
-        return jsonify({"error": fx_err}), 400
-    # Build 270: the narration style — "full" is the
-    # Reclivo-style full retelling; anything else (missing,
-    # bogus) falls back to the default "summary", the same
-    # fail-safe shape as the voice resolution above. Pricing
-    # does not look at the style.
-    recap_style = data.get("recap_style") \
-        if data.get("recap_style") in ("summary", "full") \
-        else "summary"
-    now = time.time()
-    job = {"id": uuid.uuid4().hex[:12], "type": "recap",
-           "url": url, "mode": "recap",
-           "recap_style": recap_style,
-           "voice": voice, "voice_style": voice_style,
-           "voice_label": voice_label,
-           "voice_rate": voice_rate, "voice_pitch": voice_pitch,
-           "speed_cap": speed_cap, "quality": quality,
-           "karaoke": karaoke,
-           "font": "noto", "subs": _build_subs(data), "fx": fx,
-           "source_path": None,
-           "status": "queued", "current": None, "error": None,
-           "created_at": now, "updated_at": now,
-           "finished_at": None,
-           "steps": [{"key": k, "label": STEP_LABELS[k],
-                      "state": "pending"} for k in RECAP_STEPS]}
-    if el_entry is not None:
-        job["tts_engine"] = "elevenlabs"
-        job["voice_name"] = el_entry["name"]
-    if gm_entry is not None:
-        job["tts_engine"] = "gemini"
-        job["voice_name"] = gm_entry["name"]
-    if user:
-        # Same admission gates as a dub job, in the same order:
-        # one-time setup, then the daily limit — both refuse
-        # before the job exists (and before any charge).
-        setup_msg = _setup_gate_message(user)
-        if setup_msg:
-            return jsonify({"error": setup_msg}), 400
-        job["user_id"] = user["id"]
-        accounts.mark_has_job(user["id"])
-        limit_msg = _daily_limit_message(user)
-        if limit_msg:
-            return jsonify({"error": limit_msg}), 400
-    if upload_file is not None:
-        uerr = _accept_upload(job, upload_file, user)
-        if uerr:
-            return jsonify({"error": uerr}), 400
-    JOBS[job["id"]] = job
-    _save(job)
-    _enqueue_job(job, kind="recap1")
-    return jsonify(_recap_view(job))
-
-
-@app.get("/api/recap/<jid>")
-def get_recap(jid):
-    job = _load_job(jid)
-    if not job or job.get("type") != "recap" \
-            or not _owns(_current_user(), job):
-        return jsonify({"error": "job မတွေ့ပါ"}), 404
-    return jsonify(_recap_view(job))
-
-
-@app.post("/api/recap/<jid>/render")
-def render_recap(jid):
-    """Submit the final recap text (edited or untouched) and
-    queue the render. Only a job parked at waiting_script can
-    be rendered — the quote from phase 1 stands, and the charge
-    still lands only on a finished video."""
-    job = _load_job(jid)
-    if not job or job.get("type") != "recap" \
-            or not _owns(_current_user(), job):
-        return jsonify({"error": "job မတွေ့ပါ"}), 404
-    if job["status"] != "waiting_script":
-        return jsonify({"error":
-                        "ဒီ job က စာသား အတည်ပြုရန် အဆင့် "
-                        "မဟုတ်ပါ"}), 409
-    data = request.get_json(force=True, silent=True) or {}
-    text = (data.get("text") or "").strip()
-    if not text:
-        return jsonify({"error": "Recap စာသား အရင် ထည့်ပါ"}), 400
-    # Build 270: full-mode scripts are far longer than a
-    # summary — their edit cap is RECAP_TEXT_CAP_FULL. A
-    # summary job's cap is exactly what it was before 270.
-    text_cap = RECAP_TEXT_CAP_FULL \
-        if job.get("recap_style") == "full" else RECAP_TEXT_CAP
-    if len(text) > text_cap:
-        return jsonify({"error":
-                        f"စာသား အရှည်ဆုံး {text_cap} လုံး "
-                        "ပဲ ရပါတယ် — လျှော့ပြီး ပြန်စမ်းပါ"}), 400
-    if text != (job.get("recap_text") or ""):
-        job["recap_edited"] = True
-    job["recap_text"] = text
-    # A render supersedes any pending auto-cleanup (a parked
-    # job has none today; the mirror of job_review stays exact).
-    old_timer = CLEANUP_TIMERS.pop(jid, None)
-    if old_timer:
-        old_timer.cancel()
-    job.pop("cleanup_at", None)
-    job["status"] = "queued"
-    _save(job)
-    _enqueue_job(job, kind="recap2")
-    return jsonify({"ok": True})
-
-
-
-# ---------- Story Video product (build 216) ----------
-# Topic (or a pasted story) -> an AI Burmese narration script
-# + a shot plan over the renderer's FIXED cartoon asset
-# vocabulary -> the script parks at "waiting_script" for the
-# customer's review/edit (zero charged) -> render: the script
-# is narrated by the chosen voice and pipeline.story_render
-# draws the cartoon (code-drawn flat 2D cast over painted
-# sets, slow zoompan, cinematic subtitles) into a vertical
-# MP4. Two phases mirroring Recap exactly (worker kinds
-# "story1" / "story2"); the record is a normal job (type
-# "story"), so the jobs listing, download/stream routes and
-# the single 24h retention rule serve it unchanged.
-# Charge-on-success only, like every product: the quote is
-# the TARGET length's started minutes x the voice's rate
-# (checked at phase 1 and again before the render), and
-# _finish charges the FINISHED video's started minutes x
-# the rate — _charge_for_job is the single charge point.
-
-STORY_STEPS = ["script", "tts", "render"]
-STORY_TEXT_CAP = 20000       # chars, pasted story / final edit
-STORY_TOPIC_CAP = 300        # chars, for the topic line
-STORY_MINUTES = (1, 2, 3)    # offered target lengths
-_STORY_RENDER_SEM = threading.Semaphore(1)
-
-
-def _story_steps(mode="topic"):
-    # Build 228 (story-text audit F1): in own-text mode the
-    # customer's words are used verbatim — the first step
-    # plans the cartoon scenes, it does not "write text",
-    # and the label must not claim it does.
-    first = "Scene ခွဲရန်" if mode == "text" \
-        else "Story စာသား ရေးရန်"
-    return [{"key": "script", "label": first,
-             "state": "pending"},
-            {"key": "tts", "label": STEP_LABELS["tts"],
-             "state": "pending"},
-            {"key": "render", "label": STEP_LABELS["render"],
-             "state": "pending"}]
-
-
-def _story_view(job):
-    view = {k: job.get(k) for k in
-            ("id", "type", "status", "current", "error",
-             "voice", "voice_label", "quote_minutes",
-             "quote_credits", "charged_minutes", "story_edited",
-             "story_topic", "story_minutes", "story_mode",
-             "story_music",
-             "story_karaoke", "story_style", "title_tags",
-             "created_at", "finished_at")}
-    view["timings"] = _timings_of(job)  # build 213
-    view["steps"] = job.get("steps") or []
-    if job.get("story_text") is not None:
-        view["story_text"] = job["story_text"]
-    if job.get("status") == "queued":
-        waiting = [q for q, _k in _JOB_QUEUE]
-        if job["id"] in waiting:
-            view["queue_pos"] = waiting.index(job["id"]) + 1
-    return view
-
-
-def _quote_for_story(job):
-    """Admission quote for a story job — _quote_for_job's
-    contract with the TARGET length standing in for the
-    source duration (a story job has no source video): a
-    non-admin account must cover the target's started
-    minutes x the voice's per-minute rate (1 standard; the
-    premium rate for ElevenLabs voices). Nothing is
-    deducted here — credits move only in _finish."""
-    uid = job.get("user_id")
-    if not uid:
-        return
-    user = accounts.get_user(uid)
-    if not user or user["role"] == "admin":
-        return
-    minutes = int(job.get("story_minutes") or 1)
-    job["quote_minutes"] = minutes
-    needed = minutes * _credits_per_min_for(job)
-    job["quote_credits"] = needed
-    _save(job)
-    if (user["credits"] or 0) < needed:
-        raise RuntimeError(
-            f"credit မလောက်ပါ — ဒီ video အတွက် {needed} credits "
-            f"လိုပါတယ်, လက်ကျန် {user['credits']} credits ပဲ "
-            "ရှိပါတယ်")
-
-
-def _story_worker(job):
-    """Phase 1: quote -> script + shot plan -> park at
-    waiting_script; nothing is charged. A pasted story skips
-    script generation (the words are the customer's own) —
-    only its shot plan is AI work, with a built-in fallback
-    plan when every gateway is down."""
-    threading.Thread(target=_heartbeat, args=(job,),
-                     daemon=True).start()
-    with job_context(job["id"]):
-        try:
-            job["status"] = "running"
-            _timing_start(job)  # build 213
-            _save(job)
-            _quote_for_story(job)
-            progress = _progress_fn(job)
-            progress("script", "running")
-            if job.get("story_shots"):
-                # Build 246 resume: the shot plan from a previous
-                # attempt is persisted on the job — park again
-                # without regenerating anything.
-                shots, provider = job["story_shots"], \
-                    job.get("story_provider")
-            elif job.get("story_text"):
-                shots, provider = story_mod.plan_for_text(
-                    job["story_text"],
-                    minutes=int(job.get("story_minutes") or 1))
-            else:
-                target = int(job.get("story_minutes") or 1) \
-                    * story_mod.CHARS_PER_MIN
-                script, shots, provider = \
-                    story_mod.generate_story(
-                        job.get("story_topic") or "", target)
-                job["story_text"] = script
-            job["story_shots"] = shots
-            job["story_provider"] = provider
-            progress("script", "done")
-            job["story_edited"] = False
-            job["status"] = "waiting_script"
-            job["current"] = None
-            # The human review park is not machine time
-            # (build 213, same as recap).
-            _timing_close(job)
-            _save(job)
-            try:
-                from pipeline import api_stats
-                api_stats.record(
-                    [{"text": "story", "provider": provider}])
-            except Exception:
-                pass
-        except _ShutdownInterrupt:
-            _shutdown_stop(job)
-        except JobCancelled:
-            _cancelled(job)
-        except Exception as e:
-            if job.get("cancel_requested"):
-                _cancelled(job)
-            else:
-                _fail(job, e)
-
-
-def _story_worker2(job):
-    """Phase 2: narrate + render the cartoon, then settle
-    the charge on the FINISHED video's started minutes and
-    _finish (the only place a story job is ever charged).
-    The story-render semaphore (1) keeps a render from
-    starving dub/recap jobs of CPU on the shared box."""
-    workdir = JOBS_DIR / job["id"]
-    threading.Thread(target=_heartbeat, args=(job,),
-                     daemon=True).start()
-    with job_context(job["id"]):
-        try:
-            job["status"] = "running"
-            _timing_start(job)  # build 213
-            _save(job)
-            out = workdir / "output.mp4"
-            # Build 246 resume: the render is one whole stage —
-            # a valid output.mp4 from a previous attempt (the
-            # render killed between finishing and _finish) is
-            # reused as-is; anything less re-renders wholesale.
-            if not run_job._video_ok(out):
-                with _STORY_RENDER_SEM:
-                    story_render.render_story(
-                        workdir, job, progress=_progress_fn(job))
-            minutes = max(1, math.ceil(
-                probe_duration(out) / 60.0))
-            job["quote_minutes"] = minutes
-            job["quote_credits"] = minutes \
-                * _credits_per_min_for(job)
-            _finish(job)
-        except _ShutdownInterrupt:
-            _shutdown_stop(job)
-        except JobCancelled:
-            _cancelled(job)
-        except Exception as e:
-            if job.get("cancel_requested"):
-                _cancelled(job)
-            else:
-                _fail(job, e)
-
-
-@app.post("/api/story")
-def create_story():
-    if ACCOUNTS_ENFORCED and not _current_user():
-        return jsonify({"error": "အရင် login ဝင်ပါ"}), 401
-    user = _current_user()
-    data = request.get_json(force=True, silent=True) or {}
-    topic = (data.get("topic") or "").strip()
-    text = (data.get("text") or "").strip()
-    # Build 228 (story-text audit F5): the mode is EXPLICIT
-    # state sent by the form — never inferred from whichever
-    # box happens to be non-empty, so text left in a hidden
-    # box can no longer silently override the topic. Only
-    # the active mode's input is read; the other is dropped.
-    # A caller that sends no mode keeps the pre-228
-    # inference, so older clients do not break.
-    mode_in = (data.get("mode") or "").strip().lower()
-    if mode_in in ("text", "topic"):
-        story_mode = mode_in
-    else:
-        story_mode = "text" if text else "topic"
-    if story_mode == "text":
-        if not text:
-            return jsonify({"error": "စာသား အရင် ထည့်ပါ"}), 400
-        if len(text) > STORY_TEXT_CAP:
-            return jsonify({"error":
-                            f"စာသား အရှည်ဆုံး {STORY_TEXT_CAP} "
-                            "လုံး ပဲ ရပါတယ် — လျှော့ပြီး "
-                            "ပြန်စမ်းပါ"}), 400
-        topic = ""
-    else:
-        text = ""
-        if not topic:
-            return jsonify({"error": "ခေါင်းစဉ် အရင် ထည့်ပါ"}), 400
-        if len(topic) > STORY_TOPIC_CAP:
-            return jsonify({"error":
-                            f"ခေါင်းစဉ် အရှည်ဆုံး "
-                            f"{STORY_TOPIC_CAP} လုံး ပဲ ရပါတယ်"}), \
-                400
-    try:
-        minutes = int(data.get("minutes") or 1)
-    except (TypeError, ValueError):
-        minutes = 1
-    if minutes not in STORY_MINUTES:
-        minutes = 1
-    if story_mode == "text":
-        # Build 228 (audit F2/F3): a pasted text's length IS
-        # its duration — the length chips do not apply (the
-        # form hides them in this mode). The estimate, on the
-        # app's narration basis (~700 chars per finished
-        # minute), replaces the chip figure everywhere: the
-        # admission quote, the review-screen quote and the
-        # planner's shot density all read story_minutes.
-        minutes = max(1, math.ceil(len(text)
-                                   / story_mod.CHARS_PER_MIN))
-    # Build 226 (audit F-05): the form's speed slider (rate,
-    # −50..+100 percent) — read at last. A nonzero value
-    # becomes the narration's voice_rate below; 0 / absent
-    # keeps the voice style's own preset rate. Before 226 the
-    # slider was sent but never read, so dragging it changed
-    # nothing.
-    try:
-        story_rate = int(data.get("rate") or 0)
-    except (TypeError, ValueError):
-        story_rate = 0
-    story_rate = max(-50, min(100, story_rate))
-    # Build 227: the Story style pack — the form's style
-    # chips send one of the renderer's named grades
-    # (normal / whiteboard / newsreel / anime / pixel);
-    # absent or unknown keeps the normal look. Stored on
-    # the job; the renderer grades the composited scene
-    # frames with it and the subtitle burn is untouched.
-    story_style = story_render.normalize_style(
-        data.get("style"))
-    # Voice resolution mirrors create_recap / _new_job exactly
-    # (builds 200 / 205 / 206 / 212): an ElevenLabs pick must
-    # resolve for the caller through _resolve_el_entry —
-    # registry voices gated, the caller's own clone on
-    # ownership; a style key resolves through the shared
-    # table; anything else fails safe to the product default.
-    voice_in = data.get("voice")
-    el_entry = None
-    gm_entry = None
-    if voice_in and elevenlabs_tts.is_el_voice(str(voice_in).strip()):
-        el_entry, el_blocked = _resolve_el_entry(
-            user, elevenlabs_tts.voice_id_of(str(voice_in).strip()))
-        if el_entry is None:
-            return jsonify({"error":
-                            "ရွေးထားတဲ့ အသံ မရှိတော့ပါ — "
-                            "အသံ ပြန်ရွေးပေးပါ"}), 400
-        if el_blocked:
-            return jsonify({"error": _VOICE_GATE_MSG}), 403
-        voice = "el:" + el_entry["id"]
-        voice_style = voice
-        voice_label = el_entry["name"]
-        # Build 228 (audit F4): the speed slider applies to
-        # Premium voices too — stored as voice_rate exactly
-        # like the built-in branch below, and the renderer
-        # applies it to the EL narration (atempo — the same
-        # conversion the Studio uses for both engines).
-        # Before 228 this branch zeroed it, so the slider
-        # was a dead control whenever an EL voice was picked.
-        voice_rate, voice_pitch = story_rate, 0
-    elif voice_in and gemini_tts.is_gm_voice(str(voice_in).strip()):
-        # Build 229: a Gemini pick — and the speed slider
-        # applies to it exactly like the EL branch above
-        # (build 228): stored as voice_rate, applied by the
-        # renderer as an atempo pass. Build 283: the Gemini
-        # access gate applies too.
-        gm_entry, gm_blocked = _resolve_gm_entry(
-            user, gemini_tts.voice_name_of(str(voice_in).strip()))
-        if gm_entry is None:
-            return jsonify({"error":
-                            "ရွေးထားတဲ့ အသံ မရှိတော့ပါ — "
-                            "အသံ ပြန်ရွေးပေးပါ"}), 400
-        if gm_blocked:
-            return jsonify({"error": _VOICE_GATE_MSG}), 403
-        voice = "gm:" + gm_entry["name"]
-        voice_style = voice
-        voice_label = gm_entry["name"]
-        voice_rate, voice_pitch = story_rate, 0
-    else:
-        style = tts.resolve_style(voice_in)
-        voice = style["voice"]
-        voice_style = style["key"]
-        voice_label = style["label"]
-        voice_rate, voice_pitch = style["rate"], style["pitch"]
-        if story_rate:
-            # Build 226 (F-05): the slider overrides the
-            # style's preset rate; 0 kept the preset above.
-            voice_rate = story_rate
-    now = time.time()
-    job = {"id": uuid.uuid4().hex[:12], "type": "story",
-           "url": "", "mode": "story",
-           "story_topic": topic, "story_minutes": minutes,
-           "story_mode": story_mode,
-           "story_music": bool(data.get("music")),
-           "story_karaoke": bool(data.get("karaoke")),
-           "story_style": story_style,
-           "story_text": text or None,
-           "voice": voice, "voice_style": voice_style,
-           "voice_label": voice_label,
-           "voice_rate": voice_rate, "voice_pitch": voice_pitch,
-           "font": "noto", "subs": _build_subs(data),
-           "status": "queued", "current": None, "error": None,
-           "created_at": now, "updated_at": now,
-           "finished_at": None,
-           "steps": _story_steps(story_mode)}
-    if el_entry is not None:
-        job["tts_engine"] = "elevenlabs"
-        job["voice_name"] = el_entry["name"]
-    if gm_entry is not None:
-        job["tts_engine"] = "gemini"
-        job["voice_name"] = gm_entry["name"]
-    if user:
-        # Same admission gates as a recap job, in the same
-        # order — both refuse before the job exists.
-        setup_msg = _setup_gate_message(user)
-        if setup_msg:
-            return jsonify({"error": setup_msg}), 400
-        job["user_id"] = user["id"]
-        accounts.mark_has_job(user["id"])
-        limit_msg = _daily_limit_message(user)
-        if limit_msg:
-            return jsonify({"error": limit_msg}), 400
-    JOBS[job["id"]] = job
-    _save(job)
-    _enqueue_job(job, kind="story1")
-    return jsonify(_story_view(job))
-
-
-@app.get("/api/story/<jid>")
-def get_story(jid):
-    job = _load_job(jid)
-    if not job or job.get("type") != "story" \
-            or not _owns(_current_user(), job):
-        return jsonify({"error": "job မတွေ့ပါ"}), 404
-    return jsonify(_story_view(job))
-
-
-@app.post("/api/story/<jid>/render")
-def render_story(jid):
-    """Submit the final story text (edited or untouched) and
-    queue the render. Only a job parked at waiting_script can
-    be rendered; the balance is re-checked against the
-    target-length estimate here, and the charge still lands
-    only on a finished video (at its own started minutes)."""
-    job = _load_job(jid)
-    if not job or job.get("type") != "story" \
-            or not _owns(_current_user(), job):
-        return jsonify({"error": "job မတွေ့ပါ"}), 404
-    if job["status"] != "waiting_script":
-        return jsonify({"error":
-                        "ဒီ job က စာသား အတည်ပြုရန် အဆင့် "
-                        "မဟုတ်ပါ"}), 409
-    data = request.get_json(force=True, silent=True) or {}
-    text = (data.get("text") or "").strip()
-    if not text:
-        return jsonify({"error": "Story စာသား အရင် ထည့်ပါ"}), 400
-    if len(text) > STORY_TEXT_CAP:
-        return jsonify({"error":
-                        f"စာသား အရှည်ဆုံး {STORY_TEXT_CAP} လုံး "
-                        "ပဲ ရပါတယ် — လျှော့ပြီး ပြန်စမ်းပါ"}), 400
-    if job.get("story_mode") == "text":
-        # Build 228 (audit F2/F3): refresh the text-length
-        # estimate from the FINAL text (the customer may
-        # have edited it at the park) so this re-check — like
-        # the admission quote — prices the text's own
-        # minutes, never a stale chip figure.
-        job["story_minutes"] = max(
-            1, math.ceil(len(text) / story_mod.CHARS_PER_MIN))
-    uid = job.get("user_id")
-    if uid:
-        acct = accounts.get_user(uid)
-        if acct and acct["role"] != "admin":
-            needed = int(job.get("story_minutes") or 1) \
-                * _credits_per_min_for(job)
-            if (acct["credits"] or 0) < needed:
-                return jsonify({"error":
-                                f"credit မလောက်ပါ — ဒီ video "
-                                f"အတွက် {needed} credits လိုပါတယ်, "
-                                f"လက်ကျန် {acct['credits']} credits "
-                                "ပဲ ရှိပါတယ်"}), 400
-    if text != (job.get("story_text") or ""):
-        job["story_edited"] = True
-    job["story_text"] = text
-    old_timer = CLEANUP_TIMERS.pop(jid, None)
-    if old_timer:
-        old_timer.cancel()
-    job.pop("cleanup_at", None)
-    job["status"] = "queued"
-    _save(job)
-    _enqueue_job(job, kind="story2")
-    return jsonify({"ok": True})
-
-
-
-
-# ---------- Commentary product (build 217) ----------
-# The customer gives a video (link or uploaded file); its
-# own speech is transcribed and pipeline.commentary writes
-# an energetic Burmese sports/commentary-style script from
-# the transcript (play-by-play, present tense) through the
-# same free-first LLM chain as Recap/Story. Two phases
-# mirroring Recap exactly (worker kinds "commentary1" /
-# "commentary2"): phase 1 downloads + transcribes through
-# the shared guarded chain, refuses honestly when the
-# transcript has fewer than 3 usable segments (v1 invents
-# nothing), admission-quotes the job (started SOURCE
-# minutes x the commentary rate — COMMENTARY_CREDITS_PER_MIN
-# for standard voices, the premium rate + 1 for ElevenLabs
-# voices, via _credits_per_min_for), writes the script and
-# parks at "waiting_script", zero charged.
-# POST /api/commentary/<id>/render stores the final
-# (possibly edited) text and queues phase 2: recap's
-# proportional segments -> the UNCHANGED dub phase 2 in
-# mode "both" (TTS narration, shared retime, cinematic
-# subtitle burn of the commentary text) — then, when the
-# customer chose the DUCKED original-audio mode (the
-# default), pipeline.commentary.mix_bed lays the original
-# audio under the narration at ~13% volume, re-timed chunk
-# by chunk so it stays in sync with the picture; OFF keeps
-# the narration-only track. The record is a normal job
-# (type "commentary"), so retention (the single 24h rule),
-# the jobs listing and the download/stream routes serve
-# it. Charge-on-success only: _finish is the single charge
-# point; any failure or cancel charges exactly zero.
-
-COMMENTARY_STEPS = ["download", "transcribe", "script",
-                    "tts", "retime", "finalize"]
-COMMENTARY_TEXT_CAP = 20000  # chars, for the render-time edit
-COMMENTARY_AUDIO_MODES = ("ducked", "off")
-
-
-def _commentary_steps():
-    return [{"key": "download", "label": STEP_LABELS["download"],
-             "state": "pending"},
-            {"key": "transcribe",
-             "label": STEP_LABELS["transcribe"],
-             "state": "pending"},
-            {"key": "script", "label": "Commentary စာသား ရေးရန်",
-             "state": "pending"},
-            {"key": "tts", "label": STEP_LABELS["tts"],
-             "state": "pending"},
-            {"key": "retime", "label": STEP_LABELS["retime"],
-             "state": "pending"},
-            {"key": "finalize", "label": STEP_LABELS["finalize"],
-             "state": "pending"}]
-
-
-def _commentary_view(job):
-    view = {k: job.get(k) for k in
-            ("id", "type", "url", "status", "current", "error",
-             "voice", "voice_label", "quote_minutes",
-             "quote_credits", "charged_minutes",
-             "commentary_edited", "commentary_audio", "title_tags",
-             "created_at", "finished_at")}
-    view["timings"] = _timings_of(job)  # build 213
-    view["upload"] = bool(job.get("upload"))  # build 215
-    view["steps"] = job.get("steps") or []
-    if job.get("commentary_text") is not None:
-        view["commentary_text"] = job["commentary_text"]
-    if job.get("status") == "queued":
-        waiting = [q for q, _k in _JOB_QUEUE]
-        if job["id"] in waiting:
-            view["queue_pos"] = waiting.index(job["id"]) + 1
-    return view
-
-
-def _commentary_worker(job):
-    """Phase 1: download -> transcribe -> segment check ->
-    quote -> commentary script. Parks the job at
-    waiting_script; nothing is charged."""
-    workdir = JOBS_DIR / job["id"]
-    threading.Thread(target=_heartbeat, args=(job,),
-                     daemon=True).start()
-    with job_context(job["id"]):
-        try:
-            job["status"] = "running"
-            _timing_start(job)  # build 213
-            _save(job)
-            run_job.run_recap_phase1(
-                workdir, job["url"], progress=_progress_fn(job),
-                quality=job.get("quality") or "hd",
-                source_path=job.get("source_path"))
-            if job.get("upload"):
-                job.setdefault("timings", {})["download"] = 0
-            # Edge rule: a video with (almost) no speech has
-            # nothing to commentate on — fail loudly here,
-            # before any quote or script work, zero charged.
-            if commentary_mod.usable_segment_count(workdir) \
-                    < commentary_mod.MIN_SEGMENTS:
-                raise RuntimeError(commentary_mod.SPARSE_MSG)
-            _quote_for_job(job)
-            progress = _progress_fn(job)
-            progress("script", "running")
-            if job.get("commentary_text"):
-                # Build 246 resume: reuse the persisted script
-                # from the previous attempt; just park again.
-                script, provider = job["commentary_text"], \
-                    job.get("commentary_provider")
-            else:
-                target = recap_mod.target_chars_for(workdir)
-                script, provider = commentary_mod.generate_script(
-                    workdir, target)
-            progress("script", "done")
-            job["commentary_text"] = script
-            job["commentary_provider"] = provider
-            job["commentary_edited"] = False
-            job["status"] = "waiting_script"
-            job["current"] = None
-            # The human review park is not machine time
-            # (build 213, same as recap).
-            _timing_close(job)
-            _save(job)
-            try:
-                from pipeline import api_stats
-                api_stats.record(
-                    [{"text": "commentary",
-                      "provider": provider}])
-            except Exception:
-                pass
-        except _ShutdownInterrupt:
-            _shutdown_stop(job)
-        except JobCancelled:
-            _cancelled(job)
-        except Exception as e:
-            if job.get("cancel_requested"):
-                _cancelled(job)
-            else:
-                _fail(job, e)
-
-
-def _commentary_worker2(job):
-    """Phase 2: the final script -> proportional timed
-    segments -> the dub phase 2 in mode "both" -> the
-    ducked original-audio bed when chosen -> _finish (the
-    only place a commentary job is ever charged)."""
-    workdir = JOBS_DIR / job["id"]
-    threading.Thread(target=_heartbeat, args=(job,),
-                     daemon=True).start()
-    with job_context(job["id"]):
-        try:
-            job["status"] = "running"
-            _timing_start(job)  # build 213
-            _save(job)
-            from pipeline.common import save_segments
-            total = probe_duration(workdir / "source.mp4")
-            segs = recap_mod.script_segments(
-                job.get("commentary_text") or "", total)
-            if not segs:
-                raise RuntimeError(
-                    "Commentary စာသား မရှိပါ — စာသား "
-                    "ပြန်ထည့်ပြီး ပြန်စမ်းပါ "
-                    "(credit လုံးဝ မဖြတ်ပါ)")
-            segs = _carry_tts(workdir, segs)
-            save_segments(segs, workdir / "segments_my.json")
-            # Build 246 resume: when a previous attempt already
-            # produced a valid output AND finished the bed mix
-            # (or the job never wanted one), phase 2 + mix are
-            # both complete — go straight to _finish. A valid
-            # output with the bed still outstanding runs ONLY
-            # the mix below (re-mixing a mixed file would
-            # double-duck the original audio).
-            _out_done = run_job._video_ok(workdir / "output.mp4")
-            _bed_done = job.get("commentary_audio") == "off" \
-                or job.get("commentary_bed") is True
-            if not (_out_done and _bed_done):
-                run_job.run_phase2(
-                    workdir, mode="both", voice=job["voice"],
-                    progress=_progress_fn(job), fx=job.get("fx"),
-                    font=job.get("font") or "noto",
-                    voice_rate=job.get("voice_rate", 0),
-                    voice_pitch=job.get("voice_pitch", 0),
-                    subs=job.get("subs"),
-                    max_speed=job.get("speed_cap") or 1.3,
-                    quality=job.get("quality") or "hd",
-                    voice_name=job.get("voice_name"),
-                    karaoke=bool(job.get("karaoke")),
-                    # Build 260: Commentary is not a dub/captions
-                    # product — part mode must never reach it.
-                    parts_ok=False)
-            if job.get("commentary_audio") != "off" \
-                    and job.get("commentary_bed") is not True:
-                # Ducked bed (the default): the original
-                # audio under the narration at ~13%. The bed
-                # is garnish — a mix failure leaves the
-                # narration-only output standing and the job
-                # still succeeds (Story's music-bed rule).
-                progress = _progress_fn(job)
-                progress("finalize", "running")
-                try:
-                    job["commentary_bed"] = bool(
-                        commentary_mod.mix_bed(workdir))
-                except Exception as bed_err:
-                    print(f"[job {job['id']}] commentary bed "
-                          f"skipped: {bed_err}", flush=True)
-                    job["commentary_bed"] = False
-                progress("finalize", "done")
-            _finish(job)
-        except _ShutdownInterrupt:
-            _shutdown_stop(job)
-        except JobCancelled:
-            _cancelled(job)
-        except Exception as e:
-            if job.get("cancel_requested"):
-                _cancelled(job)
-            else:
-                _fail(job, e)
-
-
-@app.post("/api/commentary")
-def create_commentary():
-    if ACCOUNTS_ENFORCED and not _current_user():
-        return jsonify({"error": "အရင် login ဝင်ပါ"}), 401
-    user = _current_user()
-    # Multipart = uploaded file source, the same
-    # _accept_upload gate as the dub wizard / Recap
-    # (build 215).
-    data, upload_file = _request_upload()
-    url = (data.get("url") or "").strip()
-    if upload_file is not None:
-        url = ""
-    elif not url.startswith(("http://", "https://")):
-        return jsonify({"error": "လင့်ခ် မမှန်ပါ"}), 400
-    elif not _public_url_ok(url):
-        return jsonify({"error": "ဒီ လင့်ခ် ကို သုံးလို့ မရပါ"}), 400
-    # Voice resolution mirrors create_recap exactly (builds
-    # 200 / 205 / 206 / 212): an ElevenLabs pick must resolve
-    # for the caller through _resolve_el_entry — registry
-    # voices gated, the caller's own clone on ownership; a
-    # style key resolves through the shared table; anything
-    # else fails safe to the product default style.
-    voice_in = data.get("voice")
-    el_entry = None
-    gm_entry = None
-    if voice_in and elevenlabs_tts.is_el_voice(str(voice_in).strip()):
-        el_entry, el_blocked = _resolve_el_entry(
-            user, elevenlabs_tts.voice_id_of(str(voice_in).strip()))
-        if el_entry is None:
-            return jsonify({"error":
-                            "ရွေးထားတဲ့ အသံ မရှိတော့ပါ — "
-                            "အသံ ပြန်ရွေးပေးပါ"}), 400
-        if el_blocked:
-            return jsonify({"error": _VOICE_GATE_MSG}), 403
-        voice = "el:" + el_entry["id"]
-        voice_style = voice
-        voice_label = el_entry["name"]
-        voice_rate, voice_pitch = 0, 0
-    elif voice_in and gemini_tts.is_gm_voice(str(voice_in).strip()):
-        # Build 229: a Gemini pick ("gm:<Name>") — resolves
-        # against the 30-voice table. Build 283: the Gemini
-        # access gate applies here too (test mode: admins +
-        # test accounts only).
-        gm_entry, gm_blocked = _resolve_gm_entry(
-            user, gemini_tts.voice_name_of(str(voice_in).strip()))
-        if gm_entry is None:
-            return jsonify({"error":
-                            "ရွေးထားတဲ့ အသံ မရှိတော့ပါ — "
-                            "အသံ ပြန်ရွေးပေးပါ"}), 400
-        if gm_blocked:
-            return jsonify({"error": _VOICE_GATE_MSG}), 403
-        voice = "gm:" + gm_entry["name"]
-        voice_style = voice
-        voice_label = gm_entry["name"]
-        voice_rate, voice_pitch = 0, 0
-    else:
-        style = tts.resolve_style(voice_in)
-        voice = style["voice"]
-        voice_style = style["key"]
-        voice_label = style["label"]
-        voice_rate, voice_pitch = style["rate"], style["pitch"]
-    quality = data.get("quality") if data.get("quality") in \
-        ("hd", "720", "480") else "hd"
-    karaoke = _karaoke_from_data(data)
-    try:
-        speed_cap = max(1.0, min(4.0,
-                                 float(data.get("speed_cap") or 1.3)))
-    except (TypeError, ValueError):
-        speed_cap = 1.3
-    audio_mode = data.get("audio_mode") \
-        if data.get("audio_mode") in COMMENTARY_AUDIO_MODES \
-        else "ducked"
-    # Build 226 (audit F-02): the Commentary form's blur
-    # editor — same _build_fx normalization as the dub wizard
-    # (fx was hardcoded None here and in _commentary_worker2,
-    # so original captions always clashed, unblurred).
-    fx, fx_err = _fx_from_data(data)
-    if fx_err:
-        return jsonify({"error": fx_err}), 400
-    now = time.time()
-    job = {"id": uuid.uuid4().hex[:12], "type": "commentary",
-           "url": url, "mode": "commentary",
-           "commentary_audio": audio_mode,
-           "voice": voice, "voice_style": voice_style,
-           "voice_label": voice_label,
-           "voice_rate": voice_rate, "voice_pitch": voice_pitch,
-           "speed_cap": speed_cap, "quality": quality,
-           "karaoke": karaoke,
-           "font": "noto", "subs": _build_subs(data), "fx": fx,
-           "source_path": None,
-           "status": "queued", "current": None, "error": None,
-           "created_at": now, "updated_at": now,
-           "finished_at": None,
-           "steps": _commentary_steps()}
-    if el_entry is not None:
-        job["tts_engine"] = "elevenlabs"
-        job["voice_name"] = el_entry["name"]
-    if gm_entry is not None:
-        job["tts_engine"] = "gemini"
-        job["voice_name"] = gm_entry["name"]
-    if user:
-        # Same admission gates as a recap job, in the same
-        # order — both refuse before the job exists.
-        setup_msg = _setup_gate_message(user)
-        if setup_msg:
-            return jsonify({"error": setup_msg}), 400
-        job["user_id"] = user["id"]
-        accounts.mark_has_job(user["id"])
-        limit_msg = _daily_limit_message(user)
-        if limit_msg:
-            return jsonify({"error": limit_msg}), 400
-    if upload_file is not None:
-        uerr = _accept_upload(job, upload_file, user)
-        if uerr:
-            return jsonify({"error": uerr}), 400
-    JOBS[job["id"]] = job
-    _save(job)
-    _enqueue_job(job, kind="commentary1")
-    return jsonify(_commentary_view(job))
-
-
-@app.get("/api/commentary/<jid>")
-def get_commentary(jid):
-    job = _load_job(jid)
-    if not job or job.get("type") != "commentary" \
-            or not _owns(_current_user(), job):
-        return jsonify({"error": "job မတွေ့ပါ"}), 404
-    return jsonify(_commentary_view(job))
-
-
-@app.post("/api/commentary/<jid>/render")
-def render_commentary(jid):
-    """Submit the final commentary text (edited or untouched)
-    and queue the render. Only a job parked at waiting_script
-    can be rendered — the quote from phase 1 stands, and the
-    charge still lands only on a finished video."""
-    job = _load_job(jid)
-    if not job or job.get("type") != "commentary" \
-            or not _owns(_current_user(), job):
-        return jsonify({"error": "job မတွေ့ပါ"}), 404
-    if job["status"] != "waiting_script":
-        return jsonify({"error":
-                        "ဒီ job က စာသား အတည်ပြုရန် အဆင့် "
-                        "မဟုတ်ပါ"}), 409
-    data = request.get_json(force=True, silent=True) or {}
-    text = (data.get("text") or "").strip()
-    if not text:
-        return jsonify({"error": "Commentary စာသား အရင် ထည့်ပါ"}), 400
-    if len(text) > COMMENTARY_TEXT_CAP:
-        return jsonify({"error":
-                        f"စာသား အရှည်ဆုံး {COMMENTARY_TEXT_CAP} လုံး "
-                        "ပဲ ရပါတယ် — လျှော့ပြီး ပြန်စမ်းပါ"}), 400
-    if text != (job.get("commentary_text") or ""):
-        job["commentary_edited"] = True
-    job["commentary_text"] = text
-    old_timer = CLEANUP_TIMERS.pop(jid, None)
-    if old_timer:
-        old_timer.cancel()
-    job.pop("cleanup_at", None)
-    job["status"] = "queued"
-    _save(job)
-    _enqueue_job(job, kind="commentary2")
-    return jsonify({"ok": True})
-
-
-# ---------- Captions-only product (build 219) ----------
-# The cheap tier (roadmap item 3): video in -> download ->
-# transcribe -> translate to Burmese through the SAME chain
-# as the dub flow (run_phase1 style "subs": same prompts,
-# same majority-untranslated guard — a guard failure is the
-# loud Burmese error, zero charged) -> the job parks at
-# "waiting_review" with the Burmese segments editable, zero
-# charged -> confirm (POST /api/captions/<id>/render applies
-# the edits exactly like the main flow's job_review) ->
-# phase 2 burns the final segments into the ORIGINAL video
-# through the shared cinematic burn (run_phase2 mode "subs":
-# original audio untouched, NO TTS; build 226 added the
-# review-stage blur boxes, drawn on the real frame and sent
-# with the render request) -> the
-# done screen offers BOTH downloads: the subtitled MP4 (the
-# normal job route) and the Burmese .srt (subs_my.srt,
-# regenerated from the final edited segments at render time
-# so the file and the burn are the same text). The record is
-# a normal job (type "captions"), so retention (the single
-# 24h rule), the jobs listing and the download/stream routes
-# serve it. NO voice picker, NO ElevenLabs anywhere.
-# Pricing: half the dub rate — CAPTIONS_CREDITS_PER_MIN
-# (default 0.5) through _credits_for_minutes, so the quote,
-# the upload pre-check and the charge agree exactly:
-# ceil(started SOURCE minutes x rate), minimum 1 credit.
-# Charge-on-success only: _finish is the single charge
-# point; any failure or cancel charges exactly zero.
-# Build 220: the view's Karaoke tick (job["karaoke"]) makes
-# phase 2 burn with the karaoke subtitle style (per-word
-# highlight) — a free style option, same price either way.
-
-CAPTIONS_STEPS = ["download", "transcribe", "translate",
-                  "finalize"]
-
-
-def _captions_view(job):
-    view = {k: job.get(k) for k in
-            ("id", "type", "url", "status", "current", "error",
-             "quote_minutes", "quote_credits", "charged_minutes",
-             "edited_count", "karaoke", "title_tags",
-             "created_at", "finished_at")}
-    view["timings"] = _timings_of(job)  # build 213
-    view["upload"] = bool(job.get("upload"))  # build 215
-    view["steps"] = job.get("steps") or []
-    if job.get("status") == "queued":
-        waiting = [q for q, _k in _JOB_QUEUE]
-        if job["id"] in waiting:
-            view["queue_pos"] = waiting.index(job["id"]) + 1
-    return view
-
-
-def _captions_worker(job):
-    """Phase 1: download -> transcribe -> translate (the
-    shared guarded chain) -> quote -> park at
-    waiting_review; nothing is charged."""
-    workdir = JOBS_DIR / job["id"]
-    threading.Thread(target=_heartbeat, args=(job,),
-                     daemon=True).start()
-    with job_context(job["id"]):
-        try:
-            job["status"] = "running"
-            _timing_start(job)  # build 213
-            _save(job)
-            run_job.run_phase1(
-                workdir, job["url"],
-                source_path=job.get("source_path"),
-                progress=_progress_fn(job), style="subs",
-                quality=job.get("quality") or "hd",
-                force_source=bool(job.get("upload")))
-            if job.get("upload"):
-                # An uploaded source has no download stage
-                # (build 215, same as the dub worker).
-                job.setdefault("timings", {})["download"] = 0
-            _quote_for_job(job)
-            job["status"] = "waiting_review"
-            job["current"] = None
-            # The human review park is not machine time
-            # (build 213, same as recap).
-            _timing_close(job)
-            _save(job)
-            # Build 244: the park is also announced to the
-            # job's Telegram chat with the review TXT files.
-            _tg_review_notify_async(job)
-        except _ShutdownInterrupt:
-            _shutdown_stop(job)
-        except JobCancelled:
-            _cancelled(job)
-        except Exception as e:
-            if job.get("cancel_requested"):
-                _cancelled(job)
-            else:
-                _fail(job, e)
-
-
-def _captions_worker2(job):
-    """Phase 2: regenerate subs_my.srt from the FINAL edited
-    segments (so the .srt download and the burn carry the
-    same text), burn them into the original video with its
-    audio untouched, then _finish (the only place a captions
-    job is ever charged)."""
-    workdir = JOBS_DIR / job["id"]
-    threading.Thread(target=_heartbeat, args=(job,),
-                     daemon=True).start()
-    with job_context(job["id"]):
-        try:
-            job["status"] = "running"
-            _timing_start(job)  # build 213
-            _save(job)
-            from pipeline import cue_timing
-            from pipeline.common import load_segments
-            segs = load_segments(workdir / "segments_my.json")
-            if not segs:
-                raise RuntimeError(
-                    "စာတန်း မရှိပါ — ပြန်စမ်းပါ "
-                    "(credit လုံးဝ မဖြတ်ပါ)")
-            cue_timing.write_subs_srt(workdir, segs,
-                                      workdir / "subs_my.srt")
-            run_job.run_phase2(
-                workdir, mode="subs", progress=_progress_fn(job),
-                font=job.get("font") or "noto", subs=None,
-                fx=job.get("fx"),
-                quality=job.get("quality") or "hd",
-                karaoke=bool(job.get("karaoke")))
-            _finish(job)
-        except _ShutdownInterrupt:
-            _shutdown_stop(job)
-        except JobCancelled:
-            _cancelled(job)
-        except Exception as e:
-            if job.get("cancel_requested"):
-                _cancelled(job)
-            else:
-                _fail(job, e)
-
-
-@app.post("/api/captions")
-def create_captions():
-    if ACCOUNTS_ENFORCED and not _current_user():
-        return jsonify({"error": "အရင် login ဝင်ပါ"}), 401
-    user = _current_user()
-    # Multipart = uploaded file source, the same
-    # _accept_upload gate as the dub wizard / Recap /
-    # Commentary (build 215).
-    data, upload_file = _request_upload()
-    url = (data.get("url") or "").strip()
-    if upload_file is not None:
-        url = ""
-    elif not url.startswith(("http://", "https://")):
-        return jsonify({"error": "လင့်ခ် မမှန်ပါ"}), 400
-    elif not _public_url_ok(url):
-        return jsonify({"error": "ဒီ လင့်ခ် ကို သုံးလို့ မရပါ"}), 400
-    quality = data.get("quality") if data.get("quality") in \
-        ("hd", "720", "480") else "hd"
-    karaoke = _karaoke_from_data(data)
-    # Karaoke subtitle style (build 220): a free style option,
-    # ticked in the Captions view; JSON carries a bool, the
-    # multipart form a string.
-    _kar = data.get("karaoke")
-    karaoke = _kar is True or (isinstance(_kar, str)
-                               and _kar.strip().lower()
-                               in ("1", "true", "on", "yes"))
-    # Build 226 (audit F-03): creation-time blur boxes are
-    # accepted too, normalized through the same _build_fx
-    # path — but the primary path is the review stage, where
-    # the boxes are drawn on the real downloaded frame and
-    # arrive with the render request (see render_captions).
-    # Before 226 fx was hardcoded None and phase 2 never
-    # received any, so original captions always showed
-    # through the product sold to cover them.
-    fx, fx_err = _fx_from_data(data)
-    if fx_err:
-        return jsonify({"error": fx_err}), 400
-    now = time.time()
-    job = {"id": uuid.uuid4().hex[:12], "type": "captions",
-           "url": url, "mode": "captions",
-           "quality": quality, "font": "noto", "fx": fx,
-           "karaoke": karaoke,
-           "source_path": None,
-           "status": "queued", "current": None, "error": None,
-           "created_at": now, "updated_at": now,
-           "finished_at": None,
-           "steps": [{"key": k, "label": STEP_LABELS[k],
-                      "state": "pending"} for k in CAPTIONS_STEPS]}
-    if user:
-        # Same admission gates as a recap/commentary job, in
-        # the same order — both refuse before the job exists.
-        setup_msg = _setup_gate_message(user)
-        if setup_msg:
-            return jsonify({"error": setup_msg}), 400
-        job["user_id"] = user["id"]
-        accounts.mark_has_job(user["id"])
-        limit_msg = _daily_limit_message(user)
-        if limit_msg:
-            return jsonify({"error": limit_msg}), 400
-    if upload_file is not None:
-        uerr = _accept_upload(job, upload_file, user)
-        if uerr:
-            return jsonify({"error": uerr}), 400
-    JOBS[job["id"]] = job
-    _save(job)
-    _enqueue_job(job, kind="captions1")
-    return jsonify(_captions_view(job))
-
-
-@app.get("/api/captions/<jid>")
-def get_captions(jid):
-    job = _load_job(jid)
-    if not job or job.get("type") != "captions" \
-            or not _owns(_current_user(), job):
-        return jsonify({"error": "job မတွေ့ပါ"}), 404
-    return jsonify(_captions_view(job))
-
-
-@app.post("/api/captions/<jid>/render")
-def render_captions(jid):
-    """Confirm the reviewed subtitles and queue the burn.
-
-    Body: {"edits": [{"idx": 0, "text_my": "..."}, ...]} —
-    applied to segments_my.json exactly like the main flow's
-    job_review (unlisted segments keep their translated
-    text; an edit that empties a line is ignored). Only a
-    job parked at waiting_review can be confirmed — the
-    quote from phase 1 stands, and the charge still lands
-    only on a finished video."""
-    job = _load_job(jid)
-    if not job or job.get("type") != "captions" \
-            or not _owns(_current_user(), job):
-        return jsonify({"error": "job မတွေ့ပါ"}), 404
-    if job["status"] != "waiting_review":
-        return jsonify({"error":
-                        "ဒီ job က စာတန်း အတည်ပြုရန် အဆင့် "
-                        "မဟုတ်ပါ"}), 409
-    data = request.get_json(force=True, silent=True) or {}
-    # Build 226 (audit F-03): blur boxes drawn on the real
-    # frame during the review park arrive WITH this request —
-    # normalized through the same _build_fx path and stored
-    # on the job, so _captions_worker2 burns them in. A
-    # request without fx keeps whatever creation stored
-    # (usually none). A bad fx refuses BEFORE any edit is
-    # applied, so the park survives for a corrected retry.
-    if isinstance(data.get("fx"), dict):
-        fx, fx_err = _fx_from_data(data)
-        if fx_err:
-            return jsonify({"error": fx_err}), 400
-        job["fx"] = fx
-    edits = {}
-    for e in data.get("edits") or []:
-        if not isinstance(e, dict):
-            continue
-        try:
-            if "idx" in e and "text_my" in e:
-                edits[int(e["idx"])] = str(e["text_my"])
-        except (TypeError, ValueError):
-            continue
-    from pipeline import cue_timing
-    from pipeline.common import load_segments, save_segments
-    seg_path = JOBS_DIR / jid / "segments_my.json"
-    segs = load_segments(seg_path)
-    if not segs:
-        return jsonify({"error": "စာတန်း မရှိသေးပါ"}), 409
-    changed = 0
-    for idx, new_text in edits.items():
-        if 0 <= idx < len(segs) and new_text.strip() \
-                and new_text.strip() != \
-                (segs[idx].get("text_my") or "").strip():
-            segs[idx]["text_my"] = new_text.strip()
-            segs[idx]["edited"] = True
-            changed += 1
-    save_segments(segs, seg_path)
-    cue_timing.write_subs_srt(JOBS_DIR / jid, segs,
-                              JOBS_DIR / jid / "subs_my.srt")
-    # A render supersedes any pending auto-cleanup (a parked
-    # job has none today; the mirror of job_review stays
-    # exact) — the shared tail in _resume_review_job.
-    _resume_review_job(job, changed, "captions2")
-    return jsonify({"ok": True, "edited_count": changed})
-
-
-@app.get("/api/captions/<jid>/srt")
-def download_captions_srt(jid):
-    """The Burmese .srt download: subs_my.srt — regenerated
-    from the final edited segments when the render started,
-    so it carries exactly the text that was burned, with
-    the same timings (word-corrected since build 271 when
-    the job has word timestamps)."""
-    job = _load_job(jid)
-    if not job or job.get("type") != "captions" \
-            or not _owns(_current_user(), job):
-        return jsonify({"error": "job မတွေ့ပါ"}), 404
-    srt = JOBS_DIR / jid / "subs_my.srt"
-    if not srt.exists():
-        return jsonify({"error": "စာတန်း ဖိုင် မရှိသေးပါ"}), 404
-    return send_file(srt, as_attachment=True,
-                     download_name=f"myanmar-{jid}.srt",
-                     conditional=True)
-
-
-@app.get("/api/captions/<jid>/frame")
-def captions_frame(jid):
-    """Build 226: one frame of the parked job's OWN source,
-    for the review-stage blur editor — the boxes are drawn on
-    the real downloaded frame, exactly like the wizard's
-    preview frames. Owner-scoped like every captions route;
-    the grab is preview_frame's ffmpeg verbatim, and the
-    source duration rides in a header for the editor's
-    scrubber."""
-    job = _load_job(jid)
-    if not job or job.get("type") != "captions" \
-            or not _owns(_current_user(), job):
-        return jsonify({"error": "job မတွေ့ပါ"}), 404
-    src = JOBS_DIR / jid / "source.mp4"
-    if not src.exists():
-        return jsonify({"error": "video မတွေ့ပါ"}), 404
-    try:
-        t = float(request.args.get("t", "2"))
-    except ValueError:
-        t = 2.0
-    dur = probe_duration(src)
-    t = min(max(t, 0.0), max(dur - 0.15, 0.0))
-    frame = JOBS_DIR / jid / f"capframe_{t:.1f}.jpg"
-    if not frame.exists():
-        sh(["ffmpeg", "-y", "-v", "error", "-ss", f"{t:.2f}",
-            "-i", str(src), "-frames:v", "1", "-q:v", "3",
-            str(frame)])
-    resp = send_file(frame, mimetype="image/jpeg")
-    resp.headers["X-Video-Duration"] = f"{dur:.2f}"
-    return resp
-
-
 # ---------- Admin-only paste-back mode (build 294) ----------
 # Owner order 2026-12-03: a version WITHOUT translation — the
 # admin translates himself in an AI chat and pastes the
@@ -10931,12 +5701,11 @@ def captions_frame(jid):
 # route lives under /api/admin/pasteback, so the session
 # guard (_accounts_guard) 403s a non-admin with "admin ပဲ
 # ရပါတယ်" before any handler runs. NO translation API call
-# happens anywhere in this mode (no OpenAI/Gemini, no
-# TRANSLATE_MODEL, no translation cost), and admin jobs are
-# never charged (_quote_for_job / _charge_for_job both return
-# early for role == "admin"), so this mode is zero-charge.
+# happens anywhere in this mode (no translation API call
+# at all, no translation cost), and there is no
+# charge path any more, so this mode is zero-charge.
 # Flow: upload file OR paste link -> transcribe through the
-# server's EXISTING Groq stage (run_recap_phase1: download +
+# server's EXISTING Groq stage (run_phase1: download +
 # transcribe, no translate; the build-293 transcript guard
 # still fails garbage loudly) -> the numbered prompt is
 # written and the job parks at "waiting_translation" -> the
@@ -10966,7 +5735,7 @@ def _pasteback_worker(job):
             _timing_start(job)  # build 213
             _save(job)
             progress = _progress_fn(job)
-            run_job.run_recap_phase1(
+            run_job.run_phase1(
                 workdir, job["url"], progress=progress,
                 quality=job.get("quality") or "hd",
                 source_path=job.get("source_path"))
@@ -11019,7 +5788,7 @@ def _pasteback_view(job):
 
 def _pasteback_job_or_404(jid):
     job = _load_job(jid)
-    if not job or job.get("type") != "pasteback" \
+    if not job or job.get("type") not in ("pasteback", None) \
             or not _owns(_current_user(), job):
         return None
     return job
@@ -11058,17 +5827,13 @@ def create_pasteback():
            "steps": [{"key": k, "label": STEP_LABELS[k],
                       "state": "pending"} for k in PASTEBACK_STEPS]}
     if me:
-        # Same admission gates as the other products, in the
-        # same order — both exempt admins (see the gates),
-        # so they pass here by construction.
+        # Same admission gate as the other products — the
+        # one-time setup gate, exempt for admins.
         setup_msg = _setup_gate_message(me)
         if setup_msg:
             return jsonify({"error": setup_msg}), 400
         job["user_id"] = me["id"]
         accounts.mark_has_job(me["id"])
-        limit_msg = _daily_limit_message(me)
-        if limit_msg:
-            return jsonify({"error": limit_msg}), 400
     if upload_file is not None:
         uerr = _accept_upload(job, upload_file, me)
         if uerr:
@@ -11166,6 +5931,10 @@ def pasteback_paste(jid):
     job["current"] = None
     job["pasteback_source"] = source
     _save(job)
+    # Build 297: the Telegram review return's trigger — the
+    # admin gets the src/my TXT files and can send an edited
+    # TXT back from the chat.
+    _tg_review_notify_async(job)
     missing = [i + 1 for i, t in enumerate(texts)
                if not (t or "").strip()]
     return jsonify({"ok": True, "source": source,
@@ -11191,8 +5960,7 @@ def pasteback_paste(jid):
 # the session guard (_accounts_guard) 403s a non-admin with
 # "admin ပဲ ရပါတယ်" before any handler runs. NO transcription
 # call and NO translation API call happen anywhere in this
-# mode, and admin jobs are never charged (_quote_for_job /
-# _charge_for_job both return early for role == "admin"), so
+# mode, and there is no charge path any more, so
 # this mode is zero-charge. The video is an upload only (the
 # owner already has the file); _accept_upload enforces the
 # 2 GB ceiling and the MAX_VIDEO_MINUTES customer cap — which
@@ -11276,17 +6044,13 @@ def create_srtdub():
            "steps": [{"key": k, "label": STEP_LABELS[k],
                       "state": "pending"} for k in SRTDUB_STEPS]}
     if me:
-        # Same admission gates as the other products, in the
-        # same order — both exempt admins (see the gates),
-        # so they pass here by construction.
+        # Same admission gate as the other products — the
+        # one-time setup gate, exempt for admins.
         setup_msg = _setup_gate_message(me)
         if setup_msg:
             return jsonify({"error": setup_msg}), 400
         job["user_id"] = me["id"]
         accounts.mark_has_job(me["id"])
-        limit_msg = _daily_limit_message(me)
-        if limit_msg:
-            return jsonify({"error": limit_msg}), 400
     uerr = _accept_upload(job, upload_file, me)
     if uerr:
         return jsonify({"error": uerr}), 400
@@ -11322,1052 +6086,6 @@ def get_srtdub(jid):
     if not job:
         return jsonify({"error": "job မတွေ့ပါ"}), 404
     return jsonify(_srtdub_view(job))
-
-
-# ---------- Download-only product (build 234) ----------
-# Owner order 2026-11-20: a standalone service for customers
-# who only want the FILE — link in, raw video out (watch in
-# place, download, Telegram send through the ordinary job
-# routes). NO transcription, NO translation, NO TTS, NO
-# review park. It exists because Preview refuses videos over
-# 60 minutes; this service has NO duration cap (the 2 GiB
-# ceiling inside download() still applies). The record is a
-# normal job (type "download"), so the queue, the jobs
-# listing, the stream/download/Telegram routes, the ownership
-# checks and the single 24h retention rule all serve it
-# unchanged — the worker promotes the downloaded source.mp4
-# to output.mp4, the name every one of those routes serves.
-# Pricing (owner-set): DOWNLOAD_CREDITS_PER_MIN per STARTED
-# minute (default 10 = 50 kyat/min), through
-# _credits_for_minutes so the quote and the charge agree
-# exactly. The duration is knowable only AFTER the download,
-# so the admission quote runs inside the worker, right after
-# download() returns: a non-exempt customer who cannot cover
-# it fails there with the polite insufficient-credit message
-# and is charged zero. Charge-on-success only: _finish is
-# the single charge point, and the ledger records the charge
-# under the distinct kind "download" (see _charge_for_job).
-
-DOWNLOAD_STEPS = ["download", "save"]
-
-
-def _download_view(job):
-    view = {k: job.get(k) for k in
-            ("id", "type", "url", "status", "current", "error",
-             "quality", "duration_s", "output_size",
-             "quote_minutes", "quote_credits", "charged_minutes",
-             "created_at", "finished_at")}
-    view["timings"] = _timings_of(job)  # build 213
-    view["steps"] = job.get("steps") or []
-    if job.get("status") == "queued":
-        waiting = [q for q, _k in _JOB_QUEUE]
-        if job["id"] in waiting:
-            view["queue_pos"] = waiting.index(job["id"]) + 1
-    return view
-
-
-def _download_duration_s(workdir):
-    """The downloaded video's duration in seconds: the
-    resolver's own figure first (source_info.json, written by
-    download()), ffprobe on the file when the resolver gave
-    none. 0.0 when neither knows — the caller then bills the
-    1-minute floor, exactly like _job_minutes' fallback."""
-    try:
-        info = json.loads(
-            (Path(workdir) / "source_info.json").read_text(
-                encoding="utf-8"))
-        secs = float(info.get("duration") or 0)
-        if secs > 0:
-            return secs
-    except Exception:
-        pass
-    try:
-        return float(probe_duration(Path(workdir) / "source.mp4"))
-    except Exception:
-        return 0.0
-
-
-def _download_minutes(seconds):
-    """Started minutes for a measured duration (the house
-    convention, same as _job_minutes): ceil(seconds / 60),
-    minimum 1 — an unknown duration bills the floor."""
-    if not seconds or seconds <= 0:
-        return 1
-    return max(1, math.ceil(seconds / 60.0))
-
-
-def _download_worker(job):
-    """The uninterrupted download-only run: download ->
-    measure -> quote -> promote source.mp4 to output.mp4 ->
-    _finish (the only place a download job is ever charged).
-    The quote sits between the download and the promotion, so
-    an insufficient balance fails the job BEFORE the file is
-    made servable — and the failure is _fail's ordinary one
-    (polite message, zero charged, 24h cleanup), never a
-    charge. The "save" step is marked running before the
-    quote so _fail does not remap the credit message through
-    the download-error categories (its current == "download"
-    branch is for download failures proper)."""
-    workdir = JOBS_DIR / job["id"]
-    threading.Thread(target=_heartbeat, args=(job,),
-                     daemon=True).start()
-    with job_context(job["id"]):
-        try:
-            job["status"] = "running"
-            _timing_start(job)  # build 213
-            _save(job)
-            progress = _progress_fn(job)
-            src = run_job.run_download(
-                workdir, job["url"], progress=progress,
-                quality=job.get("quality") or "hd")
-            progress("save", "running")
-            seconds = _download_duration_s(workdir)
-            job["duration_s"] = round(seconds, 1) if seconds else None
-            _quote_for_job(job, _download_minutes(seconds))
-            src.replace(workdir / "output.mp4")
-            progress("save", "done")
-            _finish(job)
-        except _ShutdownInterrupt:
-            _shutdown_stop(job)
-        except JobCancelled:
-            _cancelled(job)
-        except Exception as e:
-            if job.get("cancel_requested"):
-                _cancelled(job)
-            else:
-                _fail(job, e)
-
-
-@app.post("/api/downloads")
-def create_download():
-    if ACCOUNTS_ENFORCED and not _current_user():
-        return jsonify({"error": "အရင် login ဝင်ပါ"}), 401
-    user = _current_user()
-    data = request.get_json(force=True, silent=True) or {}
-    url = (data.get("url") or "").strip()
-    if not url.startswith(("http://", "https://")):
-        return jsonify({"error": "လင့်ခ် မမှန်ပါ"}), 400
-    if not _public_url_ok(url):
-        return jsonify({"error": "ဒီ လင့်ခ် ကို သုံးလို့ မရပါ"}), 400
-    quality = data.get("quality") if data.get("quality") in \
-        ("hd", "720", "480") else "hd"
-    now = time.time()
-    job = {"id": uuid.uuid4().hex[:12], "type": "download",
-           "url": url, "mode": "download",
-           "quality": quality,
-           "source_path": None,
-           "status": "queued", "current": None, "error": None,
-           "created_at": now, "updated_at": now,
-           "finished_at": None,
-           "steps": [{"key": k, "label": STEP_LABELS[k],
-                      "state": "pending"} for k in DOWNLOAD_STEPS]}
-    if user:
-        # Same admission gates as a captions job, in the same
-        # order — both refuse before the job exists. (No
-        # balance pre-check is possible here: the price needs
-        # the downloaded duration, so the quote runs inside
-        # the worker and fails the job there, zero charged.)
-        setup_msg = _setup_gate_message(user)
-        if setup_msg:
-            return jsonify({"error": setup_msg}), 400
-        job["user_id"] = user["id"]
-        accounts.mark_has_job(user["id"])
-        limit_msg = _daily_limit_message(user)
-        if limit_msg:
-            return jsonify({"error": limit_msg}), 400
-    JOBS[job["id"]] = job
-    _save(job)
-    _enqueue_job(job, kind="download1")
-    return jsonify(_download_view(job))
-
-
-@app.get("/api/downloads/<jid>")
-def get_download(jid):
-    job = _load_job(jid)
-    if not job or job.get("type") != "download" \
-            or not _owns(_current_user(), job):
-        return jsonify({"error": "job မတွေ့ပါ"}), 404
-    return jsonify(_download_view(job))
-
-
-# ---------- Title + hashtag helper (build 222, roadmap 6) -----
-# On the DONE screen of a finished video job, one tap asks the
-# SAME free-first engine chain that writes the Recap/Story/
-# Commentary scripts (story._chain_generate — no new provider)
-# for a ready-to-post TikTok/YouTube title + hashtags, written
-# from the job's OWN text (its Burmese segments / script, plus
-# the topic for a Story job). The result is cached on the job
-# record (job["title_tags"]), so re-opening the done screen or
-# re-tapping NEVER calls an engine again; only the explicit
-# regenerate ({"force": true}) re-calls. FREE — no credit is
-# charged, ever; a total engine failure is a polite Burmese
-# error in the panel and the job itself is never touched.
-
-TITLE_TAGS_PROMPT = """You write the posting text for a finished Burmese video. From the video text below, write:
-
-1. ONE catchy title in Burmese for TikTok / YouTube — short, emotional, makes people want to tap. Personal, place and brand names stay in English letters (never Burmese script). One or two emoji are OK.
-2. Then 6 to 8 hashtags on their own line — each starts with #, no spaces inside a hashtag, a sensible mix of Burmese and English (for example #Myanmar #မြန်မာ).
-
-Answer with ONLY the title on the first line and the hashtags on the second line — no labels, no explanation, nothing else.
-
-Video text:
-__TEXT__
-"""
-
-TITLE_TAGS_FAIL = ("Title ထုတ်တာ မရပါ — AI service တွေ ခဏ "
-                   "အလုပ်မလုပ်ပါ။ ခဏနေမှ ပြန်စမ်းပါ "
-                   "(credit လုံးဝ မဖြတ်ပါ)")
-
-
-def _title_tags_source(job):
-    """The job's own words, excerpted (~1,600 chars): the
-    Story topic first for a story job, then the script text
-    (story / recap / commentary), then the Burmese segments
-    every video product leaves in segments_my.json."""
-    parts = []
-    if job.get("story_topic"):
-        parts.append(str(job["story_topic"]))
-    for key in ("story_text", "recap_text", "commentary_text"):
-        if job.get(key):
-            parts.append(str(job[key]))
-            break
-    seg_path = JOBS_DIR / job["id"] / "segments_my.json"
-    if seg_path.exists():
-        try:
-            from pipeline.common import load_segments
-            segs = load_segments(seg_path)
-            txt = " ".join((s.get("text_my") or s.get("text")
-                            or "") for s in segs).strip()
-            if txt:
-                parts.append(txt)
-        except Exception:
-            pass
-    return "\n".join(p for p in parts if p)[:1600]
-
-
-def _parse_title_tags(text):
-    """(extract for story._chain_generate) — defensively pull
-    {"title", "hashtags"} out of a gateway reply: the title is
-    the first non-empty line (a leading Title:/ခေါင်းစဉ် label,
-    markdown bold and surrounding quotes stripped); hashtags
-    are every #token anywhere in the reply, de-duplicated in
-    order. Usable = a title plus at least 3 hashtags; anything
-    less returns None so the chain fails over to the next
-    gateway, exactly like the script writers' usability gate."""
-    t = (text or "").strip()
-    if not t:
-        return None
-    tags = []
-    for tok in re.findall(r"#(\S+)", t):
-        tok = tok.strip(".,!?'\"#)…")
-        if tok and ("#" + tok) not in tags:
-            tags.append("#" + tok)
-    title = ""
-    for line in t.splitlines():
-        line = line.strip().strip("*").strip()
-        line = re.sub(r"^(title|ခေါင်းစဉ်)\s*[:：]\s*", "",
-                      line, flags=re.I).strip().strip('"').strip()
-        if line and not line.startswith("#"):
-            title = line
-            break
-    if not title or len(tags) < 3:
-        return None
-    return {"title": title[:200], "hashtags": tags[:10]}
-
-
-@app.post("/api/jobs/<jid>/title-tags")
-def job_title_tags(jid):
-    """Free AI title + hashtags for a DONE job (owner only,
-    same 404 shape as every other job route). Cached on the
-    job record; {"force": true} regenerates explicitly."""
-    job = _load_job(jid)
-    if not job or not _owns(_current_user(), job):
-        return jsonify({"error": "job မတွေ့ပါ"}), 404
-    if job.get("status") != "done":
-        return jsonify({"error": "ဗီဒီယို မပြီးသေးပါ — "
-                        "ပြီးမှ Title ထုတ်နိုင်ပါမယ်"}), 409
-    data = request.get_json(silent=True) or {}
-    cached = job.get("title_tags")
-    if cached and not data.get("force"):
-        return jsonify({"title": cached.get("title") or "",
-                        "hashtags": cached.get("hashtags") or [],
-                        "cached": True})
-    src = _title_tags_source(job)
-    if not src:
-        return jsonify({"error": "ဒီ job အတွက် စာသား မရှိလို့ "
-                        "Title ထုတ်လို့ မရပါ"}), 409
-    prompt = TITLE_TAGS_PROMPT.replace("__TEXT__", src)
-    try:
-        payload, provider = story_mod._chain_generate(
-            prompt, _parse_title_tags)
-    except Exception:
-        return jsonify({"error": TITLE_TAGS_FAIL}), 502
-    job["title_tags"] = {"title": payload["title"],
-                         "hashtags": payload["hashtags"],
-                         "provider": provider}
-    _save(job)
-    return jsonify({"title": payload["title"],
-                    "hashtags": payload["hashtags"],
-                    "cached": False})
-
-
-# ---------- Cover maker (build 223, roadmap 7) ----------------
-# On the DONE screen of a finished video job, one tap makes a
-# clean TikTok cover plus a template overlay. The step ASKS
-# the creator for the title text and the part number (owner's
-# design, 2026-11-17); the series name is remembered per
-# account (accounts.cover_series) so the next part of a series
-# only needs the number bumped. FREE — no credit moves anywhere
-# in this flow, and the job's own files are never touched:
-# frames, uploads and the finished cover live in the job's
-# cover/ subdir and are swept away with the job by the 24 h
-# cleanup.
-#
-# Build 268: the cover's base picture has THREE sources —
-#   "frame"         a sharp REAL frame from the customer's own
-#                   finished video (build 223, unchanged);
-#   "upload"        the customer's own uploaded image (e.g.
-#                   AI-generated elsewhere), used as-is;
-#   "upload_styled" the uploaded image with the same title /
-#                   series / PART template applied on top.
-# An upload is normalised ONCE at upload time (type-checked,
-# centre-cropped to the job video's aspect, width capped at
-# 1080 like every cover) and stored as cover/upload.jpg, so
-# both upload sources and the series memory work exactly like
-# the frame path from there on.
-
-COVER_FRAME_FRACS = (0.08, 0.28, 0.48, 0.68, 0.88)
-_COVER_NAME_RE = re.compile(
-    r"^(frame|thumb)_\d+\.jpg$|^cover\.jpg$"
-    r"|^upload(_thumb)?\.jpg$")
-COVER_UPLOAD_MAX_BYTES = 10 * 1024 * 1024
-COVER_UPLOAD_MAX_PIXELS = 40_000_000
-_COVER_UPLOAD_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
-_COVER_UPLOAD_FORMATS = {"PNG", "JPEG", "WEBP"}
-COVER_SOURCES = ("frame", "upload", "upload_styled")
-
-
-def _cover_dir(job):
-    return JOBS_DIR / job["id"] / "cover"
-
-
-def _cover_frames(job):
-    """Extract ~5 candidate frames from the job's output.mp4 at
-    spread timestamps (re-extraction replaces the old set).
-    Returns [{"i", "t", "thumb", "frame"}] or None when the job
-    has no readable output video."""
-    out = JOBS_DIR / job["id"] / "output.mp4"
-    if not out.exists():
-        return None
-    dur = probe_duration(out)
-    if not dur or dur <= 0:
-        return None
-    cdir = _cover_dir(job)
-    cdir.mkdir(parents=True, exist_ok=True)
-    frames = []
-    for i, frac in enumerate(COVER_FRAME_FRACS):
-        t = min(max(dur * frac, 0.0), max(dur - 0.15, 0.0))
-        frame = cdir / f"frame_{i}.jpg"
-        thumb = cdir / f"thumb_{i}.jpg"
-        try:
-            sh(["ffmpeg", "-y", "-v", "error", "-ss", f"{t:.2f}",
-                "-i", str(out), "-frames:v", "1", "-q:v", "2",
-                str(frame)])
-            sh(["ffmpeg", "-y", "-v", "error", "-i", str(frame),
-                "-vf", "scale=270:-2", "-q:v", "4", str(thumb)])
-        except Exception:
-            continue
-        if frame.exists() and thumb.exists():
-            frames.append({
-                "i": i, "t": round(t, 1),
-                "thumb": f"/api/jobs/{job['id']}/cover/"
-                         f"thumb_{i}.jpg",
-                "frame": f"/api/jobs/{job['id']}/cover/"
-                         f"frame_{i}.jpg"})
-    return frames or None
-
-
-def _cover_target_size(job):
-    """The cover's output size for this job: the finished
-    video's own dimensions with the width capped at 1080 (the
-    same cap _compose_cover applies to frames), or None when
-    the video's dimensions cannot be probed."""
-    out = JOBS_DIR / job["id"] / "output.mp4"
-    if not out.exists():
-        return None
-    from pipeline.common import probe_streams
-    try:
-        for s in probe_streams(out):
-            if s.get("codec_type") == "video":
-                vw, vh = int(s["width"]), int(s["height"])
-                if vw <= 0 or vh <= 0:
-                    return None
-                if vw > 1080:
-                    return (1080, max(2, round(vh * 1080 / vw)))
-                return (vw, vh)
-    except Exception:
-        return None
-    return None
-
-
-def _cover_store_upload(job, f):
-    """Validate + normalise one uploaded cover image into the
-    job's cover/ dir as upload.jpg (+ upload_thumb.jpg).
-    Returns (info, None) on success — info carries the stored
-    size and the file URLs — or (None, burmese_error). The
-    image is centre-cropped to the job video's aspect (the
-    cover's output aspect) and never upscaled; a video whose
-    dimensions cannot be probed falls back to the image's own
-    aspect with the 1080 width cap. Nothing is left on disk
-    when validation fails."""
-    from PIL import Image
-    ext = Path(f.filename or "").suffix.lower()
-    if ext not in _COVER_UPLOAD_EXTS:
-        return None, ("ပုံ အမျိုးအစား မရပါ — PNG, JPG, WEBP "
-                      "ပဲ ရပါတယ်")
-    cdir = _cover_dir(job)
-    cdir.mkdir(parents=True, exist_ok=True)
-    tmp = cdir / "upload_src.tmp"
-    try:
-        size = 0
-        with open(tmp, "wb") as out:
-            while True:
-                chunk = f.stream.read(1 << 20)
-                if not chunk:
-                    break
-                size += len(chunk)
-                if size > COVER_UPLOAD_MAX_BYTES:
-                    return None, ("ပုံ ကြီးလွန်းပါတယ် — "
-                                  "အများဆုံး 10 MB ပဲ ရပါတယ်")
-                out.write(chunk)
-        try:
-            img = Image.open(tmp)
-            img.load()
-        except Exception:
-            return None, ("ပုံ ဖတ်လို့ မရပါ — တခြား ပုံ "
-                          "ပြန်ရွေးပါ")
-        if img.format not in _COVER_UPLOAD_FORMATS:
-            return None, ("ပုံ အမျိုးအစား မရပါ — PNG, JPG, "
-                          "WEBP ပဲ ရပါတယ်")
-        if img.width * img.height > COVER_UPLOAD_MAX_PIXELS:
-            return None, ("ပုံ အရွယ် ကြီးလွန်းပါတယ် — တခြား "
-                          "ပုံ ပြန်ရွေးပါ")
-        img = img.convert("RGB")
-        target = _cover_target_size(job)
-        if target:
-            tw, th = target
-            ta = tw / th
-            if img.width / img.height > ta:
-                cw, ch = round(img.height * ta), img.height
-            else:
-                cw, ch = img.width, round(img.width / ta)
-            x0, y0 = (img.width - cw) // 2, (img.height - ch) // 2
-            img = img.crop((x0, y0, x0 + cw, y0 + ch))
-            if img.width > tw:
-                img = img.resize((tw, th), Image.LANCZOS)
-        elif img.width > 1080:
-            img = img.resize(
-                (1080, round(img.height * 1080 / img.width)),
-                Image.LANCZOS)
-        img.save(cdir / "upload.jpg", "JPEG", quality=88)
-        thumb = img.copy()
-        thumb.thumbnail((270, 270 * 4))
-        thumb.save(cdir / "upload_thumb.jpg", "JPEG", quality=80)
-        return {"url": f"/api/jobs/{job['id']}/cover/upload.jpg",
-                "thumb": f"/api/jobs/{job['id']}/cover/"
-                         f"upload_thumb.jpg",
-                "width": img.width, "height": img.height}, None
-    finally:
-        try:
-            tmp.unlink(missing_ok=True)
-        except Exception:
-            pass
-
-
-def _cover_font(size, bold=True):
-    from PIL import ImageFont
-    from pipeline.common import FONTS_DIR, ensure_fonts
-    ensure_fonts()
-    name = ("NotoSansMyanmar-Bold.ttf" if bold
-            else "NotoSansMyanmar-Regular.ttf")
-    return ImageFont.truetype(str(FONTS_DIR / name),
-                              max(10, int(size)))
-
-
-def _cover_wrap(draw, text, font, max_w):
-    """Word-wrap `text` into lines of at most max_w px, measured
-    with the real font; a single word wider than the line is
-    split by characters so nothing ever spills off the cover."""
-    def fits(s):
-        return draw.textlength(s, font=font) <= max_w
-    lines, cur = [], ""
-    for word in (text or "").split():
-        trial = (cur + " " + word).strip()
-        if fits(trial):
-            cur = trial
-            continue
-        if cur:
-            lines.append(cur)
-            cur = ""
-        while not fits(word) and len(word) > 1:
-            cut = len(word)
-            while cut > 1 and not fits(word[:cut]):
-                cut -= 1
-            lines.append(word[:cut])
-            word = word[cut:]
-        cur = word
-    if cur:
-        lines.append(cur)
-    return lines
-
-
-def _compose_cover(frame_path, title, series, part, out_path):
-    """The template over the REAL frame (PIL, bundled Myanmar
-    fonts): native aspect (width capped at 1080), a dark
-    gradient band across the bottom third carrying the title
-    (largest size that fits ≤3 lines), a red "PART <n>" badge
-    at the top-right when a part is given, and the series name
-    small at the top-left when given."""
-    from PIL import Image, ImageDraw
-    img = Image.open(frame_path).convert("RGB")
-    if img.width > 1080:
-        img = img.resize(
-            (1080, round(img.height * 1080 / img.width)),
-            Image.LANCZOS)
-    w, h = img.size
-    margin = max(14, round(w * 0.05))
-    # Dark gradient band across the bottom ~38%: transparent at
-    # its top edge, near-opaque black at the bottom.
-    band_h = round(h * 0.38)
-    band_top = h - band_h
-    grad = Image.new("L", (1, band_h))
-    for yy in range(band_h):
-        grad.putpixel((0, yy),
-                      int(228 * (yy / max(band_h - 1, 1)) ** 1.3))
-    img.paste(Image.new("RGB", (w, band_h), (0, 0, 0)),
-              (0, band_top), grad.resize((w, band_h)))
-    draw = ImageDraw.Draw(img, "RGBA")
-    # Title — shrink from ~8% of the width until the wrap fits
-    # ≤3 lines inside the band.
-    avail_w = w - 2 * margin
-    size = max(16, round(w * 0.082))
-    lines, font = [], _cover_font(size)
-    while True:
-        font = _cover_font(size)
-        lines = _cover_wrap(draw, title, font, avail_w)
-        if len(lines) <= 3 \
-                and len(lines) * size * 1.45 <= band_h - margin:
-            break
-        if size <= 12:
-            lines = lines[:3]
-            break
-        size = max(12, round(size * 0.88))
-    line_h = size * 1.45
-    y = band_top + (band_h - len(lines) * line_h) / 2
-    for ln in lines:
-        x = (w - draw.textlength(ln, font=font)) / 2
-        draw.text((x + 2, y + 2), ln, font=font,
-                  fill=(0, 0, 0, 210))
-        draw.text((x, y), ln, font=font,
-                  fill=(255, 255, 255, 255))
-        y += line_h
-    # Series name — small chip at the top-left.
-    if series:
-        sfont = _cover_font(max(13, round(w * 0.034)))
-        sw = draw.textlength(series, font=sfont)
-        pad = round(w * 0.018) + 4
-        draw.rounded_rectangle(
-            [margin, margin, margin + sw + 2 * pad,
-             margin + sfont.size * 1.9],
-            radius=8, fill=(0, 0, 0, 150))
-        draw.text((margin + pad, margin + sfont.size * 0.32),
-                  series, font=sfont, fill=(255, 255, 255, 255))
-    # Part badge — red rounded chip at the top-right.
-    if part:
-        label = f"PART {part}"
-        bfont = _cover_font(max(14, round(w * 0.042)))
-        bw = draw.textlength(label, font=bfont)
-        pad = round(w * 0.022) + 4
-        x1 = w - margin
-        draw.rounded_rectangle(
-            [x1 - bw - 2 * pad, margin, x1,
-             margin + bfont.size * 1.9],
-            radius=9, fill=(228, 18, 38, 255))
-        draw.text((x1 - pad - bw, margin + bfont.size * 0.32),
-                  label, font=bfont, fill=(255, 255, 255, 255))
-    img.save(out_path, "JPEG", quality=88)
-    return out_path
-
-
-@app.post("/api/jobs/<jid>/cover/frames")
-def job_cover_frames(jid):
-    """Extract the candidate cover frames for a DONE job
-    (owner only, same 404 shape as every other job route)."""
-    job = _load_job(jid)
-    if not job or not _owns(_current_user(), job):
-        return jsonify({"error": "job မတွေ့ပါ"}), 404
-    if job.get("status") != "done":
-        return jsonify({"error": "ဗီဒီယို မပြီးသေးပါ — "
-                        "ပြီးမှ Cover လုပ်နိုင်ပါမယ်"}), 409
-    frames = _cover_frames(job)
-    if not frames:
-        return jsonify({"error": "ဒီ ဗီဒီယိုကနေ ပုံ ထုတ်လို့ "
-                        "မရပါ"}), 400
-    return jsonify({"frames": frames})
-
-
-@app.get("/api/cover/series")
-def cover_series():
-    """The signed-in account's remembered cover series (name +
-    highest part made), most recent first — the cover form
-    offers them as chips and suggests last part + 1."""
-    user = _current_user()
-    if not user:
-        return jsonify({"error": "အရင် login ဝင်ပါ"}), 401
-    return jsonify(
-        {"series": accounts.cover_series_list(user["id"])})
-
-
-@app.post("/api/jobs/<jid>/cover/upload")
-def job_cover_upload(jid):
-    """Store the signed-in owner's own image as the cover base
-    for a DONE job (build 268): PNG/JPG/WEBP, at most 10 MB,
-    normalised into the job's cover/ dir (centre-cropped to
-    the video's aspect). Same owner-only 404 shape as every
-    other job route. FREE."""
-    job = _load_job(jid)
-    if not job or not _owns(_current_user(), job):
-        return jsonify({"error": "job မတွေ့ပါ"}), 404
-    if job.get("status") != "done":
-        return jsonify({"error": "ဗီဒီယို မပြီးသေးပါ — "
-                        "ပြီးမှ Cover လုပ်နိုင်ပါမယ်"}), 409
-    f = request.files.get("image")
-    if f is None or not f.filename:
-        return jsonify({"error": "တင်မယ့် ပုံ အရင် ရွေးပါ"}), 400
-    info, err = _cover_store_upload(job, f)
-    if err:
-        return jsonify({"error": err}), 400
-    return jsonify(info)
-
-
-@app.post("/api/jobs/<jid>/cover")
-def job_cover_make(jid):
-    """Compose the cover for a DONE job from the chosen source
-    + the creator's title / series / part. FREE. Sources
-    (build 268): "frame" — a chosen extracted frame (build
-    223); "upload" — the owner's uploaded image as-is;
-    "upload_styled" — the uploaded image with the same
-    template on top. When a series is named, the account's
-    series record is upserted with this part (last part only
-    ever moves up) — for every source."""
-    job = _load_job(jid)
-    user = _current_user()
-    if not job or not _owns(user, job):
-        return jsonify({"error": "job မတွေ့ပါ"}), 404
-    if job.get("status") != "done":
-        return jsonify({"error": "ဗီဒီယို မပြီးသေးပါ — "
-                        "ပြီးမှ Cover လုပ်နိုင်ပါမယ်"}), 409
-    data = request.get_json(silent=True) or {}
-    source = (data.get("source") or "frame").strip()
-    if source not in COVER_SOURCES:
-        return jsonify({"error": "Cover ပုံ အမျိုးအစား "
-                        "မမှန်ပါ"}), 400
-    title = (data.get("title") or "").strip()
-    if source != "upload" and not title:
-        return jsonify({"error": "Cover အတွက် ခေါင်းစဉ် စာသား "
-                        "အရင် ထည့်ပါ"}), 400
-    cdir = _cover_dir(job)
-    idx = None
-    if source == "frame":
-        try:
-            idx = int(data.get("frame"))
-        except (TypeError, ValueError):
-            return jsonify({"error": "ပုံ အရင် ရွေးပါ"}), 400
-        base = cdir / f"frame_{idx}.jpg"
-        if not base.exists():
-            _cover_frames(job)  # not extracted yet — do it now
-        if not base.exists():
-            return jsonify({"error": "ရွေးထားတဲ့ ပုံ မတွေ့ပါ — "
-                            "ပုံ ပြန်ရွေးပါ"}), 400
-    else:
-        base = cdir / "upload.jpg"
-        if not base.exists():
-            return jsonify({"error": "ပုံ မတင်ရသေးပါ — အရင် "
-                            "ပုံ တင်ပါ"}), 400
-    series = (data.get("series") or "").strip()
-    part = data.get("part")
-    try:
-        part = int(part) if part not in (None, "") else None
-    except (TypeError, ValueError):
-        part = None
-    if part is not None and part <= 0:
-        part = None
-    try:
-        if source == "upload":
-            shutil.copyfile(base, cdir / "cover.jpg")
-        else:
-            _compose_cover(base, title, series, part,
-                           cdir / "cover.jpg")
-    except Exception:
-        return jsonify({"error": "Cover ထုတ်တာ မရပါ — "
-                        "ခဏနေမှ ပြန်စမ်းပါ"}), 502
-    saved = None
-    if series and user:
-        saved = accounts.cover_series_upsert(
-            user["id"], series, part)
-    job["cover"] = {"title": title, "series": series or None,
-                    "part": part, "frame": idx, "source": source}
-    _save(job)
-    return jsonify({"url": f"/api/jobs/{jid}/cover/cover.jpg",
-                    "series": saved})
-
-
-@app.get("/api/jobs/<jid>/cover/<name>")
-def job_cover_file(jid, name):
-    """Serve one file from the job's cover/ dir (candidate
-    frames, thumbnails, the finished cover) — owner only, and
-    the name is whitelisted so nothing else can be reached."""
-    job = _load_job(jid)
-    if not job or not _owns(_current_user(), job):
-        return jsonify({"error": "job မတွေ့ပါ"}), 404
-    if not _COVER_NAME_RE.match(name or ""):
-        return jsonify({"error": "ဖိုင် မတွေ့ပါ"}), 404
-    p = _cover_dir(job) / name
-    if not p.exists():
-        return jsonify({"error": "ဖိုင် မတွေ့ပါ"}), 404
-    return send_file(p, mimetype="image/jpeg")
-
-
-# ---------- Reseller API (build 224, roadmap 8) ----------
-# A token-keyed API so shops can build on this engine (Burma
-# Voice has no API at all). Auth is a per-account Bearer token
-# (accounts.set_api_token — only its SHA-256 hash is stored,
-# the plaintext is shown exactly once in the profile) and it
-# is FULLY separate from web sessions: _api_user() reads the
-# Authorization header and nothing else, web routes read the
-# session cookie and nothing else, and _accounts_guard exempts
-# /api/v1/ so neither path can substitute for the other.
-#
-# v1 surface: balance, job submit (dub + captions, URL only —
-# no uploads, and no Recap/Story/Commentary: those need the
-# interactive script park), job status/list, and downloads via
-# DEDICATED token-authenticated routes (the session-gated web
-# file routes stay session-only). API jobs are ordinary jobs:
-# the same queue, the same admission gates (setup, daily cap),
-# the same ElevenLabs test-gate (through _new_job), the same
-# quote-after-phase-1 and the same charge-on-success — an API
-# dub runs the shared _worker; an API captions job runs
-# _api_captions_worker, the uninterrupted form of the web
-# captions pair (no review park: phase 1 -> quote -> burn).
-
-
-def _api_user():
-    """The account behind the request's Bearer token, or None.
-    THE auth check for every /api/v1 route — a session cookie
-    is never even looked at here."""
-    auth = request.headers.get("Authorization") or ""
-    if not auth.startswith("Bearer "):
-        return None
-    return accounts.user_for_api_token(auth[len("Bearer "):])
-
-
-def _api_auth_error():
-    return jsonify({"error": "invalid or missing API token"}), 401
-
-
-def _api_job_view(job):
-    """The API shape of a job: product mode in API terms
-    ("dub" | "captions"), lifecycle status, current stage,
-    the success charge, and — once done — the token download
-    URLs (paths; clients resolve them against the host)."""
-    jid = job["id"]
-    view = {"id": jid,
-            "mode": job.get("api_mode")
-            or ("captions" if job.get("type") == "captions"
-                else "dub"),
-            "status": job.get("status"),
-            "stage": job.get("current"),
-            "error": job.get("error"),
-            "charged": job.get("charged_minutes") or 0,
-            "created_at": job.get("created_at"),
-            "finished_at": job.get("finished_at")}
-    if job.get("status") == "queued":
-        waiting = [q for q, _k in _JOB_QUEUE]
-        if jid in waiting:
-            view["queue_pos"] = waiting.index(jid) + 1
-    if job.get("status") == "done":
-        view["download_url"] = f"/api/v1/jobs/{jid}/download"
-        if job.get("type") == "captions":
-            view["srt_url"] = f"/api/v1/jobs/{jid}/srt"
-    return view
-
-
-def _api_captions_worker(job):
-    """Uninterrupted captions run for the API: phase 1 (the
-    shared guarded subs chain) -> quote -> regenerate
-    subs_my.srt from the final segments -> burn into the
-    original video -> _finish (the only charge point). The
-    web pair (_captions_worker + _captions_worker2) parks at
-    waiting_review between the same two halves for the human
-    edit; an API client has no review step, so the halves run
-    back to back here with identical pieces."""
-    workdir = JOBS_DIR / job["id"]
-    threading.Thread(target=_heartbeat, args=(job,),
-                     daemon=True).start()
-    with job_context(job["id"]):
-        try:
-            job["status"] = "running"
-            _timing_start(job)  # build 213
-            _save(job)
-            run_job.run_phase1(
-                workdir, job["url"],
-                source_path=job.get("source_path"),
-                progress=_progress_fn(job), style="subs",
-                quality=job.get("quality") or "hd")
-            _quote_for_job(job)
-            from pipeline import cue_timing
-            from pipeline.common import load_segments
-            segs = load_segments(workdir / "segments_my.json")
-            if not segs:
-                raise RuntimeError(
-                    "စာတန်း မရှိပါ — ပြန်စမ်းပါ "
-                    "(credit လုံးဝ မဖြတ်ပါ)")
-            cue_timing.write_subs_srt(workdir, segs,
-                                      workdir / "subs_my.srt")
-            run_job.run_phase2(
-                workdir, mode="subs", progress=_progress_fn(job),
-                font=job.get("font") or "noto", subs=None,
-                fx=job.get("fx"),
-                quality=job.get("quality") or "hd",
-                karaoke=bool(job.get("karaoke")))
-            _finish(job)
-        except _ShutdownInterrupt:
-            _shutdown_stop(job)
-        except JobCancelled:
-            _cancelled(job)
-        except Exception as e:
-            if job.get("cancel_requested"):
-                _cancelled(job)
-            else:
-                _fail(job, e)
-
-
-# ----- token management (web session routes) -----
-
-@app.get("/api/api-token")
-def api_token_status():
-    """Profile API block: whether a token exists. The token
-    itself is NEVER returned — not here, not anywhere."""
-    user = _current_user()
-    if not user:
-        return jsonify({"error": "အရင် login ဝင်ပါ"}), 401
-    return jsonify({"has_token":
-                    accounts.has_api_token(user["id"])})
-
-
-@app.post("/api/api-token")
-def api_token_generate():
-    """Generate (or regenerate) the account's API token. The
-    plaintext rides THIS response only — the one time it is
-    ever shown; regenerating kills the previous token in the
-    same write."""
-    user = _current_user()
-    if not user:
-        return jsonify({"error": "အရင် login ဝင်ပါ"}), 401
-    return jsonify({"token": accounts.set_api_token(user["id"])})
-
-
-@app.delete("/api/api-token")
-def api_token_revoke():
-    user = _current_user()
-    if not user:
-        return jsonify({"error": "အရင် login ဝင်ပါ"}), 401
-    accounts.revoke_api_token(user["id"])
-    return jsonify({"ok": True, "has_token": False})
-
-
-# ----- v1 routes (Bearer token auth only) -----
-
-@app.get("/api/v1/balance")
-def api_v1_balance():
-    user = _api_user()
-    if not user:
-        return _api_auth_error()
-    return jsonify({"username": user["username"],
-                    "credits": user["credits"] or 0})
-
-
-@app.post("/api/v1/jobs")
-def api_v1_create_job():
-    user = _api_user()
-    if not user:
-        return _api_auth_error()
-    data = request.get_json(force=True, silent=True) or {}
-    mode = str(data.get("mode") or "").strip().lower()
-    if mode not in ("dub", "captions"):
-        return jsonify({"error":
-                        "mode must be 'dub' or 'captions'"}), 400
-    url = (data.get("url") or "").strip()
-    if not url.startswith(("http://", "https://")):
-        return jsonify({"error": "လင့်ခ် မမှန်ပါ"}), 400
-    if not _public_url_ok(url):
-        return jsonify({"error": "ဒီ လင့်ခ် ကို သုံးလို့ မရပါ"}), 400
-    # Build 226: optional blur_boxes — the same normalized
-    # boxes the web editor produces ({x, y, w, h} as frame
-    # fractions, optional strength). Strict like every v1
-    # field: a bad shape is a 400, never a silent drop; the
-    # boxes then normalize through the web path (_new_job for
-    # dub, _fx_from_data for captions) and reach the render
-    # exactly as a web customer's do. Charges unchanged.
-    boxes_in = data.get("blur_boxes")
-    if boxes_in is not None:
-        if not isinstance(boxes_in, list):
-            return jsonify({"error": "blur_boxes မမှန်ပါ"}), 400
-        if len(boxes_in) > fx_mod.MAX_BLUR_BOXES:
-            return jsonify({"error":
-                            "ဝါးမည့် အကွက် အများဆုံး ၅ ခု ပဲ "
-                            "ရပါတယ်"}), 400
-        for b in boxes_in:
-            if not isinstance(b, dict):
-                return jsonify({"error": "blur_boxes မမှန်ပါ"}), 400
-            try:
-                _vals = [float(b[k]) for k in ("x", "y", "w", "h")]
-                if "strength" in b:
-                    float(b["strength"])
-            except (KeyError, TypeError, ValueError):
-                return jsonify({"error": "blur_boxes မမှန်ပါ"}), 400
-            if _vals[2] <= 0 or _vals[3] <= 0:
-                return jsonify({"error": "blur_boxes မမှန်ပါ"}), 400
-    api_fx = {"fx": {"blur_boxes": boxes_in}} if boxes_in else {}
-    if mode == "dub":
-        voice = data.get("voice")
-        if voice is not None:
-            voice = str(voice).strip()
-            # A voice the API does not know is a 400, never a
-            # silent fallback: the reseller must learn their
-            # request was wrong. Style keys and "el:<id>" picks
-            # are the vocabulary; _new_job then applies the
-            # build-206 gate to a premium pick exactly as web.
-            if voice and not elevenlabs_tts.is_el_voice(voice) \
-                    and voice not in tts.STYLE_BY_KEY:
-                return jsonify({"error": "voice မမှန်ပါ"}), 400
-        _kar = data.get("karaoke")
-        _api_karaoke = _kar is True or (
-            isinstance(_kar, str)
-            and _kar.strip().lower()
-            in ("1", "true", "on", "yes"))
-        job, err = _new_job({"url": url, "mode": "both",
-                             "voice": voice or None,
-                             "karaoke": _api_karaoke,
-                             **api_fx}, user=user)
-        if err:
-            return jsonify({"error": err}), 400
-        job["api_mode"] = "dub"
-        kind = "main"
-    else:
-        _kar = data.get("karaoke")
-        karaoke = _kar is True or (isinstance(_kar, str)
-                                   and _kar.strip().lower()
-                                   in ("1", "true", "on", "yes"))
-        api_job_fx, _api_fx_err = _fx_from_data(api_fx)
-        now = time.time()
-        job = {"id": uuid.uuid4().hex[:12], "type": "captions",
-               "url": url, "mode": "captions",
-               "quality": "hd", "font": "noto", "fx": api_job_fx,
-               "karaoke": karaoke, "api_mode": "captions",
-               "source_path": None,
-               "status": "queued", "current": None, "error": None,
-               "created_at": now, "updated_at": now,
-               "finished_at": None,
-               "steps": [{"key": k, "label": STEP_LABELS[k],
-                          "state": "pending"}
-                         for k in CAPTIONS_STEPS]}
-        kind = "captions_api"
-    # The admission gates every web submission passes, in the
-    # same spirit: setup first, then the daily cap, then the
-    # balance. Every refusal lands BEFORE the job exists.
-    setup_msg = _setup_gate_message(user)
-    if setup_msg:
-        return jsonify({"error": setup_msg}), 400
-    limit_msg = _daily_limit_message(user)
-    if limit_msg:
-        return jsonify({"error": limit_msg}), 429
-    if user["role"] != "admin" and (user["credits"] or 0) < 30:
-        # The cheapest any successful job can be is 30 credits
-        # (the captions minimum, build 231) — below that, no
-        # product can ever be afforded, so refuse up front like
-        # the web pre-check. Fuller quotes still happen after
-        # phase 1 (_quote_for_job), exactly as web, once the
-        # duration is known.
-        return jsonify({"error": "credit မလောက်ပါ",
-                        "balance": user["credits"] or 0,
-                        "needed": 30}), 402
-    job["user_id"] = user["id"]
-    job["via"] = "api"
-    accounts.mark_has_job(user["id"])
-    JOBS[job["id"]] = job
-    _save(job)
-    _enqueue_job(job, kind=kind)
-    return jsonify({"job_id": job["id"], "status": job["status"]}), 201
-
-
-@app.get("/api/v1/jobs")
-def api_v1_list_jobs():
-    user = _api_user()
-    if not user:
-        return _api_auth_error()
-    mine = [j for j in _all_jobs()
-            if j.get("user_id") == user["id"]]
-    return jsonify({"jobs": [_api_job_view(j) for j in mine[:20]]})
-
-
-@app.get("/api/v1/jobs/<jid>")
-def api_v1_get_job(jid):
-    user = _api_user()
-    if not user:
-        return _api_auth_error()
-    job = _load_job(jid)
-    if not job or job.get("user_id") != user["id"]:
-        return jsonify({"error": "job မတွေ့ပါ"}), 404
-    return jsonify(_api_job_view(job))
-
-
-@app.get("/api/v1/jobs/<jid>/download")
-def api_v1_download(jid):
-    """The finished video, token-authenticated (the web
-    download route stays session-only). Owner-only, done-only;
-    conditional responses keep Range/resume working."""
-    user = _api_user()
-    if not user:
-        return _api_auth_error()
-    job = _load_job(jid)
-    if not job or job.get("user_id") != user["id"]:
-        return jsonify({"error": "job မတွေ့ပါ"}), 404
-    out = JOBS_DIR / jid / "output.mp4"
-    if job.get("status") != "done" or not out.exists():
-        return jsonify({"error": "မပြီးသေးပါ"}), 404
-    return send_file(out, as_attachment=True,
-                     download_name=f"myanmar-{jid}.mp4",
-                     conditional=True)
-
-
-@app.get("/api/v1/jobs/<jid>/srt")
-def api_v1_srt(jid):
-    """The Burmese .srt of a captions job (subs_my.srt — the
-    same file the web download serves)."""
-    user = _api_user()
-    if not user:
-        return _api_auth_error()
-    job = _load_job(jid)
-    if not job or job.get("user_id") != user["id"] \
-            or job.get("type") != "captions":
-        return jsonify({"error": "job မတွေ့ပါ"}), 404
-    srt = JOBS_DIR / jid / "subs_my.srt"
-    if job.get("status") != "done" or not srt.exists():
-        return jsonify({"error": "စာတန်း ဖိုင် မရှိသေးပါ"}), 404
-    return send_file(srt, as_attachment=True,
-                     download_name=f"myanmar-{jid}.srt",
-                     conditional=True)
 
 
 # ---------- text-only export + bulk text input ----------
@@ -12708,14 +6426,11 @@ def _watchdog_loop():
         _watchdog_tick(st)
 
 
-# ---------- build 275: silent-death alarms (disk / Gemini /
-# tunnel expiry) ----------
+# ---------- build 275: silent-death alarms (disk) ----------
 # The watchdog above covers the BOT dying. This loop covers
 # the ground dying quietly underneath healthy-looking jobs:
 # the disk filling toward the build-266 floor that starts
-# failing parts, and Gemini going unreachable when the
-# owner's V2Ray subscription lapses (the tunnel is the only
-# route to Gemini from this host). Every _ALARM_TICK_S the
+# failing parts. Every _ALARM_TICK_S the
 # tick computes the active incidents; a NEW incident sends
 # ONE plain-Burmese alert to the fixed admin chat (via
 # tg.send_alert — the watchdog's path, cloud fallback
@@ -12736,7 +6451,6 @@ ALARM_DISK_WARN_BYTES = 8 * 1024 * 1024 * 1024
 ALARM_DISK_CRIT_BYTES = 4 * 1024 * 1024 * 1024
 # Tunnel expiry: warn this many days ahead — when a date is
 # readable at all (see _tunnel_expiry_ts).
-ALARM_TUNNEL_WARN_DAYS = 3
 
 _ALARM_RECOVERY = {
     "disk": "✅ Disk ပြန် အဆင်ပြေသွားပါပြီ — နေရာ ပြန်ရပါပြီ။",
@@ -12779,74 +6493,8 @@ def _disk_free_bytes():
     return shutil.disk_usage(ROOT).free
 
 
-def _gemini_health_ok():
-    """True/False: Gemini answers a cheap ListModels call
-    through the tunnel (the _run_translate_probe diagnosis
-    path — the catalogue call burns no generation quota);
-    None when no Gemini key is configured (health not
-    applicable: an unconfigured engine is an admin choice,
-    not an outage). Tries the first few pool keys so one
-    dead key cannot fake an outage."""
-    try:
-        from pipeline import gemini_pool, tunnel
-        import requests
-        keys = gemini_pool.ordered_keys()
-        if not keys:
-            return None
-        url = ("https://generativelanguage.googleapis.com"
-               "/v1beta/models")
-        for key in keys[:3]:
-            try:
-                resp = requests.get(
-                    url, **tunnel.request_kwargs(
-                        timeout=20,
-                        headers={"x-goog-api-key": key}))
-            except Exception:
-                continue
-            if resp.status_code == 200:
-                return True
-        return False
-    except Exception:
-        return False
 
 
-def _tunnel_expiry_ts():
-    """The tunnel/subscription expiry as a unix ts, or None
-    when NO readable date exists anywhere the app keeps the
-    tunnel config — the honest common case today (the saved
-    share links carry no expiry), in which case the expiry
-    sub-check simply never fires; nothing is invented.
-    Sources, in order: an explicit VT_TUNNEL_EXPIRES_AT in
-    the env/.env (epoch seconds or an ISO date), then an
-    ISO date (YYYY-MM-DD) appearing in the saved tunnel
-    label."""
-    import datetime as _dt
-    import re as _re
-    raw = ""
-    label = ""
-    try:
-        from pipeline import tunnel as _tun
-        raw = _tun._env_get("VT_TUNNEL_EXPIRES_AT")
-        label = _tun._env_get(_tun._ENV_LABEL)
-    except Exception:
-        pass
-    for text in (raw, label):
-        if not text:
-            continue
-        t = str(text).strip()
-        if t.isdigit() and len(t) >= 9:
-            return float(t)
-        m = _re.search(r"(20\d\d)-(\d\d)-(\d\d)", t)
-        if m:
-            try:
-                d = _dt.date(int(m.group(1)), int(m.group(2)),
-                             int(m.group(3)))
-                return _dt.datetime(
-                    d.year, d.month, d.day,
-                    tzinfo=_dt.timezone.utc).timestamp()
-            except Exception:
-                continue
-    return None
 
 
 def _alarm_incidents(now=None):
@@ -12874,26 +6522,6 @@ def _alarm_incidents(now=None):
                            "⚠️ Disk နည်းလာပါတယ် — "
                            f"{gb:.1f} GB ပဲ ကျန်ပါတယ်။ "
                            "ဆက်နည်းရင် job တွေ ပျက်နိုင်ပါတယ်။")
-    if _gemini_health_ok() is False:
-        out["gemini"] = (1,
-                         "⚠️ Gemini ဆက်သွယ်လို့ မရပါ — tunnel "
-                         "(VPN subscription) သက်တမ်း ကုန်တာ "
-                         "ဖြစ်နိုင်ပါတယ်။ စစ်ကြည့်ပေးပါ 🙏")
-    exp = _tunnel_expiry_ts()
-    if exp is not None:
-        days = (exp - now) / 86400.0
-        if days <= ALARM_TUNNEL_WARN_DAYS:
-            if days < 0:
-                out["tunnel_expiry"] = (
-                    1, "⚠️ Tunnel (VPN subscription) သက်တမ်း "
-                    "ကုန်သွားပါပြီ — Gemini ပြန်သုံးဖို့ အသစ် "
-                    "ပြန်ဝယ်ပေးပါ 🙏")
-            else:
-                left = max(1, int(math.ceil(days)))
-                out["tunnel_expiry"] = (
-                    1, f"⚠️ Tunnel (VPN subscription) သက်တမ်း "
-                    f"နောက် {left} ရက် အတွင်း ကုန်ပါမယ် — "
-                    "အသစ် ကြိုဝယ်ထားပေးပါ 🙏")
     return out
 
 
@@ -12958,13 +6586,6 @@ except Exception:
     pass
 
 try:
-    # Build 246: restore bot conversation state saved before the
-    # restart (expired / file-less flows are dropped inside).
-    _tg_flow_load()
-except Exception:
-    pass
-
-try:
     from pipeline import telegram_send as _tg
     _tg.MESSAGE_HANDLER = _on_tg_message
     _tg.CALLBACK_HANDLER = _on_tg_callback
@@ -12980,16 +6601,15 @@ for _target in (_backup_loop, _job_dispatcher, _upload_sweeper):
     except Exception:
         pass
 
-# Build 246: production-only loops (the flow saver + the bot
-# watchdog; build 273 adds the off-host backup scheduler;
-# build 275 adds the silent-death alarm loop) and
-# the SIGTERM grace hook. Gated on the same production signal
-# as the shutdown hook so proof harnesses — which import this
-# module — never grow real timers or signal handlers; they
-# drive _tg_flow_save / _watchdog_tick / _backup_tick /
-# _alarm_tick directly.
+# Build 246: production-only loops (the bot watchdog;
+# build 273 adds the off-host backup scheduler; build 275 adds
+# the silent-death alarm loop) and the SIGTERM grace hook.
+# Gated on the same production signal as the shutdown hook so
+# proof harnesses — which import this module — never grow real
+# timers or signal handlers; they drive _watchdog_tick /
+# _backup_tick / _alarm_tick directly.
 if os.environ.get("TRANSLATOR_APP_DIR") or __name__ == "__main__":
-    for _target in (_tg_flow_saver, _watchdog_loop,
+    for _target in (_watchdog_loop,
                     _offsite_backup_loop, _health_alarm_loop):
         try:
             threading.Thread(target=_target, daemon=True).start()

@@ -11,11 +11,11 @@ import shutil
 import time
 from pathlib import Path
 
-from . import burn, download, elevenlabs_tts, fx as fx_mod, gemini_tts, parts, retime, transcribe, translate_segments, tts
+from . import burn, download, fx as fx_mod, parts, retime, transcribe, tts
 from .common import (capped_dims, load_segments, maxrate_cap_k,
                      probe_duration)
 
-ALL_STEPS = ["download", "transcribe", "translate", "tts", "retime", "finalize"]
+ALL_STEPS = ["download", "transcribe", "pasteback", "tts", "retime", "finalize"]
 
 # Build 246: restart-proof jobs. Every stage's output lands via a
 # temp name + atomic rename where the writer allows it, and the
@@ -52,25 +52,6 @@ def _load_segments(path):
         return None
 
 
-def _translate_reuse(workdir):
-    """The previous attempt's translation, when it counts as a
-    COMPLETED translate stage: segments_my.json parses, its count
-    still matches the source segments, the subtitle file exists,
-    and the segments would NOT trip the majority-untranslated
-    guard (a mid-translate save can hold fallback text — that is
-    not a finished translation, the stage runs for real)."""
-    my = _load_segments(workdir / "segments_my.json")
-    if my is None:
-        return None
-    if not (workdir / "subs_my.srt").exists():
-        return None
-    en = _load_segments(workdir / "segments_en.json")
-    if en is not None and len(en) != len(my):
-        return None
-    st = translate_segments.translation_stats(my)
-    if st["total"] >= 4 and st["untranslated"] * 2 > st["total"]:
-        return None
-    return my
 
 
 def _tts_done(workdir):
@@ -138,8 +119,12 @@ def _output_cap_h(src, windowed):
 
 
 def steps_for_mode(mode):
+    """Build 297: the wizard job's steps — download, transcribe,
+    then the manual-translation wait ("pasteback"), then the
+    render stages. There is no server translate step any more;
+    "subs" mode skips the TTS/retime stages (burn only)."""
     if mode == "subs":
-        return ["download", "transcribe", "translate", "finalize"]
+        return ["download", "transcribe", "pasteback", "finalize"]
     return ALL_STEPS
 
 
@@ -153,7 +138,7 @@ def _marks(progress):
     phase_s={step: secs}; app.py stores them on the job dict,
     which is persisted to job.json, so a slow job can be
     diagnosed phase by phase (download / transcribe /
-    translate / tts / retime / finalize-encode). Callbacks
+    tts / retime / finalize-encode). Callbacks
     that do not accept the phase_s keyword get the plain call
     instead — timing must never break a job."""
     starts = {}
@@ -197,23 +182,19 @@ def _transcribe_engine_extra(workdir):
     return None
 
 
-def run_phase1(workdir, url, source_path=None, progress=None, style="subs",
-               quality="hd", force_source=False, admin=False):
-    """Phase 1: download -> transcribe -> translate. Then the job waits for
-    human review/edit of the Myanmar segments before phase 2.
+def run_phase1(workdir, url, source_path=None, progress=None,
+               quality="hd", force_source=False):
+    """Phase 1 (build 297): download -> transcribe. Then the job
+    parks at waiting_translation — the admin translates by hand
+    (paste-back) and phase 2 runs only after the Myanmar text
+    is supplied. There is NO translation step and no translation
+    API call anywhere in this function.
     `quality` (build 167) is the download rendition choice; the
     caller passes source_path only when the cached preview was
     fetched at this same quality, so a fresh download here honours
     the choice. `force_source` (build 215) marks a user-UPLOADED
     file: it was already ffprobe-validated at admission, so the
-    50 KB preview-integrity floor below does not apply to it.
-    `admin` (build 232) is the job account's admin flag — the
-    same role lookup that exempts the job from charging —
-    and steered the translation walk order under the
-    pre-264 chain (admin jobs led with Gemini, then OpenAI).
-    Build 264: the walk is OpenAI-only for everyone, so the
-    flag changes nothing unless the legacy TRANSLATE_CHAIN
-    gate is on (see translate_segments)."""
+    50 KB preview-integrity floor below does not apply to it."""
     workdir = Path(workdir)
     workdir.mkdir(parents=True, exist_ok=True)
     mark = _marks(progress)
@@ -266,67 +247,6 @@ def run_phase1(workdir, url, source_path=None, progress=None, style="subs",
         transcribe.transcribe(src, workdir, use_captions=True)
     mark("transcribe", "done",
          extra=_transcribe_engine_extra(workdir))
-
-    mark("translate", "running")
-    # Build 246: reuse a completed translation when its artifacts
-    # prove it (see _translate_reuse); otherwise translate for real.
-    _segs = _translate_reuse(workdir)
-    _reused = _segs is not None
-    if not _reused:
-        _segs = translate_segments.translate_segments(workdir, style=style,
-                                                      admin=admin)
-    _st = translate_segments.translation_stats(_segs or [])
-    if _st["total"] >= 4 and _st["untranslated"] * 2 > _st["total"]:
-        # Every translation route failed and the source text stood
-        # in as a fake 'translation' (owner got a finished video
-        # subtitled in Chinese). Fail LOUDLY instead: the job
-        # errors, no credit is charged, the customer retries later.
-        # D1 used to append the compact provider breakdown from
-        # the job's translate_report.json ("[openai 12ok/3x;
-        # gemini: HTTP 429 …]"). Build 283 (launch cleanup):
-        # that breakdown names the providers, so it no longer
-        # rides the customer-visible error — it stays in
-        # translate_report.json on disk, where the owner reads
-        # it. The one customer-safe detail kept is build 282's
-        # repetition-loop note (plain Burmese, no provider, no
-        # brackets): when loops are what the guard tripped on,
-        # the message says so.
-        _detail = ""
-        try:
-            import json as _json
-            _rep = _json.loads((workdir / "translate_report.json")
-                               .read_text(encoding="utf-8"))
-            # Build 282: the evidence is the walk reports'
-            # "looped_segments" counts and the flow records'
-            # "loop_fallback" marks (top level for a
-            # single-chunk job, inside each chunk entry's walk
-            # otherwise).
-            _looped = bool(_rep.get("looped_segments"))
-            for _e in (_rep.get("chunks") or []):
-                _w = _e.get("walk") or {}
-                if _w.get("looped_segments") \
-                        or (_w.get("flow") or {}).get(
-                            "loop_fallback"):
-                    _looped = True
-                    break
-            if _looped:
-                _detail = (" — ဘာသာပြန် စာသား ထပ်ခါထပ်ခါ "
-                           "ပြန်ပတ်နေသည် (repetition loop)")
-        except Exception:
-            pass
-        raise RuntimeError(
-            "ဘာသာပြန် မရပါ — ဘာသာပြန် service တွေ ခဏ အလုပ်မလုပ်ပါ။ "
-            "ခဏနေမှ ပြန်စမ်းပါ (credit လုံးဝ မဖြတ်ပါ)" + _detail)
-    # Admin usage board (build 138): count this video under the API
-    # that translated most of it. Best-effort — never breaks a job.
-    # (A resumed job does not re-count its reused translation.)
-    if not _reused:
-        try:
-            from . import api_stats
-            api_stats.record(_segs or [])
-        except Exception:
-            pass
-    mark("translate", "done")
     return src
 
 
@@ -344,11 +264,10 @@ def run_phase2(workdir, mode="both", voice=tts.DEFAULT_VOICE, progress=None,
     `karaoke` (build 220) applies to every mode that burns
     subtitles ("subs" and "both"): the burn uses the karaoke
     subtitle style — a free style option, same price. Build
-    231 extended it from Captions-only to Dub/Recap/
-    Commentary as well.
+    231 extended it from Captions-only to Dub as well.
     Build 260: `parts_ok` gates long-video part mode (see
-    pipeline.parts) — the Recap/Commentary workers pass False
-    (their products keep the classic whole-video flow exactly);
+    pipeline.parts) — a part call passes False so the part
+    itself runs the classic whole-video flow;
     `start_at`/`end_at` are the part window when THIS call is
     itself one part of a part-mode job (the defaults are the
     classic whole-video call, unchanged)."""
@@ -418,25 +337,6 @@ def run_phase2(workdir, mode="both", voice=tts.DEFAULT_VOICE, progress=None,
     mark("tts", "running", voice)
     if _tts_was_done:
         pass  # resumed: the synthesized audio is reused as-is
-    elif elevenlabs_tts.is_el_voice(voice):
-        # Build 205: an ElevenLabs premium pick ("el:<voice_id>")
-        # synthesizes through the owner's registry instead of the
-        # free edge-tts path. Any failure raises out of here and
-        # fails the job loudly — a premium pick is NEVER silently
-        # re-voiced with a free voice.
-        elevenlabs_tts.synthesize(
-            workdir, elevenlabs_tts.voice_id_of(voice),
-            voice_name=voice_name)
-    elif gemini_tts.is_gm_voice(voice):
-        # Build 229: a Gemini pick ("gm:<Name>") synthesizes
-        # through the Gemini key pool. Same loud-failure rule
-        # as premium: any failure raises and fails the job —
-        # never silently re-voiced. (voice_rate is 0 for
-        # engine picks in the video products, exactly like
-        # "el:"; the rate pass lives in the Story/Studio
-        # paths where the slider actually feeds it.)
-        gemini_tts.synthesize(
-            workdir, gemini_tts.voice_name_of(voice))
     else:
         tts.synthesize(workdir, voice, rate=voice_rate, pitch=voice_pitch)
     if not _tts_was_done:
@@ -540,75 +440,7 @@ def run_phase2(workdir, mode="both", voice=tts.DEFAULT_VOICE, progress=None,
     return final
 
 
-def run_job(workdir, url, mode="both", voice=tts.DEFAULT_VOICE, progress=None,
-            fx=None, source_path=None, font=burn.DEFAULT_FONT,
-            voice_rate=0, voice_pitch=0, subs=None, quality="hd",
-            admin=False):
-    """Uninterrupted run (CLI/back-compat): phase 1 + phase 2, no review."""
-    run_phase1(workdir, url, source_path=source_path, progress=progress,
-               style="subs" if mode == "subs" else "dub", quality=quality,
-               admin=admin)
-    return run_phase2(workdir, mode=mode, voice=voice, progress=progress,
-                      fx=fx, font=font, voice_rate=voice_rate,
-                      voice_pitch=voice_pitch, subs=subs, quality=quality)
 
 
-def run_recap_phase1(workdir, url, progress=None, quality="hd",
-                     source_path=None):
-    """Recap phase 1 (build 211): download -> transcribe. NO
-    translation — the recap script is generated from the source
-    transcript by pipeline.recap.generate_script (the app's
-    recap worker calls it as the job's "script" step), then the
-    job parks for the user's review/edit before the render.
-    A link recap job never reuses a preview download (the Recap
-    view has no preview step), so it fetches fresh through the
-    same guarded download chain as a dub job. Build 215: an
-    UPLOADED source (source_path, already ffprobe-validated at
-    admission) is copied in instead and the download is skipped,
-    exactly like run_phase1's upload path."""
-    workdir = Path(workdir)
-    workdir.mkdir(parents=True, exist_ok=True)
-    mark = _marks(progress)
-
-    mark("download", "running")
-    src = workdir / "source.mp4"
-    if _video_ok(src):
-        pass  # build 246 resume: the download already landed
-    elif source_path and Path(source_path).exists():
-        shutil.copyfile(source_path, src)
-    else:
-        src = download.download(url, workdir, quality=quality)
-    mark("download", "done")
-
-    mark("transcribe", "running")
-    # Captions first when download.py fetched them, Whisper
-    # otherwise — the same rule as run_phase1. Build 246: an
-    # existing segments_en.json is the completed stage.
-    if _load_segments(workdir / "segments_en.json") is None:
-        transcribe.transcribe(src, workdir, use_captions=True)
-    mark("transcribe", "done",
-         extra=_transcribe_engine_extra(workdir))
-    return src
 
 
-def run_download(workdir, url, progress=None, quality="hd"):
-    """Download-only product (build 234): fetch the source
-    through the same guarded chain as every other product and
-    STOP there — no transcribe, no translate, no render. The
-    deliverable is the downloaded file itself. download() has
-    already written source_info.json beside source.mp4; the
-    app worker reads the duration from it (ffprobe fallback)
-    to quote the per-minute price. NO duration cap in THIS
-    function — but since build 247 the app worker's quote
-    (_quote_for_job) refuses a NON-ADMIN job over the
-    admin-set MAX_VIDEO_MINUTES right after this download,
-    before the file is promoted; admins are exempt."""
-    workdir = Path(workdir)
-    workdir.mkdir(parents=True, exist_ok=True)
-    mark = _marks(progress)
-    mark("download", "running")
-    src = workdir / "source.mp4"
-    if not _video_ok(src):
-        src = download.download(url, workdir, quality=quality)
-    mark("download", "done")
-    return src
