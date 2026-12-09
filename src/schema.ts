@@ -36,6 +36,12 @@ export const players = sqliteTable("players", {
    *  resolvePairHold (release back to balance, or transfer to the
    *  first upheld case's reporter). Held coins are never spendable. */
   heldCoins: integer("held_coins").notNull().default(0),
+  /** Batch 47: per-player minimum balance (coins) that must remain in
+   *  the account after a withdrawal — set by Owner/Admin via
+   *  setPlayerMinKeep. NULL = no override, the global
+   *  withdraw_min_coins setting applies. 0 = the player may drain the
+   *  account fully. Enforced server-side in requestWithdraw. */
+  minKeepBalance: integer("min_keep_balance"),
   /** Feature batch (2026-11-30): Cashback Points balance. Earned as a
    *  share of the platform fee on settled matches; spendable 1:1 with
    *  coins on diamond packages and tournament entry fees ONLY — never

@@ -1486,6 +1486,11 @@ function playerOut(p: PlayerRow, avatarUrl = "") {
     // every other viewer.
     gmail_warn_at: iso(p.gmailWarnAt) ?? "",
     gmail_gated: isGmailGated(p),
+    // Batch 47: per-player minimum balance to keep after a withdrawal
+    // (Owner/Admin-set via setPlayerMinKeep); null = the global
+    // withdraw_min_coins rule applies. Self-view / staff-only —
+    // playerPublicOut forces it null for every other viewer.
+    min_keep_balance: p.minKeepBalance ?? null,
     created_at: iso(p.createdAt) ?? "",
   };
 }
@@ -1516,6 +1521,9 @@ function playerPublicOut(p: PlayerRow, viewerId: number | null, avatarUrl = "") 
     // public either.
     gmail_warn_at: "",
     gmail_gated: false,
+    // Batch 47: another player's per-player keep override is never
+    // public either.
+    min_keep_balance: null,
     role: effectiveRole(p),
   };
 }
@@ -1568,6 +1576,7 @@ const playerShape = z.object({
   rules_ack: z.boolean(),
   gmail_warn_at: z.string(),
   gmail_gated: z.boolean(),
+  min_keep_balance: z.number().nullable(),
   created_at: z.string(),
 });
 
@@ -5311,6 +5320,7 @@ async function matchOut(
     balance: 0,
     lockedCoins: 0,
     heldCoins: 0,
+    minKeepBalance: null,
     points: 0,
     wins: 0,
     losses: 0,
@@ -10512,8 +10522,13 @@ export const Actions = {
       // balance − minCoins, so the account can no longer be emptied to
       // 0. Uses the same p.balance figure as the check above, so
       // locked/held coins are handled consistently.
-      if (p.balance - args.coins < minCoins)
-        return fail(`အနည်းဆုံး ${minCoins.toLocaleString()} coin အကောင့်ထဲ ချန်ထားရပါမယ် — ထုတ်ပြီးနောက် လက်ကျန် ${minCoins.toLocaleString()} coin ရှိရပါမယ် (Keep at least ${minCoins.toLocaleString()} coins in your account — your balance after withdrawing must stay at ${minCoins.toLocaleString()} or more)`);
+      // Batch 47: a per-player min_keep_balance (Owner/Admin-set)
+      // overrides the global keep amount for that player — including 0,
+      // which lets the player drain fully. NULL = global rule. The
+      // minimum-withdrawal-AMOUNT check above stays global.
+      const minKeep = p.minKeepBalance ?? minCoins;
+      if (p.balance - args.coins < minKeep)
+        return fail(`အနည်းဆုံး ${minKeep.toLocaleString()} coin အကောင့်ထဲ ချန်ထားရပါမယ် — ထုတ်ပြီးနောက် လက်ကျန် ${minKeep.toLocaleString()} coin ရှိရပါမယ် (Keep at least ${minKeep.toLocaleString()} coins in your account — your balance after withdrawing must stay at ${minKeep.toLocaleString()} or more)`);
       // Daily cap: today's pending + paid withdrawals (UTC day) count
       // against it; rejected/expired ones do not.
       const dailyCap = numSetting(s, "withdraw_max_coins_per_day", 100000);
@@ -16234,6 +16249,52 @@ session_token: z.string().default(""),
         db,
         auth.actor.name,
         `အကောင့် ဖျက်ပြီး (${target.name} #${target.id}) — coin ${balance} + point ${points} ပျက် (ban မဟုတ်ပါ)`,
+      );
+      ctx.invalidateQueries();
+      return { ok: true, error: "" };
+    },
+  }),
+
+  /* ---------- Batch 47: per-player minimum keep balance ----------
+   * setPlayerMinKeep: set (or clear, with NULL) one player's
+   * min_keep_balance — the minimum coin balance that must remain in
+   * the account after a withdrawal. NULL = the global
+   * withdraw_min_coins rule applies; a set value overrides it,
+   * including 0 (drain fully). Same discipline as deletePlayer:
+   * Owner/Admin + security confirmation + TOTP, and the fixed Owner
+   * account can never be targeted. requestWithdraw enforces it
+   * server-side; the client only mirrors it for the max hint. */
+  setPlayerMinKeep: defineAction({
+    description: "Staff action (Batch 47): set or clear (null) a player's per-player minimum balance to keep after withdrawal, overriding the global withdraw_min_coins keep rule. Owner/Admin + security confirmation + TOTP.",
+    request: z.object({
+      player_id: z.number(),
+      actor_player_id: z.number().default(0),
+      session_token: z.string().default(""),
+      min_keep_balance: z.number().int().min(0).max(1000000).nullable(),
+      confirmed: z.boolean().default(false),
+      totp_code: z.string().default(""),
+    }),
+    response: z.object({ ok: z.boolean(), error: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const auth = await requireOwnerOrAdmin(db, args.actor_player_id, args.session_token);
+      if (auth.error || !auth.actor) return { ok: false, error: auth.error ?? AUTH_ERR };
+      if (!args.confirmed) return { ok: false, error: "ချန်ထားရမယ့် အနည်းဆုံး balance သတ်မှတ်ရန် security confirmation လိုပါတယ်" };
+      const err2fa = await checkAdmin2fa(db, auth.actor.id, args.totp_code);
+      if (err2fa) return { ok: false, error: err2fa };
+      const target = await getPlayer(db, args.player_id);
+      if (!target) return { ok: false, error: "အကောင့် မတွေ့ပါ" };
+      if (isFixedAdminEmail(target.email))
+        return { ok: false, error: "Fixed Owner အကောင့်ကို ပြင်/ ban လို့ မရပါ" };
+      const oldVal = target.minKeepBalance ?? null;
+      await db
+        .update(schema.players)
+        .set({ minKeepBalance: args.min_keep_balance })
+        .where(eq(schema.players.id, target.id));
+      await logAct(
+        db,
+        auth.actor.name,
+        `ချန်ထားရမယ့် အနည်းဆုံး balance သတ်မှတ် (${target.name} #${target.id}): ${oldVal === null ? "global" : oldVal.toLocaleString()} → ${args.min_keep_balance === null ? "global" : args.min_keep_balance.toLocaleString()}`,
       );
       ctx.invalidateQueries();
       return { ok: true, error: "" };
