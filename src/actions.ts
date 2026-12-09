@@ -15268,7 +15268,9 @@ session_token: z.string().default(""),
       session_token: z.string().default(""),
       code: z.string().default(""),
       // M7 (2026-12-08): a RE-setup (a secret already exists) requires
-      // confirmed=true plus a valid code from the EXISTING secret.
+      // confirmed=true; a valid code from the EXISTING secret is also
+      // required only while 2FA is enabled (Batch 48: a stale secret
+      // with 2FA off needs confirmation only).
       confirmed: z.boolean().default(false),
     }),
     response: z.object({
@@ -15299,11 +15301,18 @@ session_token: z.string().default(""),
         // confirmation PLUS a currently-valid code from the EXISTING
         // secret, so a hijacked session alone cannot silently swap in
         // an attacker-controlled authenticator.
+        // Batch 48: the old-code requirement applies ONLY while 2FA is
+        // ENABLED (totpEnabled === 1) — then the stored secret is live
+        // and must prove itself. When 2FA is OFF the stored secret is
+        // inert (nothing enforces TOTP), so a stale secret from an
+        // unfinished setup must not demand a code that may not exist in
+        // any Authenticator; confirmation alone gates the replacement,
+        // exactly like first-time setup (which never needs a code).
         const isReSetup = (p.totpSecret ?? "") !== "";
         if (isReSetup) {
           if (!args.confirmed)
             return fail("2FA secret အသစ် ပြန်ထုတ်ရန် security confirmation လိုပါတယ် — အရင် secret ရှိပြီးသားပါ (re-setup needs confirmation)");
-          if (!(await totpValid(p.totpSecret, args.code)))
+          if (p.totpEnabled === 1 && !(await totpValid(p.totpSecret, args.code)))
             return fail("လက်ရှိ 2FA code မှန်ရပါမယ် — အရင် Authenticator ထဲက ၆ လုံး code ထည့်ပါ (re-setup needs a valid code from the existing secret)");
         }
         const secret = randomBase32Secret();
@@ -15312,7 +15321,11 @@ session_token: z.string().default(""),
           .set({ totpSecret: secret })
           .where(eq(schema.players.id, p.id));
         const url = `otpauth://totp/MLBB%20Platform:${encodeURIComponent(p.name)}?secret=${secret}&issuer=MLBB%20Platform`;
-        await logAct(db, p.name, isReSetup ? "2FA RE-SETUP: existing secret replaced (confirmed + valid current code)" : "2FA setup started");
+        await logAct(db, p.name, isReSetup
+          ? (p.totpEnabled === 1
+            ? "2FA RE-SETUP: existing secret replaced (confirmed + valid current code)"
+            : "2FA RE-SETUP: stale secret from unfinished setup replaced (confirmed; 2FA was off, no old code)")
+          : "2FA setup started");
         if (isReSetup) {
           // Alert the Owner chat — a re-setup is exactly the moment an
           // account takeover would try to lock the real owner out.
