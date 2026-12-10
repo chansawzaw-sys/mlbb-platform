@@ -17,11 +17,22 @@
     <meta property="og:image" content="https://fightforlegendary.com/assets/og-image.jpg" />
     <meta name="twitter:card" content="summary" />
     <meta name="twitter:image" content="https://fightforlegendary.com/assets/og-image.jpg" />
-    <!-- PWA manifest: a real manifest file (./manifest.json) with real
-         PNG icons under ./assets/, so Chrome can offer the native
+    <!-- PWA manifest: a real manifest file (manifest.json) with real
+         PNG icons under assets/, so Chrome can offer the native
          install prompt. The manifest, icons and sw.js are static files
-         copied into dist by client/build.mjs from client/public/. -->
-    <link rel="manifest" href="./manifest.json" />
+         copied into dist by client/build.mjs from client/public/.
+         Batch 53-fix: these two link hrefs stay RELATIVE in this
+         source file on purpose — Bun's HTML loader resolves them as
+         bundle inputs and the build FAILS on root-absolute hrefs
+         ("Could not resolve: /manifest.json"). client/build.mjs
+         rewrites every asset reference in the BUILT page to
+         root-absolute form (/manifest.json, /assets/...), because
+         the Google redirect landing lives at /auth/google-landing,
+         where a relative path resolves under /auth/ and the server
+         answers with the SPA fallback HTML instead of the asset.
+         The splash <img> below is built by an inline script (not a
+         Bun-resolved reference), so it is root-absolute right here. -->
+    <link rel="manifest" href="/manifest.json" />
     <!-- App icon: the same PNG used by the manifest, for the browser
          favicon and for iOS Add to Home Screen. -->
     <link rel="icon" type="image/png" href="/assets/icon-192.png" />
@@ -334,7 +345,7 @@
       }
     </style>
     
-  <link rel="stylesheet" crossorigin href="./assets/index-vsdjv1kp.css"><script type="module" crossorigin src="./assets/index-qdca1912.js"></script></head>
+  <link rel="stylesheet" crossorigin href="/assets/index-vsdjv1kp.css"><script type="module" crossorigin src="/assets/index-yyzr2frp.js"></script></head>
   <body>
     <div
       data-generated-space-root=""
@@ -423,7 +434,7 @@
           '<div class="ffs-stage">' +
           '<div class="ffs-logowrap">' +
           '<div class="ffs-glow"></div>' +
-          '<img class="ffs-logo" src="./assets/icon-192.png" alt="" />' +
+          '<img class="ffs-logo" src="/assets/icon-192.png" alt="" />' +
           '<div class="ffs-shine"></div>' +
           '<div class="ffs-sparks">' +
           sparks +
