@@ -6836,6 +6836,72 @@ function savedReportOut(r: SavedReportRow) {
  * temporary by construction and are removed from this file before the
  * batch's final build — no test/funding/setup action is ever part of
  * the published surface. */
+
+/** Batch 53: scriptless Google redirect login (ported from LegendDub
+ *  Builds 255/256 — the GSI-script button never renders on the
+ *  owner's slow connection, so login goes through a plain top-level
+ *  redirect instead). The flow is bound by a server-side single-use
+ *  `state`: googleRedirectStart mints a fresh random state + nonce
+ *  per attempt and stores them here with the return context (where
+ *  the user started: login / signup / link) and a 600 s expiry;
+ *  googleLogin pops the state BEFORE the nonce comparison so it can
+ *  never be replayed. Module-level in-memory map: the server is a
+ *  single Bun process, so no cross-process store is needed; expired
+ *  entries are swept on every start and every state-carrying login.
+ *  NO cookies — the webview/browser-context split that broke the
+ *  cookie variant in LegendDub applies here too. No client_secret
+ *  is involved anywhere (implicit flow, id_token only). */
+export type GoogleRedirectContext = "login" | "signup" | "link";
+const GOOGLE_REDIRECT_TTL_MS = 600 * 1000;
+/** MUST match the Authorized redirect URI registered in Google Cloud
+ *  Console (project "Do or Die", Web client 1). Google rejects any
+ *  other redirect_uri, so this is a fixed production constant — the
+ *  artifact preview origin is deliberately NOT used. */
+const GOOGLE_REDIRECT_URI = "https://fightforlegendary.com/auth/google-landing";
+const GOOGLE_REDIRECT_FLOWS = new Map<
+  string,
+  { nonce: string; exp: number; context: GoogleRedirectContext }
+>();
+function sweepGoogleRedirectFlows(now: number) {
+  for (const [state, rec] of GOOGLE_REDIRECT_FLOWS) {
+    if (rec.exp <= now) GOOGLE_REDIRECT_FLOWS.delete(state);
+  }
+}
+function randomFlowToken(): string {
+  const bytes = cryptoRandomBytes(32);
+  return Array.from(bytes)
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+/** Mint a fresh redirect-flow state + nonce for one login attempt
+ *  (googleRedirectStart's only write path). The state goes in the
+ *  Google authorization URL; the nonce must come back as the
+ *  verified token's nonce claim. */
+function mintGoogleRedirectFlow(context: GoogleRedirectContext): { state: string; nonce: string } {
+  const now = Date.now();
+  sweepGoogleRedirectFlows(now);
+  const nonce = randomFlowToken();
+  const state = randomFlowToken();
+  GOOGLE_REDIRECT_FLOWS.set(state, { nonce, exp: now + GOOGLE_REDIRECT_TTL_MS, context });
+  return { state, nonce };
+}
+/** Consume a redirect-flow state exactly once (googleLogin's only
+ *  read path): the entry is deleted BEFORE the expiry / nonce
+ *  checks, so a state can never be replayed — not even after a
+ *  failed nonce comparison. Unknown, expired, and nonce-mismatched
+ *  states are all refused identically. */
+function consumeGoogleRedirectState(
+  state: string,
+  nonce: string | undefined,
+  now: number,
+): { ok: true; context: GoogleRedirectContext } | { ok: false } {
+  sweepGoogleRedirectFlows(now);
+  const entry = GOOGLE_REDIRECT_FLOWS.get(state);
+  GOOGLE_REDIRECT_FLOWS.delete(state);
+  if (!entry || entry.exp <= now || nonce !== entry.nonce) return { ok: false };
+  return { ok: true, context: entry.context };
+}
+
 export const Actions = {
   getBootstrap: defineAction({
     description: "Load the initial app state: public settings, player list, current player, home stats, and the next tournament.",
@@ -14850,6 +14916,55 @@ session_token: z.string().default(""),
     },
   }),
 
+  /** Batch 53: mint a single-use Google redirect-login state+nonce
+   *  and return the Google authorization URL for the client to
+   *  navigate to top-level. This is the scriptless login path: the
+   *  GSI library is never loaded, so it works on connections where
+   *  the GSI script stalls. The client_id is the SAME effective
+   *  client id the GIS init uses (googleState effectiveId); the
+   *  redirect_uri is the fixed production landing
+   *  /auth/google-landing. The return context (login / signup /
+   *  link) is stored ONLY here in the server-side state record —
+   *  never in the URL — and echoed back by googleLogin as
+   *  redirect_context once the state is consumed. */
+  googleRedirectStart: defineAction({
+    description: "Mint a single-use Google redirect-login state and nonce, and return the Google authorization URL to navigate to.",
+    request: z.object({
+      context: z.enum(["login", "signup", "link"]).default("login"),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      url: z.string(),
+      error: z.string(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const s = await getSettingsMap(db);
+      const gs = googleState(s);
+      if (!gs.effectiveEnabled || !gs.effectiveId)
+        return {
+          ok: false,
+          url: "",
+          error: "Google login မချိတ်ရသေးပါ — Admin မှာ Google Client ID အရင် တင်ပါ။",
+        };
+      const { state, nonce } = mintGoogleRedirectFlow(args.context);
+      const params = new URLSearchParams({
+        client_id: gs.effectiveId,
+        redirect_uri: GOOGLE_REDIRECT_URI,
+        response_type: "id_token",
+        scope: "openid email profile",
+        nonce,
+        state,
+        prompt: "select_account",
+      });
+      return {
+        ok: true,
+        url: `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`,
+        error: "",
+      };
+    },
+  }),
+
   googleLogin: defineAction({
     description: "Sign in with a verified Google identity token, or park it pending profile completion for a new identity.",
     request: z.object({
@@ -14858,6 +14973,10 @@ session_token: z.string().default(""),
       // Google identity to their existing account presents their session.
       player_id: z.number().default(0),
       session_token: z.string().default(""),
+      // Batch 53: the single-use redirect-flow state minted by
+      // googleRedirectStart. Present ONLY for the redirect flow —
+      // GSI-button logins carry no state and behave exactly as before.
+      state: z.string().max(128).default(""),
     }),
     response: z.object({
       ok: z.boolean(),
@@ -14872,14 +14991,23 @@ session_token: z.string().default(""),
       google_pending_token: z.string(),
       google_name: z.string(),
       google_email: z.string(),
+      // Batch 53: the return context ("login" | "signup" | "link")
+      // stored with the consumed redirect state; "" for the GSI flow.
+      redirect_context: z.string(),
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
+      // Batch 53: redirect_context rides on this shared spread object
+      // (every return below spreads ...noProfile). It starts "" and is
+      // set exactly once, below, when a redirect state is consumed —
+      // so the GSI flow (no state) always answers "" and no return
+      // site can forget the field.
       const noProfile = {
         needs_profile: false,
         google_pending_token: "",
         google_name: "",
         google_email: "",
+        redirect_context: "",
       };
       const s = await getSettingsMap(db);
       const gs = googleState(s);
@@ -14891,7 +15019,9 @@ session_token: z.string().default(""),
           ...noProfile,
           error: "Google login မချိတ်ရသေးပါ — Admin မှာ Google Client ID အရင် တင်ပါ (pending)၊ Owner က fixed Gmail နဲ့ ဝင်ပြီး အတည်ပြုပါ။ ပုံမှန် အကောင့်နဲ့ ဆက်ဝင်နိုင်ပါတယ်။",
         };
-      type GoogleInfo = { sub?: string; email?: string; name?: string; aud?: string; email_verified?: string };
+      // Batch 53: nonce is the token's nonce claim — present only
+      // when the token was minted for a redirect flow.
+      type GoogleInfo = { sub?: string; email?: string; name?: string; aud?: string; email_verified?: string; nonce?: string };
       let info: GoogleInfo | null = null;
       try {
         const res = await fetch(
@@ -14904,6 +15034,28 @@ session_token: z.string().default(""),
       }
       if (!info?.sub)
         return { ok: false, player: null, session_token: "", ...noProfile, error: "Google token မမှန်ပါ" };
+      // Batch 53: the redirect flow proves itself with the server-side
+      // single-use `state` issued by googleRedirectStart. When the
+      // body carries a state, it must exist in GOOGLE_REDIRECT_FLOWS
+      // (unknown or expired -> refused); it is popped BEFORE the nonce
+      // comparison so it can never be replayed, and the verified
+      // token's nonce claim must equal the nonce the state was issued
+      // with. The consumed state's return context is recorded on
+      // noProfile so every later return echoes it. No state in the
+      // body = the GSI flow, whose behaviour stays exactly as before.
+      // This runs before any setup side effect (e.g. the pending-setup
+      // rejection below), so a bad-state attempt can never clear a
+      // pending setup.
+      const flowState = (args.state ?? "").trim();
+      let redirectContext = "";
+      if (flowState) {
+        const consumed = consumeGoogleRedirectState(flowState, info.nonce, Date.now());
+        if (!consumed.ok) {
+          return { ok: false, player: null, session_token: "", ...noProfile, error: "Google login မအောင်မြင်ပါ — ပြန်ကြိုးစားပါ" };
+        }
+        redirectContext = consumed.context;
+        noProfile.redirect_context = redirectContext;
+      }
       const email = (info.email ?? "").trim();
       const aud = (info.aud ?? "").trim();
       if (gs.activeEnabled && aud === gs.activeId) {
@@ -15117,6 +15269,9 @@ session_token: z.string().default(""),
         google_pending_token: pendingToken,
         google_name: info.name ?? "",
         google_email: email,
+        // Batch 53: the only googleLogin return without ...noProfile —
+        // carry the consumed redirect context explicitly.
+        redirect_context: redirectContext,
       };
     },
   }),
