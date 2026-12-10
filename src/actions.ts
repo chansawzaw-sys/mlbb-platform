@@ -1,5 +1,5 @@
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { and, asc, desc, eq, gte, inArray, isNull, lt, ne, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNull, lt, or, sql } from "drizzle-orm";
 import * as schema from "./schema";
 
 function getDb(ctx: Ctx) {
@@ -388,7 +388,7 @@ const DEFAULT_SETTINGS: Record<string, string> = {
   // Batch 31: leaderboard board frame color — a validated hex (#rrggbb)
   // or "" for the current default frame. Changed only through the
   // dedicated setLeaderboardFrameColor action (Owner/Admin +
-  // confirmation + TOTP).
+  // confirmation + PIN).
   leaderboard_frame_color: "",
 };
 
@@ -446,7 +446,7 @@ const SETTINGS_KEYS_PRICING: string[] = [
   "challenge_min_stake_coins",
   // Feature batch: cashback + VIP fee tiers are money rules — granted
   // Admin may tune them like the other pricing keys (and they join the
-  // confirm+TOTP critical list in updateSettings).
+  // confirm+PIN critical list in updateSettings).
   "cashback_percent",
   "cashback_winner_share_percent",
   "vip_pro_matches",
@@ -1470,7 +1470,9 @@ function playerOut(p: PlayerRow, avatarUrl = "") {
     referral_code: p.referralCode,
     referred_by_id: p.referredById ?? null,
     has_google: p.googleSub !== "",
-    totp_enabled: p.totpEnabled === 1,
+    // Batch 51: no totp_enabled field anymore — TOTP was removed
+    // entirely; the Admin PIN (pin_set / pin_lock_minutes below) is
+    // the only second-factor state any payload reports.
     // Batch 50: whether THIS player has an Admin PIN set, and how many
     // minutes of PIN lockout remain (0 = not locked). Only the flag
     // and a minute count ever ship — never the hash. playerOut is the
@@ -1519,8 +1521,7 @@ function playerPublicOut(p: PlayerRow, viewerId: number | null, avatarUrl = "") 
     points: 0,
     email: "",
     // Internal moderation/security fields never leak to other players:
-    // the suspicious reason and the 2FA flag are self-view / staff-only.
-    totp_enabled: false,
+    // the suspicious reason is self-view / staff-only.
     // Batch 50: another player's PIN state is never public either.
     pin_set: false,
     pin_lock_minutes: 0,
@@ -1581,7 +1582,6 @@ const playerShape = z.object({
   referral_code: z.string(),
   referred_by_id: z.number().nullable(),
   has_google: z.boolean(),
-  totp_enabled: z.boolean(),
   pin_set: z.boolean(),
   pin_lock_minutes: z.number(),
   suspicious: z.boolean(),
@@ -1641,7 +1641,7 @@ const playerSummaryShape = z.object({
 /** Batch 14 (M7): SPECTATOR payload shapes for getLiveMatches — built
  *  field-by-field, never reused from playerShape / matchShape. The
  *  spectator player carries ONLY public identity fields (no email,
- *  balance, locked coins, role, status, 2FA or moderation data), and the
+ *  balance, locked coins, role, status, PIN or moderation data), and the
  *  spectator match carries NO results, NO evidence, NO chat. */
 const spectatorPlayerShape = z.object({
   id: z.number(),
@@ -2427,7 +2427,7 @@ async function createStaffAccount(
   return np;
 }
 
-/* ---------- Integrations helpers (Google / Telegram / TOTP / rate limit) ---------- */
+/* ---------- Integrations helpers (Google / Telegram / PIN / rate limit) ---------- */
 
 async function telegramSend(
   s: Record<string, string>,
@@ -2596,93 +2596,21 @@ function telegramConfigured(s: Record<string, string>): boolean {
   );
 }
 
-const B32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
-function base32Decode(str: string): Uint8Array {
-  const clean = str.toUpperCase().replace(/[^A-Z2-7]/g, "");
-  const bytes: number[] = [];
-  let bits = 0;
-  let value = 0;
-  for (const ch of clean) {
-    const idx = B32.indexOf(ch);
-    if (idx < 0) continue;
-    value = (value << 5) | idx;
-    bits += 5;
-    if (bits >= 8) {
-      bytes.push((value >>> (bits - 8)) & 0xff);
-      bits -= 8;
-    }
-  }
-  return new Uint8Array(bytes);
-}
-function base32Encode(bytes: Uint8Array): string {
-  let out = "";
-  let bits = 0;
-  let value = 0;
-  for (const b of bytes) {
-    value = (value << 8) | b;
-    bits += 8;
-    while (bits >= 5) {
-      out += B32[(value >>> (bits - 5)) & 31];
-      bits -= 5;
-    }
-  }
-  if (bits > 0) out += B32[(value << (5 - bits)) & 31];
-  return out;
-}
-function randomBase32Secret(): string {
-  const bytes = new Uint8Array(20);
-  crypto.getRandomValues(bytes);
-  return base32Encode(bytes);
-}
-async function totpCode(secret: string, atMs: number): Promise<string> {
-  const counter = Math.floor(atMs / 30000);
-  const msg = new Uint8Array(8);
-  let c = counter;
-  for (let i = 7; i >= 0; i--) {
-    msg[i] = c & 0xff;
-    c = Math.floor(c / 256);
-  }
-  const subtle = crypto.subtle as unknown as {
-    importKey: (f: string, d: unknown, a: unknown, e: boolean, u: string[]) => Promise<CryptoKey>;
-    sign: (a: unknown, k: CryptoKey, d: unknown) => Promise<ArrayBuffer>;
-  };
-  const key = await subtle.importKey(
-    "raw",
-    base32Decode(secret),
-    { name: "HMAC", hash: "SHA-1" },
-    false,
-    ["sign"],
-  );
-  const sig = new Uint8Array(await subtle.sign("HMAC", key, msg));
-  const offset = sig[19]! & 0x0f;
-  const code =
-    (((sig[offset]! & 0x7f) << 24) |
-      ((sig[offset + 1]! & 0xff) << 16) |
-      ((sig[offset + 2]! & 0xff) << 8) |
-      (sig[offset + 3]! & 0xff)) %
-    1000000;
-  return String(code).padStart(6, "0");
-}
-async function totpValid(secret: string, code: string): Promise<boolean> {
-  const clean = code.replace(/\D/g, "");
-  if (clean.length !== 6 || !secret) return false;
-  const now = Date.now();
-  for (const drift of [-30000, 0, 30000]) {
-    if ((await totpCode(secret, now + drift)) === clean) return true;
-  }
-  return false;
-}
-
-/* ---------- Batch 50: Admin PIN (daily second factor) ----------
- * A memorized 6-digit PIN an admin can type instead of opening the
- * Authenticator for every sensitive action. Stored ONLY as a salted
- * PBKDF2-HMAC-SHA256 hash (WebCrypto — portable across runtimes):
+/* ---------- Batch 50/51: Admin PIN (the ONLY second factor) ----------
+ * A memorized 6-digit PIN is the sole second factor for sensitive
+ * admin actions. Stored ONLY as a salted PBKDF2-HMAC-SHA256 hash
+ * (WebCrypto — portable across runtimes):
  * "pbkdf2$<iterations>$<salt-b64>$<hash-b64>" with a fresh 16-byte
  * random salt per PIN. The plaintext PIN is never stored, returned,
- * logged, or included in any payload; backup exports redact the hash
- * exactly like totpSecret. TOTP stays fully in place as the backup /
- * unlock factor — setting or changing a PIN always requires a valid
- * TOTP code (see adminPinAction). */
+ * logged, or included in any payload; backup exports redact the hash.
+ * Batch 51 (owner: "လုံးဝ ဖြုတ် — PIN ပဲ သုံး"): TOTP / Authenticator
+ * was removed ENTIRELY — no code path issues a TOTP secret or accepts
+ * a TOTP code anymore, and migration 0036 cleared every stored
+ * totp_secret / totp_enabled value (the columns remain, always empty).
+ * The first PIN set needs only the security confirmation; a PIN
+ * change additionally requires the current PIN (see adminPinAction).
+ * There is NO self-service PIN recovery: a forgotten PIN is cleared
+ * server-side by Muse at the owner's request. */
 const PIN_PBKDF2_ITERATIONS = 120000;
 
 function bytesToB64(bytes: Uint8Array): string {
@@ -2746,16 +2674,16 @@ async function pinValid(stored: string, pin: string): Promise<boolean> {
   return diff === 0;
 }
 
-/** Batch 50: PIN lockout state for one admin. Failures live in
- *  rate_events under `pin-fail:<playerId>` (same pattern as the TOTP
- *  `totp-fail` key); the failure that reaches the threshold also
- *  writes a `pin-lock:<playerId>` marker row, and the PIN stays
- *  locked for exactly 30 minutes from that marker. Returns the
- *  remaining lock time in ms (0 = not locked). A correct TOTP code
- *  clears BOTH keys, lifting the lock immediately. This is an
- *  ACCOUNT lockout only — there is deliberately NO IP-based blocking
- *  anywhere in the PIN flow; IP protection stays the existing
- *  temporary per-IP rate limiters. */
+/** Batch 50/51: PIN lockout state for one admin. Failures live in
+ *  rate_events under `pin-fail:<playerId>`; the failure that reaches
+ *  the threshold also writes a `pin-lock:<playerId>` marker row, and
+ *  the PIN stays locked for exactly 30 minutes from that marker.
+ *  Returns the remaining lock time in ms (0 = not locked). Batch 51:
+ *  the lock expires ONLY by time — with TOTP removed there is no
+ *  code that clears it early. This is an ACCOUNT lockout only —
+ *  there is deliberately NO IP-based blocking anywhere in the PIN
+ *  flow; IP protection stays the existing temporary per-IP rate
+ *  limiters. */
 const PIN_LOCK_WINDOW_MS = 30 * 60 * 1000;
 const PIN_MAX_FAILS = 3;
 async function pinLockRemainingMs(db: Db, playerId: number): Promise<number> {
@@ -3393,82 +3321,53 @@ async function expireMoneyRequestsInternal(db: Db): Promise<number> {
   return acted;
 }
 
-/** If the acting admin player has 2FA enabled, a valid second factor
- *  is required: the admin's 6-digit PIN when one is set (Batch 50),
- *  otherwise — and always as the backup — a valid TOTP code. */
+/** Batch 51: the second-factor gate for sensitive admin actions.
+ *  The acting admin's 6-digit PIN is the ONLY accepted factor —
+ *  TOTP / Authenticator was removed entirely, so a TOTP code never
+ *  works here. An admin with NO PIN set is blocked outright (no
+ *  bypass, no grace) with the set-a-PIN-first message. 3 wrong PINs
+ *  lock the account's PIN for 30 minutes; the lock expires ONLY by
+ *  time. (The function keeps its Batch ≤50 name — every sensitive
+ *  action already calls it; only the factor changed. The request
+ *  field at the call sites is still named `totp_code` for wire
+ *  compatibility — it now carries the PIN.) The old `totp-fail:`
+ *  rate_events rows are inert history: nothing reads or writes that
+ *  key anymore. */
 async function checkAdmin2fa(
   db: Db,
   actorPlayerId: number,
-  totpCodeInput: string,
+  pinInput: string,
 ): Promise<string | null> {
   if (!actorPlayerId) return "Admin actor မသိပါ — ပြန် login ဝင်ပါ";
   const actor = await getPlayer(db, actorPlayerId);
   if (!actor) return "Admin actor မတွေ့ပါ";
-  // 2FA is enforced whenever the acting admin has it enabled — a valid
-  // PIN or TOTP code is genuinely verified server-side; there is no
-  // bypass flag.
-  if (actor.totpEnabled !== 1 || !actor.totpSecret) return null;
-  const failKey = `totp-fail:${actor.id}`;
-  const LOCK_WINDOW_MS = 15 * 60 * 1000;
-  const MAX_FAILS = 5;
-  // Batch 50: the PIN is tried FIRST when one is set. A correct PIN
-  // clears the PIN failure record. While the PIN is locked (3 wrong
-  // attempts → 30 minutes, see pinLockRemainingMs) the PIN is not
-  // tried at all, but TOTP below still works — and a correct TOTP
-  // code clears the PIN lockout immediately.
   const pinSet = (actor.adminPinHash ?? "") !== "";
+  if (!pinSet)
+    return "PIN မသတ်မှတ်ရသေးပါ — အရေးကြီး action တွေ မလုပ်ခင် Admin → Admin PIN card မှာ PIN (၆ လုံး) အရင် သတ်မှတ်ပါ (no PIN set — set your 6-digit PIN in the Admin PIN card first)";
   const pinKey = `pin-fail:${actor.id}`;
   const pinLockKey = `pin-lock:${actor.id}`;
-  const pinLockMs = pinSet ? await pinLockRemainingMs(db, actor.id) : 0;
-  const pinLocked = pinLockMs > 0;
-  if (pinSet && !pinLocked && (await pinValid(actor.adminPinHash, totpCodeInput))) {
+  const pinLockMs = await pinLockRemainingMs(db, actor.id);
+  if (pinLockMs > 0)
+    return `PIN lock ကျထားပါတယ် — နောက် ${Math.ceil(pinLockMs / 60000)} မိနစ် (30 မိနစ် စောင့်ရမယ်) ကြာမှ ပြန်ကြိုးစားပါ (PIN is locked — wait 30 minutes)`;
+  if (await pinValid(actor.adminPinHash, pinInput)) {
     await clearRateEvents(db, pinKey);
     return null;
   }
-  // H3 (2026-12-08): brute-force throttling. Failures are recorded in
-  // rate_events under `totp-fail:<playerId>`; 5 failures inside 15
-  // minutes lock the admin out of TOTP-gated actions for 15 minutes
-  // (the failures age out of the window). A correct code clears the
-  // failure record immediately. (Unchanged by Batch 50.)
-  const fails = await countRateEvents(db, failKey, LOCK_WINDOW_MS);
-  if (fails >= MAX_FAILS)
-    return "2FA code အကြိမ်များစွာ မှားယွင်းနေပါတယ် — ၁၅ မိနစ် စောင့်ပြီးမှ ပြန်ကြိုးစားပါ (too many wrong 2FA codes — locked out for 15 minutes)";
-  if (!(await totpValid(actor.totpSecret, totpCodeInput))) {
-    await db.insert(schema.rateEvents).values({ key: failKey });
-    if (fails + 1 >= MAX_FAILS)
-      await logAct(db, actor.name, `2FA LOCKOUT: ${MAX_FAILS} wrong TOTP codes in 15 minutes — TOTP-gated actions locked for 15 minutes`);
-    // Batch 50: the same wrong entry also counts against the PIN when
-    // one is set and not already locked — 3 wrong PIN attempts write
-    // the `pin-lock:` marker and lock the PIN for 30 minutes (the
-    // account only; TOTP above is unaffected by the PIN lock).
-    if (pinSet && !pinLocked) {
-      const pinFails = await countRateEvents(db, pinKey, PIN_LOCK_WINDOW_MS);
-      await db.insert(schema.rateEvents).values({ key: pinKey });
-      if (pinFails + 1 >= PIN_MAX_FAILS) {
-        await db.insert(schema.rateEvents).values({ key: pinLockKey });
-        await logAct(db, actor.name, `PIN LOCKOUT: ${PIN_MAX_FAILS} wrong PIN attempts — PIN locked for 30 minutes (TOTP still works)`);
-        return "PIN ၃ ကြိမ် မှားသွားလို့ PIN ကို ၃၀ မိနစ် lock လုပ်ထားပါတယ် — Authenticator code သုံးပါ (PIN locked for 30 minutes after 3 wrong attempts — use your Authenticator code)";
-      }
-    }
-    if (pinSet && pinLocked)
-      return `PIN lock ကျထားပါတယ် (နောက် ${Math.ceil(pinLockMs / 60000)} မိနစ်) — Authenticator code သုံးပါ၊ code မှန်ရင် PIN lock ချက်ချင်း ပွင့်ပါမယ် (PIN is locked — use your Authenticator code; a correct code clears the PIN lock)`;
-    return pinSet
-      ? "PIN / 2FA code မှားနေပါတယ် — PIN (၆ လုံး) သို့မဟုတ် Authenticator code ထည့်ပါ"
-      : "Admin 2FA code မှားနေပါတယ် — Authenticator app ထဲက ၆ လုံး code ထည့်ပါ";
+  // Wrong PIN: record the failure; the 3rd failure inside the window
+  // writes the `pin-lock:` marker and locks the PIN for 30 minutes.
+  const pinFails = await countRateEvents(db, pinKey, PIN_LOCK_WINDOW_MS);
+  await db.insert(schema.rateEvents).values({ key: pinKey });
+  if (pinFails + 1 >= PIN_MAX_FAILS) {
+    await db.insert(schema.rateEvents).values({ key: pinLockKey });
+    await logAct(db, actor.name, `PIN LOCKOUT: ${PIN_MAX_FAILS} wrong PIN attempts — PIN locked for 30 minutes`);
+    return "PIN ၃ ကြိမ် မှားသွားလို့ PIN ကို ၃၀ မိနစ် lock လုပ်ထားပါတယ် — 30 မိနစ် စောင့်ရမယ် (PIN locked for 30 minutes after 3 wrong attempts)";
   }
-  if (fails > 0) await clearRateEvents(db, failKey);
-  // Batch 50: a correct TOTP code is the PIN unlock — it clears the
-  // PIN failure record AND the lock marker immediately.
-  if (pinSet) {
-    await clearRateEvents(db, pinKey);
-    await clearRateEvents(db, pinLockKey);
-  }
-  return null;
+  return "PIN မှားနေပါတယ် — PIN (၆ လုံး) မှန်အောင် ထည့်ပါ";
 }
 
 /** Count rate_events rows for one key inside a window WITHOUT recording
- *  a new event — the read half shared by rateLimit and the TOTP-failure
- *  lockout (H3). Uses the (key, created_at) index from migration 0024
+ *  a new event — the read half shared by rateLimit and the PIN-failure
+ *  lockout. Uses the (key, created_at) index from migration 0024
  *  instead of the old full-table scan (H6). */
 async function countRateEvents(db: Db, key: string, windowMs: number): Promise<number> {
   const since = new Date(Date.now() - windowMs);
@@ -3479,8 +3378,8 @@ async function countRateEvents(db: Db, key: string, windowMs: number): Promise<n
   return rows.length;
 }
 
-/** Delete every rate_events row for one key (e.g. clearing a TOTP
- *  failure record after a successful code). */
+/** Delete every rate_events row for one key (e.g. clearing a PIN
+ *  failure record after a successful PIN). */
 async function clearRateEvents(db: Db, key: string): Promise<void> {
   await db.delete(schema.rateEvents).where(eq(schema.rateEvents.key, key));
 }
@@ -5092,7 +4991,7 @@ async function refundMatch(
 /** Batch 21 (B): dispute resolution core — the post-gate logic of the
  *  resolveDispute action, shared verbatim with the Telegram dsp
  *  callback. Callers own their gates (the action: role + confirm +
- *  TOTP; the callback: host secret + configured chat id). A match that
+ *  PIN; the callback: host secret + configured chat id). A match that
  *  is no longer disputed returns !ok with ZERO money movement, so a
  *  second tap / double delivery can never settle or refund twice —
  *  settleMatch / refundMatch are themselves claim-guarded as well. */
@@ -5600,7 +5499,7 @@ async function matchOut(
 }
 
 /** base64(HMAC-SHA1(secret, message)) — the coturn REST / time-limited
- *  credential signature (M1). Uses WebCrypto like totpCode above. */
+ *  credential signature (M1). Uses WebCrypto like pinHash above. */
 async function hmacSha1Base64(secret: string, message: string): Promise<string> {
   const subtle = crypto.subtle as unknown as {
     importKey: (f: string, d: unknown, a: unknown, e: boolean, u: string[]) => Promise<CryptoKey>;
@@ -5956,7 +5855,7 @@ function settingsOut(s: Record<string, string>, adminView = false) {
 
 /* ---------- Money decision core (shared by dashboard + Telegram) ----------
  * Authorization lives in the CALLERS (dashboard actions verify Owner +
- * confirmation + TOTP; the Telegram callback verifies the configured chat
+ * confirmation + PIN; the Telegram callback verifies the configured chat
  * id). These helpers own the state machine only: atomic pending->decided
  * claims make every money movement happen exactly once, whichever surface
  * decides first. */
@@ -10170,7 +10069,7 @@ export const Actions = {
       if (auth.error || !auth.actor) return { ok: false, error: auth.error ?? AUTH_ERR };
       // Resolving a dispute MOVES the pot (settle or refund), so on top of
       // the staff role gate it needs the standard money gate: explicit
-      // security confirmation + TOTP (when the actor has 2FA enabled).
+      // security confirmation + the Admin PIN (Batch 51: PIN-only gate).
       if (!args.confirmed)
         return { ok: false, error: "Dispute ဆုံးဖြတ်ရန် security confirmation လိုပါတယ်" };
       const err2fa = await checkAdmin2fa(db, auth.actor.id, args.totp_code);
@@ -10565,8 +10464,8 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const fail = (error: string) => ({ ok: false, error, txn_code: "" });
       // Wallet decisions are Owner/Admin (Batch 16: fixed admin Gmail
-      // Owner, or a granted Admin) + confirmation, plus a real TOTP check
-      // when the actor has 2FA enabled. The state
+      // Owner, or a granted Admin) + confirmation, plus the Admin PIN check
+      // (Batch 51: an actor with no PIN set is blocked outright). The state
       // machine itself lives in decidePurchaseInternal (shared with the
       // Telegram callback path, which authenticates by chat id instead).
       const auth = await requireOwnerOrAdmin(db, args.actor_player_id, args.session_token);
@@ -10820,7 +10719,7 @@ export const Actions = {
     response: z.object({ ok: z.boolean(), error: z.string() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
-      // Same gates as decidePurchase: Owner/Admin + confirmation + TOTP.
+      // Same gates as decidePurchase: Owner/Admin + confirmation + PIN.
       const auth = await requireOwnerOrAdmin(db, args.actor_player_id, args.session_token);
       if (auth.error || !auth.actor) return { ok: false, error: auth.error ?? AUTH_ERR };
       if (!args.confirmed) return { ok: false, error: "ငွေထုတ် ဆုံးဖြတ်ရန် security confirmation လိုပါတယ်" };
@@ -11046,7 +10945,7 @@ export const Actions = {
     response: z.object({ ok: z.boolean(), error: z.string() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
-      // Same gates as decideWithdraw: Owner/Admin + confirmation + TOTP.
+      // Same gates as decideWithdraw: Owner/Admin + confirmation + PIN.
       const auth = await requireOwnerOrAdmin(db, args.actor_player_id, args.session_token);
       if (auth.error || !auth.actor) return { ok: false, error: auth.error ?? AUTH_ERR };
       if (!args.confirmed) return { ok: false, error: "Diamond order ဆုံးဖြတ်ရန် security confirmation လိုပါတယ်" };
@@ -11292,7 +11191,7 @@ export const Actions = {
   /* Wizard art slots (Batch 10): the 7 Batch 9 baked wizard images
    * (3 mode cards + 4 role medallions) become admin-replaceable,
    * following the slideshow pattern exactly — Owner/Admin (Batch 16),
-   * security confirmation + TOTP, validated image, timestamped blob key
+   * security confirmation + PIN, validated image, timestamped blob key
    * (so the URL changes on every replacement = cache-busting). Empty
    * setting = the baked bundle crop is shown as the default. */
   uploadWizardArt: defineAction({
@@ -11389,7 +11288,7 @@ export const Actions = {
 
   /* Feature batch: Home art — the home header background and the six
    * home tile backgrounds, admin-replaceable exactly like the wizard
-   * art (Owner/Admin + security confirmation + TOTP). Empty slot =
+   * art (Owner/Admin + security confirmation + PIN). Empty slot =
    * the bundled image is the default; delete restores the default. */
   uploadHomeArt: defineAction({
     description: "Staff action: upload replacement art for a home-screen slot (header or one of the six tiles).",
@@ -11486,7 +11385,7 @@ export const Actions = {
   /* Batch 31: page art — the other pages' backgrounds + banner, and the
    * leaderboard board's background image. Same gate and discipline as
    * uploadHomeArt / deleteHomeArt: Owner/Admin + security confirmation
-   * + TOTP, validateImage, blob storage with old-blob cleanup. Empty
+   * + PIN, validateImage, blob storage with old-blob cleanup. Empty
    * slot = the bundled default image. */
   uploadPageArt: defineAction({
     description: "Staff action: upload replacement art for a page slot (challenge / tournament / diamond / wallet / chat / leaderboard backgrounds + banner).",
@@ -11583,7 +11482,7 @@ export const Actions = {
   }),
 
   /* Batch 31: leaderboard board frame color. Same gate as the art
-   * actions: Owner/Admin + security confirmation + TOTP. The color is
+   * actions: Owner/Admin + security confirmation + PIN. The color is
    * a #rrggbb hex string; "" clears it back to the default frame. */
   setLeaderboardFrameColor: defineAction({
     description: "Staff action: set the leaderboard board frame color (#rrggbb hex, empty = default frame).",
@@ -11617,7 +11516,7 @@ export const Actions = {
    * that loops quietly in the player app. Tracks are blobs; the
    * playlist itself is the bgm_tracks setting (JSON {key, url, name}).
    * Same gate as the slideshow / wizard-art actions: Owner/Admin +
-   * security confirmation + TOTP. */
+   * security confirmation + PIN. */
   uploadBgmTrack: defineAction({
     description: "Staff action: upload a background-music track (MP3/OGG/M4A/WAV, max 12MB, up to 10 tracks).",
     request: z.object({
@@ -11910,7 +11809,7 @@ export const Actions = {
 
   // Batch 35 (Item 4): permanently delete a tournament — Admin could
   // create but never delete one. Gate: Owner/Admin + explicit security
-  // confirmation + TOTP, and the deletion is written to the activity
+  // confirmation + PIN, and the deletion is written to the activity
   // log. The caller chooses whether entry fees are refunded: with
   // refund ON, every entry that actually paid is credited back in the
   // SAME currency it paid with (coins → balance + coin ledger, Points
@@ -13816,7 +13715,7 @@ session_token: z.string().default(""),
       // H3: a perm_ban outcome is exactly as powerful as adminPlayerAction's
       // perm_ban, so it carries the SAME gate — Owner/Admin (Batch 16:
       // fixed-Gmail Owner or a granted Admin) + security confirmation +
-      // TOTP. Moderators keep the lesser report outcomes
+      // PIN. Moderators keep the lesser report outcomes
       // (warning / temp_ban) without it.
       // Batch 28: "uphold" is a MONEY outcome (it decides who receives
       // the held coins), so it carries exactly the same gate.
@@ -13932,7 +13831,7 @@ session_token: z.string().default(""),
   // winner_id is the winning side's LEADER player id (exactly the value
   // resolveDispute takes), −1 = draw, 0 = refund both. The gate is the
   // dispute money gate at Owner/Admin level: requireOwnerOrAdmin +
-  // explicit confirmation + TOTP.
+  // explicit confirmation + PIN.
   //   - Match still "disputed": the decision runs through
   //     resolveDisputeInternal, so the settle / draw / refund is
   //     byte-for-byte the Dispute screen's behaviour.
@@ -14644,7 +14543,7 @@ session_token: z.string().default(""),
         "challenge_min_stake_coins",
         "kpay_phone", "wave_phone", "kpay_name", "wave_name",
         // Feature batch: cashback + VIP fee rates move money exactly
-        // like the fee keys — same confirmation + TOTP treatment.
+        // like the fee keys — same confirmation + PIN treatment.
         "cashback_percent", "cashback_winner_share_percent",
         "vip_pro_matches", "vip_elite_matches",
         "vip_basic_rate", "vip_pro_rate", "vip_elite_rate",
@@ -15425,17 +15324,19 @@ session_token: z.string().default(""),
     },
   }),
 
+  // Batch 51: TOTP / Authenticator was removed ENTIRELY (owner:
+  // "လုံးဝ ဖြုတ် — PIN ပဲ သုံး"). This action remains ONLY as a stub so
+  // a stale client calling it gets a clear "removed" answer instead
+  // of an unknown-action failure — it never issues a secret or an
+  // otpauth URL and never accepts a code. The Admin PIN
+  // (adminPinAction) is the only second factor.
   totpAction: defineAction({
-    description: "Set up, enable, disable, or verify two-factor authentication (TOTP) for staff accounts.",
+    description: "Removed in Batch 51: TOTP/Authenticator no longer exists; always returns a removed error. The Admin PIN is the only second factor.",
     request: z.object({
       action: z.enum(["setup", "enable", "disable"]),
       player_id: z.number(),
       session_token: z.string().default(""),
       code: z.string().default(""),
-      // M7 (2026-12-08): a RE-setup (a secret already exists) requires
-      // confirmed=true; a valid code from the EXISTING secret is also
-      // required only while 2FA is enabled (Batch 48: a stale secret
-      // with 2FA off needs confirmation only).
       confirmed: z.boolean().default(false),
     }),
     response: z.object({
@@ -15445,115 +15346,30 @@ session_token: z.string().default(""),
       otpauth_url: z.string(),
       enabled: z.boolean(),
     }),
-    async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
-      const p = await playerBySession(db, args.player_id, args.session_token);
-      if (!p) return { ok: false, error: AUTH_ERR, secret: "", otpauth_url: "", enabled: false };
-      const fail = (error: string) => ({
-        ok: false, error, secret: "", otpauth_url: "", enabled: p.totpEnabled === 1,
-      });
-      if (!["owner", "admin", "moderator", "support"].includes(effectiveRole(p)))
-        return fail("2FA ကို admin role ရှိသူတွေပဲ သုံးနိုင်ပါတယ်");
-      if (args.action === "setup") {
-        if (p.totpEnabled === 1) return fail("2FA ဖွင့်ထားပြီးသားပါ — အရင် ပိတ်ပြီးမှ အသစ် setup လုပ်ပါ");
-        // M7 (2026-12-08): setup attempts are rate-limited per player
-        // (5/hour) so the endpoint cannot be used to churn secrets.
-        const rlSetup = await rateLimit(db, `totp-setup:${p.id}`, 5, 60 * 60 * 1000);
-        if (rlSetup) return fail(rlSetup);
-        // M7: RE-setup — a secret already exists (e.g. setup started but
-        // never enabled, or a secret left over from a disabled cycle
-        // that kept one). Replacing it requires the security
-        // confirmation PLUS a currently-valid code from the EXISTING
-        // secret, so a hijacked session alone cannot silently swap in
-        // an attacker-controlled authenticator.
-        // Batch 48: the old-code requirement applies ONLY while 2FA is
-        // ENABLED (totpEnabled === 1) — then the stored secret is live
-        // and must prove itself. When 2FA is OFF the stored secret is
-        // inert (nothing enforces TOTP), so a stale secret from an
-        // unfinished setup must not demand a code that may not exist in
-        // any Authenticator; confirmation alone gates the replacement,
-        // exactly like first-time setup (which never needs a code).
-        const isReSetup = (p.totpSecret ?? "") !== "";
-        if (isReSetup) {
-          if (!args.confirmed)
-            return fail("2FA secret အသစ် ပြန်ထုတ်ရန် security confirmation လိုပါတယ် — အရင် secret ရှိပြီးသားပါ (re-setup needs confirmation)");
-          if (p.totpEnabled === 1 && !(await totpValid(p.totpSecret, args.code)))
-            return fail("လက်ရှိ 2FA code မှန်ရပါမယ် — အရင် Authenticator ထဲက ၆ လုံး code ထည့်ပါ (re-setup needs a valid code from the existing secret)");
-        }
-        const secret = randomBase32Secret();
-        await db
-          .update(schema.players)
-          .set({ totpSecret: secret })
-          .where(eq(schema.players.id, p.id));
-        const url = `otpauth://totp/MLBB%20Platform:${encodeURIComponent(p.name)}?secret=${secret}&issuer=MLBB%20Platform`;
-        await logAct(db, p.name, isReSetup
-          ? (p.totpEnabled === 1
-            ? "2FA RE-SETUP: existing secret replaced (confirmed + valid current code)"
-            : "2FA RE-SETUP: stale secret from unfinished setup replaced (confirmed; 2FA was off, no old code)")
-          : "2FA setup started");
-        if (isReSetup) {
-          // Alert the Owner chat — a re-setup is exactly the moment an
-          // account takeover would try to lock the real owner out.
-          const sMap = await getSettingsMap(db);
-          await telegramSend(
-            sMap,
-            `🔐 Fight for Legendary — 2FA re-setup သတိပေးချက်\n${p.name} က 2FA secret အသစ် ပြန်ထုတ်ပါတယ် (အရင် secret အစားထိုးပြီး)။ သင် မဟုတ်ရင် ချက်ချင်း စစ်ဆေးပါ။`,
-          ).catch(() => ({ sent: false, error: "" }));
-        }
-        return { ok: true, error: "", secret, otpauth_url: url, enabled: false };
-      }
-      if (args.action === "enable") {
-        if (!p.totpSecret) return fail("အရင် Setup လုပ်ပါ");
-        if (!(await totpValid(p.totpSecret, args.code)))
-          return fail("Code မှားနေပါတယ် — Authenticator ထဲက လက်ရှိ ၆ လုံး code ထည့်ပါ");
-        await db
-          .update(schema.players)
-          .set({ totpEnabled: 1 })
-          .where(eq(schema.players.id, p.id));
-        await logAct(db, p.name, "2FA enabled");
-        // Batch 46 (audit Part 2 §3): enabling 2FA is a security-state
-        // change — revoke every OTHER session for this player so a
-        // stolen session elsewhere dies here. The current session is
-        // kept so the admin is not logged out mid-flow.
-        await db
-          .delete(schema.sessions)
-          .where(and(eq(schema.sessions.playerId, p.id), ne(schema.sessions.token, args.session_token)));
-        await logAct(db, p.name, "2FA enabled — other sessions revoked");
-        ctx.invalidateQueries();
-        return { ok: true, error: "", secret: "", otpauth_url: "", enabled: true };
-      }
-      // disable
-      if (p.totpEnabled === 1 && !(await totpValid(p.totpSecret, args.code)))
-        return fail("2FA ပိတ်ရန် လက်ရှိ code မှန်ရပါမယ်");
-      await db
-        .update(schema.players)
-        .set({ totpEnabled: 0, totpSecret: "" })
-        .where(eq(schema.players.id, p.id));
-      await logAct(db, p.name, "2FA disabled");
-      // Batch 46 (audit Part 2 §3): disabling 2FA is a security-state
-      // change — revoke every OTHER session for this player so a
-      // stolen session elsewhere dies here. The current session is
-      // kept so the admin is not logged out mid-flow.
-      await db
-        .delete(schema.sessions)
-        .where(and(eq(schema.sessions.playerId, p.id), ne(schema.sessions.token, args.session_token)));
-      await logAct(db, p.name, "2FA disabled — other sessions revoked");
-      ctx.invalidateQueries();
-      return { ok: true, error: "", secret: "", otpauth_url: "", enabled: false };
+    async handler() {
+      return {
+        ok: false,
+        error: "Authenticator (TOTP) ကို လုံးဝ ဖယ်လိုက်ပါပြီ — PIN ပဲ သုံးပါ (Authenticator was removed — use your Admin PIN only)",
+        secret: "",
+        otpauth_url: "",
+        enabled: false,
+      };
     },
   }),
 
   adminPinAction: defineAction({
-    description: "Set or change the acting admin's own 6-digit PIN (requires the security confirmation plus a valid TOTP code; the PIN is stored only as a salted hash).",
+    description: "Set or change the acting admin's own 6-digit PIN — the only second factor (Batch 51). First set needs the security confirmation only; a change also needs the current PIN. Stored only as a salted hash.",
     request: z.object({
       action: z.enum(["set"]),
       player_id: z.number(),
       session_token: z.string().default(""),
       pin: z.string().default(""),
-      // The TOTP code authorizing the set/change — a stolen session
-      // alone can never set a PIN. This is also the ONLY reset path
-      // for a forgotten PIN (set a new one with a valid TOTP code).
-      code: z.string().default(""),
+      // Batch 51: the CURRENT PIN, required only when a PIN is already
+      // set (a change). A first set needs no old PIN — the security
+      // confirmation alone gates it. There is no TOTP gate anymore
+      // and no self-service reset: a forgotten PIN is cleared
+      // server-side by Muse at the owner's request.
+      old_pin: z.string().default(""),
       confirmed: z.boolean().default(false),
     }),
     response: z.object({
@@ -15576,31 +15392,30 @@ session_token: z.string().default(""),
         return fail("Admin PIN ကို admin role ရှိသူတွေပဲ သုံးနိုင်ပါတယ်");
       if (!args.confirmed)
         return fail("PIN သတ်မှတ်ရန် security confirmation လိုပါတယ် — အရင် confirmation ကို ဖွင့်ပါ");
-      // The PIN only ever rides on top of TOTP: without 2FA enabled
-      // there is nothing for the PIN to unlock, and no way to prove
-      // the TOTP code this action demands.
-      if (p.totpEnabled !== 1 || !p.totpSecret)
-        return fail("PIN မသတ်မှတ်မီ အရင် 2FA (Google Authenticator) ဖွင့်ပါ — PIN သတ်မှတ်ရန် TOTP code လိုပါတယ်");
-      // Same per-player attempt budget as TOTP setup (5/hour).
+      // Same per-player attempt budget as before (5/hour) — it also
+      // bounds old-PIN guesses on the change path.
       const rlPin = await rateLimit(db, `pin-set:${p.id}`, 5, 60 * 60 * 1000);
       if (rlPin) return fail(rlPin);
-      if (!(await totpValid(p.totpSecret, args.code)))
-        return fail("TOTP code မှားနေပါတယ် — PIN သတ်မှတ်/ပြောင်းရန် လက်ရှိ Authenticator code (၆ လုံး) မှန်ရပါမယ်");
       const pin = (args.pin ?? "").trim();
       if (!/^\d{6}$/.test(pin))
         return fail("PIN က ဂဏန်း ၆ လုံး အတိအကျ ဖြစ်ရပါမယ်");
       const hadPin = (p.adminPinHash ?? "") !== "";
+      // Batch 51: a CHANGE must prove the current PIN. A wrong old
+      // PIN is rejected here (and the 5/hour budget above bounds
+      // retries); a first set has nothing to prove.
+      if (hadPin && !(await pinValid(p.adminPinHash, args.old_pin ?? "")))
+        return fail("လက်ရှိ PIN မှားနေပါတယ် — PIN ပြောင်းရန် လက်ရှိ PIN (၆ လုံး) မှန်အောင် ထည့်ပါ");
       await db
         .update(schema.players)
         .set({ adminPinHash: await pinHash(pin) })
         .where(eq(schema.players.id, p.id));
       // A freshly set PIN starts clean: any old failure record / lock
-      // marker belongs to the forgotten PIN, not the new one.
+      // marker belongs to the old PIN, not the new one.
       await clearRateEvents(db, `pin-fail:${p.id}`);
       await clearRateEvents(db, `pin-lock:${p.id}`);
       // The PIN value and its hash are NEVER logged — only the fact
-      // of the change, like the 2FA setup/enable lines.
-      await logAct(db, p.name, hadPin ? "Admin PIN changed (TOTP-verified)" : "Admin PIN set (TOTP-verified)");
+      // of the change.
+      await logAct(db, p.name, hadPin ? "Admin PIN changed (old PIN verified)" : "Admin PIN set (confirmation only)");
       ctx.invalidateQueries();
       return { ok: true, error: "", pin_set: true, pin_lock_minutes: 0 };
     },
@@ -15709,7 +15524,7 @@ session_token: z.string().default(""),
       const db = ctx.db<typeof schema>();
       const fail = (error: string) => ({ ok: false, error, code: "", payload: "", size_bytes: 0 });
       // Backup AND restore are Owner-only: fixed admin Gmail, verified by
-      // server session + DB role, plus confirmation and real TOTP (when on).
+      // server session + DB role, plus confirmation and the Admin PIN.
       const auth = await requireOwner(db, args.actor_player_id, args.session_token);
       if (auth.error || !auth.actor) return fail(auth.error ?? AUTH_ERR);
       const actorName = auth.actor.name;
@@ -16226,13 +16041,13 @@ session_token: z.string().default(""),
    * lookupPlayer: Owner/Admin search by player name (partial,
    * case-insensitive, up to 10 matches) or numeric ID (exact). Returns
    * the admin detail card — Gmail / Google link, role, status, coins,
-   * points, TOTP, push subscription COUNT (never endpoints/keys),
+   * points, PIN state, push subscription COUNT (never endpoints/keys),
    * created + last seen. totpSecret / googleSub / push endpoints are
    * never in any response. Moderators keep adminSearchPlayers; this
    * action is Owner/Admin only.
    *
    * deletePlayer: PERMANENTLY delete a player account (Owner/Admin +
-   * security confirmation + TOTP). This is NOT a ban: no status is set
+   * security confirmation + PIN). This is NOT a ban: no status is set
    * and nothing is added to any ban list — the row is fully removed so
    * the same Google account can re-register fresh. Balance + points
    * are forfeited and the deletion is logged with the amounts.
@@ -16242,7 +16057,7 @@ session_token: z.string().default(""),
    * an open/matched challenge, locked/held coins, pending money
    * requests, or a team they lead. */
   lookupPlayer: defineAction({
-    description: "Staff action (Batch 32): look up a player account by name (partial, case-insensitive) or numeric ID (exact) — admin detail incl. Gmail, TOTP, push subscription count, last seen. Owner/Admin only.",
+    description: "Staff action (Batch 32): look up a player account by name (partial, case-insensitive) or numeric ID (exact) — admin detail incl. Gmail, PIN state, push subscription count, last seen. Owner/Admin only.",
     request: z.object({
       query: z.string().max(60).default(""),
       actor_player_id: z.number().default(0),
@@ -16305,7 +16120,7 @@ session_token: z.string().default(""),
   }),
 
   deletePlayer: defineAction({
-    description: "Staff action (Batch 32): permanently delete a player account (NOT a ban — the same Google account can re-register). Owner/Admin + security confirmation + TOTP. Balance/points are forfeited and logged.",
+    description: "Staff action (Batch 32): permanently delete a player account (NOT a ban — the same Google account can re-register). Owner/Admin + security confirmation + PIN. Balance/points are forfeited and logged.",
     request: z.object({
       player_id: z.number(),
       actor_player_id: z.number().default(0),
@@ -16507,11 +16322,11 @@ session_token: z.string().default(""),
    * the account after a withdrawal. NULL = the global
    * withdraw_min_coins rule applies; a set value overrides it,
    * including 0 (drain fully). Same discipline as deletePlayer:
-   * Owner/Admin + security confirmation + TOTP, and the fixed Owner
+   * Owner/Admin + security confirmation + PIN, and the fixed Owner
    * account can never be targeted. requestWithdraw enforces it
    * server-side; the client only mirrors it for the max hint. */
   setPlayerMinKeep: defineAction({
-    description: "Staff action (Batch 47): set or clear (null) a player's per-player minimum balance to keep after withdrawal, overriding the global withdraw_min_coins keep rule. Owner/Admin + security confirmation + TOTP.",
+    description: "Staff action (Batch 47): set or clear (null) a player's per-player minimum balance to keep after withdrawal, overriding the global withdraw_min_coins keep rule. Owner/Admin + security confirmation + PIN.",
     request: z.object({
       player_id: z.number(),
       actor_player_id: z.number().default(0),
@@ -16724,7 +16539,7 @@ session_token: z.string().default(""),
    * month's snapshot (a deliberate, documented write inside this one
    * read action) so saved entries exist without a manual save step;
    * later calls refresh the payload but keep the original created_at.
-   * deleteMonthlyReport: Owner/Admin + confirm + TOTP; the server
+   * deleteMonthlyReport: Owner/Admin + confirm + PIN; the server
    * refuses unless the entry's created_at is older than 10 days. */
   getMonthlySummary: defineAction({
     description: "Staff action (Batch 39): monthly summary (လချုပ်) for one Asia/Yangon calendar month — new players (with probe count), completed matches, total platform fee and stake volume — plus the saved monthly-report snapshots. Owner/Admin only; also upserts the month's snapshot.",
@@ -16837,7 +16652,7 @@ session_token: z.string().default(""),
   }),
 
   deleteMonthlyReport: defineAction({
-    description: "Staff action (Batch 39): delete a saved monthly report (လချုပ်) snapshot. Owner/Admin + security confirmation + TOTP; the server refuses unless the entry is older than 10 days.",
+    description: "Staff action (Batch 39): delete a saved monthly report (လချုပ်) snapshot. Owner/Admin + security confirmation + PIN; the server refuses unless the entry is older than 10 days.",
     request: z.object({
       id: z.number(),
       actor: z.string().default("admin"),
@@ -16868,5 +16683,6 @@ session_token: z.string().default(""),
       return { ok: true, error: "" };
     },
   }),
+
 
 } satisfies ActionsModule;

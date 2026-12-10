@@ -58,15 +58,21 @@ export const players = sqliteTable("players", {
   referredById: integer("referred_by_id"),
   googleSub: text("google_sub").notNull().default(""),
   email: text("email").notNull().default(""),
+  /** Batch 51: LEGACY columns, kept but permanently empty — TOTP /
+   *  Authenticator was removed entirely (owner: "လုံးဝ ဖြုတ် — PIN ပဲ
+   *  သုံး"). Migration 0036 cleared every stored value; no code path
+   *  writes or reads them as a factor anymore. Do not drop the
+   *  columns (old backups still carry them). */
   totpSecret: text("totp_secret").notNull().default(""),
   totpEnabled: integer("totp_enabled").notNull().default(0),
-  /** Batch 50: the acting admin's memorized 6-digit PIN, stored ONLY
-   *  as a salted PBKDF2 hash ("pbkdf2$<iterations>$<salt>$<hash>",
-   *  base64 parts) — never plaintext, never reversible, never
-   *  returned to any client, never logged, redacted in backup
-   *  exports. "" = no PIN set (checkAdmin2fa then behaves exactly as
-   *  before: TOTP only). Set/changed only via adminPinAction with a
-   *  valid TOTP code + security confirmation. */
+  /** Batch 50/51: the acting admin's memorized 6-digit PIN — the ONLY
+   *  second factor — stored ONLY as a salted PBKDF2 hash
+   *  ("pbkdf2$<iterations>$<salt>$<hash>", base64 parts) — never
+   *  plaintext, never reversible, never returned to any client, never
+   *  logged, redacted in backup exports. "" = no PIN set (checkAdmin2fa
+   *  then BLOCKS sensitive actions until a PIN is set). Set via
+   *  adminPinAction with the security confirmation only; changed with
+   *  confirmation + the current PIN. No self-service reset. */
   adminPinHash: text("admin_pin_hash").notNull().default(""),
   suspicious: integer("suspicious").notNull().default(0),
   suspiciousReason: text("suspicious_reason").notNull().default(""),
