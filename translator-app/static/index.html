@@ -753,7 +753,9 @@
       <input type="password" id="authPass" placeholder="password" autocomplete="current-password" style="width:100%;padding:10px;border-radius:8px;box-sizing:border-box">
       <div class="row">
         <button class="ghost" id="loginBtn"><span data-i18n="k10">ဝင်မယ်</span></button>
+        <button class="ghost" id="registerBtn">📝 အကောင့် အသစ် ဖွင့်မယ်</button>
       </div>
+      <p class="hint">အကောင့် မရှိသေးရင် username + password ထည့်ပြီး «အကောင့် အသစ် ဖွင့်မယ်» နှိပ်ပါ — တန်းဝင်သွားပါမယ်။</p>
       <div class="row">
         <button class="ghost" id="resetToggle"><span data-i18n="k347">🔑 code နဲ့ password အသစ် သတ်မှတ်မယ်</span></button>
       </div>
@@ -787,6 +789,29 @@
     </div>
   </div>
 
+  <!-- Build 298: customer credit top-up. Shown to logged-in
+       non-admins (loadMe toggles `show`); packages come from
+       /api/plans, pay text + QR from the existing /api/pay-info
+       + /pay-qr.png (loadPayQr fills #payText/#payQr). -->
+  <div class="card" id="topupCard">
+    <h3 style="margin-top:0">💰 Credit ဖြည့်မယ်</h3>
+    <p class="hint">🎬 Video ၁ မိနစ် = 40 credits (200 ကျပ်) — ပြီးမှပဲ ဖြတ်ပါတယ်။ Package ရွေး၊ ငွေလွှဲပြီး screenshot တင်ပါ — admin စစ်ပြီး credit ထည့်ပေးပါမယ်။</p>
+    <div class="chips" id="topupPkgs"></div>
+    <p class="hint" id="payText"></p>
+    <div class="qrBox" id="payQrBox" style="display:none">
+      <div class="an">📷 ငွေလွှဲ QR</div>
+      <img id="payQr" alt="" style="display:none;max-width:240px;width:100%">
+    </div>
+    <label>ငွေလွှဲ screenshot (proof)
+      <input type="file" id="topupProof" accept="image/*">
+    </label>
+    <p class="err" id="topupErr"></p>
+    <p class="hint" id="topupMsg" style="display:none"></p>
+    <button id="topupBtn">💰 Credit ဖြည့်ရန် တောင်းဆိုမယ်</button>
+    <h4 style="margin:14px 0 4px">📋 ကျွန်တော့် တောင်းဆိုမှုများ</h4>
+    <div id="topupMine"><p class="hint">…</p></div>
+  </div>
+
   <div class="card" id="setupCard">
     <h3 style="margin-top:0"><span data-i18n="k20">📝 အကောင့် ပြင်ဆင်ပေးပါ</span></h3>
     <p class="hint"><span data-i18n="k21">Google နဲ့ ဝင်ထားတဲ့ အကောင့် အသစ် မို့လို့ username နဲ့ password တစ်ခါ သတ်မှတ်ပေးပါ — နောက်ပိုင်း ဒီ username / password နဲ့လည်း ဝင်နိုင်ပြီး၊ Telegram ချိတ်ရာမှာလည်း ဒီ username ကို သုံးပါမယ်။ ပြီးမှ video ထုတ်လို့ရပါမယ်။</span></p>
@@ -803,6 +828,9 @@
     <input id="adminQ" placeholder="username ရိုက်ရှာပါ (အနည်းဆုံး ၂ လုံး)" style="width:100%;padding:10px;border-radius:8px;box-sizing:border-box" data-i18n-ph="p4">
     <p class="hint"><span data-i18n="k24">username ရိုက်ရှာရင် အဲဒီ လူ အတွက် လုပ်လို့ရတာတွေ ပေါ်လာမယ် — credit ပေး/နှုတ် · ပိတ်/ဖွင့် · password ပြင် · TG ချိတ် · job + credit မှတ်တမ်း</span></p>
     <div id="adminResults" style="margin-top:8px"></div>
+    <!-- Build 298: pending credit top-ups awaiting approval. -->
+    <h4 style="margin:14px 0 4px">💰 Credit ဖြည့် တောင်းဆိုမှုများ</h4>
+    <div id="adminTopups"><p class="hint">…</p></div>
     <div id="apiPanel">
       <h4 style="margin:10px 0 4px"><span data-i18n="k31">⏱ အဆင့်လိုက် ကြာချိန် — ပျမ်းမျှ (နောက်ဆုံး ပြီးဆုံး job 50)</span></h4>
       <div id="timingStats"><p class="hint">…</p></div>
@@ -2649,6 +2677,12 @@ function wizSummaryRender() {
     lines.push(T("🎙 အသံ: ") + (selVoice.label || W.voice));
     lines.push(T("⏩ အရှိန်: ") + Number(W.speed).toFixed(1) + "×");
   }
+  // Build 298: customers see the price + their balance in the
+  // summary before starting; admins are never charged.
+  if (ME && ME.role !== "admin")
+    lines.push("💰 ၁ မိနစ် = 40 credits (200 ကျပ်) · လက်ကျန် "
+      + (ME.credits != null ? ME.credits : "?") + " credits"
+      + " — ပြီးမှပဲ ဖြတ်ပါတယ်");
   $("wizSummary").textContent = lines.join("\n");
 }
 wizShow();
@@ -3787,6 +3821,7 @@ $("tgSave").onclick = async () => {
 
 };
 $("loginBtn").addEventListener("click", () => authPost("/api/auth/login"));
+$("registerBtn").addEventListener("click", () => authPost("/api/auth/register"));
 $("resetToggle").addEventListener("click", () => {
   const b = $("resetBlock");
   b.style.display = b.style.display === "none" ? "" : "none";
@@ -4461,6 +4496,136 @@ $("setToggle").onclick = () => {
   // card hidden by a transient init-time failure comes back.
   if (open) loadAllSettings();
 };
+/* ---------- Build 298: credit top-up (customer + admin) ---------- */
+let TOPUP_PKG = null;
+const TOPUP_STATUS = {pending: "⏳ စောင့်နေတယ်", approved: "✅ အတည်ပြုပြီး",
+                      rejected: "❌ အတည်မပြုပါ"};
+async function loadTopup() {
+  try {
+    const r = await (await fetch("/api/plans")).json();
+    const box = $("topupPkgs");
+    box.innerHTML = "";
+    (r.packages || []).forEach(pkg => {
+      const b = document.createElement("button");
+      b.className = "chip" + (TOPUP_PKG === pkg.kyat ? " on" : "");
+      b.textContent = pkg.kyat.toLocaleString() + " ကျပ် → "
+        + pkg.credits.toLocaleString() + " credits";
+      b.onclick = () => {
+        TOPUP_PKG = pkg.kyat;
+        box.querySelectorAll(".chip").forEach(c =>
+          c.classList.toggle("on", c === b));
+      };
+      box.appendChild(b);
+    });
+    if (TOPUP_PKG == null && r.packages && r.packages[0])
+      TOPUP_PKG = r.packages[0].kyat;
+    box.querySelectorAll(".chip").forEach((c, i) =>
+      c.classList.toggle("on",
+        !!(r.packages[i] && r.packages[i].kyat === TOPUP_PKG)));
+  } catch (e) {}
+  try {
+    const r = await (await fetch("/api/topup/mine")).json();
+    const box = $("topupMine");
+    box.innerHTML = "";
+    const rows = r.topups || [];
+    if (!rows.length) {
+      box.innerHTML = '<p class="hint">တောင်းဆိုမှု မရှိသေးပါ</p>';
+      return;
+    }
+    rows.forEach(t => {
+      const d = document.createElement("div");
+      d.className = "hint";
+      d.textContent = "#" + t.id + " · "
+        + (t.package_kyat ? t.package_kyat.toLocaleString()
+           + " ကျပ် → " : "")
+        + t.credits.toLocaleString() + " credits · "
+        + (TOPUP_STATUS[t.status] || t.status);
+      box.appendChild(d);
+    });
+  } catch (e) {}
+}
+$("topupBtn").addEventListener("click", async () => {
+  const err = $("topupErr"), msg = $("topupMsg");
+  err.textContent = ""; msg.style.display = "none";
+  if (!TOPUP_PKG) { err.textContent = "package ရွေးပေးပါ"; return; }
+  const f = $("topupProof").files[0];
+  if (!f) { err.textContent = "ငွေလွှဲ screenshot (proof) တင်ပေးပါ"; return; }
+  const fd = new FormData();
+  fd.append("package_kyat", String(TOPUP_PKG));
+  fd.append("proof", f);
+  $("topupBtn").disabled = true;
+  try {
+    const res = await fetch("/api/topup", {method: "POST", body: fd});
+    const d = await res.json().catch(() => ({}));
+    if (!res.ok) { err.textContent = d.error || "အမှား"; return; }
+    msg.style.display = "";
+    msg.textContent = "✅ တောင်းဆိုမှု ပို့ပြီးပါပြီ — admin စစ်ပြီး "
+      + d.credits.toLocaleString() + " credits ထည့်ပေးပါမယ် 🙏";
+    $("topupProof").value = "";
+    loadTopup();
+  } catch (e) {
+    err.textContent = T("ကွန်ရက် အဆင်မပြေပါ — နောက်တစ်ခါ ပြန်ကြိုးစားပါ");
+  } finally { $("topupBtn").disabled = false; }
+});
+async function loadAdminTopups() {
+  const box = $("adminTopups");
+  if (!box) return;
+  try {
+    const r = await (await fetch("/api/admin/topups")).json();
+    box.innerHTML = "";
+    const rows = r.topups || [];
+    if (!rows.length) {
+      box.innerHTML = '<p class="hint">စောင့်နေတဲ့ တောင်းဆိုမှု မရှိပါ</p>';
+      return;
+    }
+    rows.forEach(t => {
+      const d = document.createElement("div");
+      d.style.cssText = "border:1px solid var(--border2,#444);"
+        + "border-radius:10px;padding:10px;margin:8px 0";
+      const head = document.createElement("div");
+      head.textContent = "#" + t.id + " · 👤 " + (t.username || "?")
+        + " · " + (t.package_kyat
+           ? t.package_kyat.toLocaleString() + " ကျပ် → " : "")
+        + t.credits.toLocaleString() + " credits";
+      d.appendChild(head);
+      if (t.proof_url) {
+        const a = document.createElement("a");
+        a.href = t.proof_url; a.target = "_blank"; a.rel = "noopener";
+        const img = document.createElement("img");
+        img.src = t.proof_url; img.alt = "proof";
+        img.style.cssText = "max-width:220px;width:100%;"
+          + "border-radius:8px;margin:8px 0;display:block";
+        a.appendChild(img);
+        d.appendChild(a);
+      } else {
+        const p = document.createElement("p");
+        p.className = "err"; p.textContent = "⚠️ proof မရှိပါ";
+        d.appendChild(p);
+      }
+      const row = document.createElement("div");
+      row.className = "row";
+      [["✅ အတည်ပြုမယ်", true], ["❌ ပယ်မယ်", false]].forEach(
+        ([label, ok]) => {
+          const b = document.createElement("button");
+          b.className = "ghost"; b.textContent = label;
+          b.onclick = async () => {
+            b.disabled = true;
+            const res = await fetch(
+              "/api/admin/topups/" + t.id + "/decide",
+              {method: "POST",
+               headers: {"Content-Type": "application/json"},
+               body: JSON.stringify({ok})});
+            const dd = await res.json().catch(() => ({}));
+            if (!res.ok) alert(dd.error || "အမှား");
+            loadAdminTopups();
+          };
+          row.appendChild(b);
+        });
+      d.appendChild(row);
+      box.appendChild(d);
+    });
+  } catch (e) { box.innerHTML = '<p class="hint">?</p>'; }
+}
 async function loadMe() {
   try {
     /* Build 257: /api/auth/me goes through fetchT with up to 3
@@ -4537,11 +4702,16 @@ async function loadMe() {
       sdAdmin ? "" : "none";
     // Build 297: timing + golden now load with the admin card
     // (their old opener, the API-stats toggle, is gone).
-    if (ME && ME.role === "admin") { loadWall(); loadAllSettings(); loadTimingStats(); loadGolden(); }
+    if (ME && ME.role === "admin") { loadWall(); loadAllSettings(); loadTimingStats(); loadGolden(); loadAdminTopups(); }
+    // Build 298: the top-up card is for logged-in customers.
+    const showTopup = !!(ME && ME.role !== "admin" && !needSetup);
+    if ($("topupCard")) $("topupCard").classList.toggle("show", showTopup);
+    if (showTopup) loadTopup();
     if (ME) loadPayQr();
     if (ME) {
       $("authInfo").textContent = "👤 " + ME.username +
-        (ME.role === "admin" ? " (admin)" : "");
+        (ME.role === "admin" ? " (admin)" : "") +
+        (ME.credits != null ? " · 💰 " + ME.credits + " credits" : "");
       $("claimBtn").style.display = r.admin_claim_open ? "" : "none";
     }
     setupGoogleButtons();
@@ -4801,6 +4971,6 @@ if ("serviceWorker" in navigator) {
 })();
 </script>
 <p class="brand-foot">LegendDub</p>
-<p class="hint" id="buildTag" data-build="build 297" style="display:none"></p>
+<p class="hint" id="buildTag" data-build="build 298" style="display:none"></p>
 </body>
 </html>

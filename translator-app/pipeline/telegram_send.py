@@ -35,13 +35,18 @@ _LOCK = threading.Lock()
 _ME_CACHE = {}
 _POLLER_STARTED = False
 
+# Build 298: customers register + top up on the web app, then
+# link this chat so finished videos land here. The bot itself
+# still takes no job submissions.
 WELCOME = ("မင်္ဂလာပါ 🙏 LegendDub bot ပါ —\n"
-           "ဒီ bot က အခု video လက်မခံတော့ပါ။ video ထုတ်ချင်ရင် web app ကနေ ထုတ်ပေးပါ 👇\n"
+           "video မြန်မာ အသံထပ် / စာတန်းထိုး ထုတ်ချင်ရင် "
+           "web app မှာ account ဖွင့်၊ credit ဖြည့်ပြီး "
+           "လင့်ခ် ထည့်ရုံပါပဲ 👇\n"
            "🔗 App: https://85-155-149-58.sslip.io\n"
            "📲 အဲဒီ link ကို browser မှာ ဖွင့်ပြီး menu (⋮) → "
            "«Add to Home screen» နှိပ်ရင် app အဖြစ် ထည့်ထားနိုင်ပါတယ်\n"
-           "ပြီးသွားတဲ့ video တွေ ဒီ chat ကို ပို့ပေးပါမယ်။\n"
-           "👤 Username ချိတ်ထားရင် ပိုအဆင်ပြေပါတယ် 👇")
+           "«👤 Username ချိတ်» နဲ့ account ချိတ်ထားရင် "
+           "ပြီးသွားတဲ့ video တွေ ဒီ chat ကို တန်းပို့ပေးပါမယ် 👇")
 
 # Diagnostics for the settings card: when the poller last completed
 # a poll and what it last choked on (if anything).

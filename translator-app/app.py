@@ -33,6 +33,7 @@ ensure_system_ca()
 from pipeline import accounts
 from pipeline import download as dl_mod
 from pipeline import envfile
+from pipeline import gemini_translate as gt_mod
 from pipeline import fx as fx_mod
 from pipeline import pasteback as pb_mod
 from pipeline import srtdub as sd_mod
@@ -48,6 +49,25 @@ PREVIEWS_DIR = ROOT / "previews"
 PREVIEWS_DIR.mkdir(exist_ok=True)
 UPLOADS_DIR = ROOT / "uploads"
 UPLOADS_DIR.mkdir(exist_ok=True)
+# Build 298: top-up proof screenshots live here (the topups
+# table's proof column holds the bare filename — the backup
+# pass already copies this dir, build 275).
+TOPUPS_DIR = ROOT / "topups"
+TOPUPS_DIR.mkdir(exist_ok=True)
+
+# Build 298 customer pricing (owner-set): 1 credit = 5 kyat,
+# a customer dub costs 40 credits per started minute
+# (200 kyat/min). Packages carry a small bonus over the
+# straight kyat/5 rate.
+CREDIT_KYAT = 5
+DUB_CREDITS_PER_MIN = 40
+TOPUP_PACKAGES = [
+    {"kyat": 5000, "credits": 1000},
+    {"kyat": 10000, "credits": 2100},
+    {"kyat": 25000, "credits": 5500},
+    {"kyat": 50000, "credits": 11500},
+]
+_REG_ATTEMPTS = {}  # client ip -> [register attempt stamps]
 
 app = Flask(__name__, static_folder=None)
 # Build 193: the single source of truth for the running build. The
@@ -68,7 +88,13 @@ app = Flask(__name__, static_folder=None)
 # and other navy-surface controls with dark text on navy;
 # corrective rules inside the same skin block restore light
 # text on dark surfaces (dark text only on gold now).
-BUILD_TAG = "build 297"
+# Build 298: the customer layer is restored (owner-approved
+# 2026-12-19) — registration, credit packages + top-ups with
+# admin approval, and customer jobs auto-translated server-
+# side (pipeline/gemini_translate.py) at 40 credits per
+# started minute, charged only on success. Admin jobs keep
+# the build-297 paste-back park, uncharged.
+BUILD_TAG = "build 298"
 JOBS = {}  # id -> dict (also persisted to jobs/<id>/job.json)
 
 STEP_LABELS = {
@@ -1306,12 +1332,12 @@ def _tg_review_callback(chat_id, data):
 
 
 def _on_tg_message(msg):
-    """A Telegram user sent something to the bot. Build 297:
-    the bot no longer takes jobs or top-ups — it only serves
-    the admin: lockout recovery, password-reset codes, the
-    Telegram link-code conversation, and edited review text
-    coming back for a job parked at waiting_review. Private
-    chats only."""
+    """A Telegram user sent something to the bot. Build 298:
+    the bot still takes no jobs or top-ups (those live on the
+    web app) — it serves lockout recovery, password-reset
+    codes, the Telegram link-code conversation, balance/help
+    for linked customers, and edited review text coming back
+    for a job parked at waiting_review. Private chats only."""
     from pipeline import telegram_send as tg
     chat = msg.get("chat") or {}
     if chat.get("type") != "private":
@@ -1351,13 +1377,20 @@ def _on_tg_message(msg):
         return
     if not text:
         return
-    tg.send_message(chat_id,
-                    "🙏 ဒီ bot က အခု video လက်မခံတော့ပါ — video ထုတ်ချင်ရင် web app ကနေ ထုတ်ပေးပါ 🙏")
+    tg.send_message(
+        chat_id,
+        "🙏 video ထုတ်ချင်ရင် web app ကနေ ထုတ်ပေးပါ — "
+        "account ဖွင့်၊ credit ဖြည့်ပြီး လင့်ခ် ထည့်ရုံပါပဲ။ "
+        "ပြီးသွားတဲ့ video ကို ဒီ chat ကို ပို့ပေးပါမယ်" + _LINK_HINT)
 
 
 
 # ---------------- bot account menu: link --------
-_MENU_ROWS = [["👤 Username ချိတ်"]]
+# Build 298: balance + help rows join the link row — the bot
+# answers both from the linked account; job submission stays
+# on the web app (not restored in the bot).
+_MENU_ROWS = [["👤 Username ချိတ်"],
+              ["💰 Credit လက်ကျန်", "❓ အကူအညီ"]]
 _LINK_CODES = {}   # code -> (user_id, expires) — web-issued, bot-redeemed
 _LINK_FAILS = {}   # chat_id -> (fail_count, locked_until) — code guessing
 _RESET_CODES = {}  # code -> (user_id, expires) — bot-issued, web-redeemed (build 251)
@@ -1583,11 +1616,11 @@ _TG_LINK = {}  # chat_id -> {"step": "link", "ts": ...} — the
 
 
 def _tg_menu_step(msg, chat_id, text):
-    """Bot account menu + the link conversation (build 297:
-    lockout recovery, password reset and Telegram linking
-    only — job submission, balance and top-up are gone).
-    Returns True when the message was consumed by one of
-    them."""
+    """Bot account menu + the link conversation (build 298:
+    lockout recovery, password reset, Telegram linking, and
+    balance/help for linked customers — job submission and
+    top-up stay on the web app). Returns True when the
+    message was consumed by one of them."""
     from pipeline import telegram_send as tg
     if _is_recovery_text(text) and _recovery_allowed(chat_id):
         # Lockout recovery (build 158): ONLY the owner's fixed
@@ -1648,7 +1681,46 @@ def _tg_menu_step(msg, chat_id, text):
     flow = _TG_LINK.get(chat_id)
     if not text:
         return False
-    is_menu = text == "👤 Username ချိတ်"
+    # Build 298: balance + help rows. (This also defines `acct`
+    # for the link branch below, which read it undefined.)
+    acct = accounts.user_for_tg(chat_id)
+    if text == "💰 Credit လက်ကျန်":
+        if acct:
+            tg.send_message(
+                chat_id,
+                f"👤 {acct['username']}\n"
+                f"💰 Credit လက်ကျန်: {acct['credits']} credits\n"
+                f"🎬 Video ၁ မိနစ် = {DUB_CREDITS_PER_MIN} credits "
+                f"({DUB_CREDITS_PER_MIN * CREDIT_KYAT} ကျပ်)\n"
+                "credit ဖြည့်ချင်ရင် web app ရဲ့ 👤 အကောင့် "
+                "စာမျက်နှာမှာ ဖြည့်နိုင်ပါတယ်" + _LINK_HINT)
+        else:
+            tg.send_message(
+                chat_id,
+                "👤 အရင် account ချိတ်ပေးပါ — web app ရဲ့ 👤 "
+                "account card မှာ «TG ချိတ်ရန် code» ထုတ်ပြီး "
+                "«👤 Username ချိတ်» နှိပ်ကာ code ပို့ပေးပါ"
+                + _LINK_HINT)
+        return True
+    if text == "❓ အကူအညီ":
+        tg.send_message(
+            chat_id,
+            "❓ LegendDub သုံးနည်း\n"
+            "1️⃣ web app မှာ account အသစ် ဖွင့်ပါ (သို့) "
+            "login ဝင်ပါ\n"
+            "2️⃣ 👤 အကောင့် စာမျက်နှာမှာ credit ဖြည့်ပါ "
+            "(ငွေလွှဲပြီး screenshot တင်ပါ — admin စစ်ပြီး "
+            "credit ထည့်ပေးပါမယ်)\n"
+            f"3️⃣ video လင့်ခ် ထည့်ပြီး စတင်ပါ — ၁ မိနစ် = "
+            f"{DUB_CREDITS_PER_MIN} credits "
+            f"({DUB_CREDITS_PER_MIN * CREDIT_KYAT} ကျပ်)၊ "
+            "ပြီးမှပဲ ဖြတ်ပါတယ်\n"
+            "4️⃣ «👤 Username ချိတ်» နဲ့ Telegram ချိတ်ထားရင် "
+            "ပြီးသွားတဲ့ video ဒီ chat ကို တန်းပို့ပေးပါမယ်"
+            + _LINK_HINT)
+        return True
+    is_menu = text in ("👤 Username ချိတ်", "💰 Credit လက်ကျန်",
+                       "❓ အကူအညီ")
     if flow and flow.get("step") == "link" and not is_menu:
         fails = _LINK_FAILS.get(chat_id)
         if fails and fails[1] > time.time():
@@ -1986,6 +2058,29 @@ def _finish(job):
     except Exception:
         pass
     job["small_pending"] = False
+    # Build 298: charge-on-success for customer (auto-translate)
+    # jobs, exactly once. The `charged` flag is persisted with
+    # the job, so a review re-render (_worker2 -> _finish again)
+    # or a restart-resume can never charge twice. Admin /
+    # paste-back / SRT-Dub jobs never carry auto_translate and
+    # are never charged. A failed charge (balance raced away
+    # between the quote check and here) is logged + recorded on
+    # the job — it must not crash _finish or block delivery of
+    # a video that already rendered.
+    if job.get("auto_translate") and not job.get("charged") \
+            and job.get("user_id"):
+        quote = int(job.get("quote_credits") or 0)
+        owner = accounts.get_user(job["user_id"])
+        if owner and owner.get("role") == "admin":
+            pass  # admin-owned: never charged
+        elif quote > 0 and accounts.charge(job["user_id"], quote,
+                                           ref=job["id"]):
+            job["charged"] = True
+            job["charged_credits"] = quote
+        else:
+            job["charge_error"] = "insufficient"
+            print(f"[job {job['id']}] charge FAILED quote={quote} "
+                  f"user={job.get('user_id')}", flush=True)
     job["status"] = "done"
     job["current"] = None
     job["finished_at"] = time.time()
@@ -2007,14 +2102,68 @@ def _cancelled(job):
     _save(job)
 
 
+def _quote_for_duration(duration):
+    """(started_minutes, quote_credits) for a customer job
+    (build 298): ceil minutes, minimum 1, at
+    DUB_CREDITS_PER_MIN. The one place the quote math lives."""
+    minutes = max(1, math.ceil(float(duration or 0) / 60.0))
+    return minutes, minutes * DUB_CREDITS_PER_MIN
+
+
+def _auto_translate_and_render(job, workdir, progress):
+    """Build 298 customer tail of _worker: quote from the real
+    duration, balance gate, server translation, then phase 2 +
+    _finish in the same worker. Every refusal here (over the
+    length cap, balance short, translation unavailable) raises
+    BEFORE any charge — _finish is the only place money moves,
+    and only after a successful render."""
+    from pipeline.common import load_segments, save_segments
+    segs_en = load_segments(workdir / "segments_en.json") or []
+    duration = max([float(s.get("end") or 0) for s in segs_en]
+                   or [0])
+    if duration <= 0:
+        try:
+            duration = float(probe_duration(
+                workdir / "source.mp4") or 0)
+        except Exception:
+            duration = 0
+    job["duration"] = round(duration, 2)
+    minutes, quote = _quote_for_duration(duration)
+    progress("translate", "running")
+    if minutes > _max_video_minutes():
+        raise Exception(_too_long_msg(minutes))
+    job["charged_minutes"] = minutes
+    job["quote_credits"] = quote
+    _save(job)
+    owner = accounts.get_user(job.get("user_id"))
+    have = int(owner["credits"]) if owner else 0
+    if have < quote:
+        raise Exception(
+            f"credit မလောက်ပါ — ဒီ video ({minutes} မိနစ်) "
+            f"အတွက် {quote} credits လိုပြီး လက်ကျန် {have} "
+            "credits ပဲ ရှိပါတယ်။ 👤 အကောင့် စာမျက်နှာမှာ "
+            "credit ဖြည့်ပြီး ပြန်စမ်းပါ 🙏")
+    # TranslateUnavailable carries a customer-safe Burmese
+    # message (no provider name); _fail surfaces it as-is and
+    # nothing has been charged.
+    texts = gt_mod.translate_segments(segs_en)
+    segs_my = pb_mod.segments_to_my(segs_en, texts)
+    save_segments(segs_my, workdir / "segments_my.json")
+    job["segments"] = len(segs_my)
+    progress("translate", "done")
+    _run_phase2(job)
+    _finish(job)
+
+
 def _worker(job):
-    """Phase 1 only: download -> transcribe -> park at
+    """Phase 1: download -> transcribe. Admin jobs then park at
     waiting_translation for the admin's manual translation
-    (build 297: no server translation any more). The numbered
-    prompt is written for the paste-back panel; the admin
-    pastes the Burmese back (POST /api/admin/pasteback/<id>/paste)
-    and confirms in the Review card — that queues the phase-2
-    worker ("rerun") via _resume_review_job."""
+    (build 297 paste-back, unchanged, uncharged). Customer
+    jobs (build 298, auto_translate) continue straight through
+    server translation + phase 2 + _finish in this worker —
+    including on a restart-resume, which re-queues the job as
+    "main" and lands here again (the persisted `charged` flag
+    keeps the charge exactly-once)."""
     workdir = JOBS_DIR / job["id"]
     threading.Thread(target=_heartbeat, args=(job,), daemon=True).start()
     with job_context(job["id"]):
@@ -2032,7 +2181,12 @@ def _worker(job):
                 # Build 215: an uploaded source has no download
                 # stage at all — the timing says so exactly.
                 job.setdefault("timings", {})["download"] = 0
-            # Build 297: park here — the transcript is the
+            if job.get("auto_translate"):
+                # Build 298: customer job — quote, translate,
+                # render, finish (charge-on-success in _finish).
+                _auto_translate_and_render(job, workdir, progress)
+                return
+            # Admin job: park here — the transcript is the
             # input to the admin's own translation (paste-back
             # panel / Telegram review return). No quote, no
             # charge, no translation API anywhere.
@@ -3712,6 +3866,11 @@ def _accounts_guard():
     path = request.path
     if not path.startswith("/api/") or path.startswith("/api/auth/"):
         return None
+    if path == "/api/plans":
+        # Public by design (build 298): the price list carries
+        # no account data and the register/top-up screens show
+        # it before login.
+        return None
     if path == "/api/version":
         # Public by design (build 274): a bare build string —
         # the already-open page polls it to notice a newer
@@ -3790,6 +3949,31 @@ def auth_login():
                                       data.get("password"), ip)
     if err:
         return jsonify({"error": err}), 401
+    return _set_session(jsonify({"user": user}),
+                        accounts.new_session(user["id"]))
+
+
+@app.post("/api/auth/register")
+def auth_register():
+    """Build 298: customer registration. Rate-limited per IP
+    (10/hour, in-memory like the old _REG_ATTEMPTS); validation
+    is accounts.create_user's; success signs the new account
+    straight in with the same session cookie login sets."""
+    ip = _client_ip()
+    now = time.time()
+    stamps = [t for t in _REG_ATTEMPTS.get(ip, [])
+              if now - t < 3600]
+    if len(stamps) >= 10:
+        _REG_ATTEMPTS[ip] = stamps
+        return jsonify({"error": "account ဖွင့်တာ များနေပါတယ် — "
+                                 "၁ နာရီ စောင့်ပြီး ပြန်စမ်းပါ"}), 429
+    stamps.append(now)
+    _REG_ATTEMPTS[ip] = stamps
+    data = request.get_json(force=True, silent=True) or {}
+    user, err = accounts.create_user(data.get("username"),
+                                     data.get("password"))
+    if err:
+        return jsonify({"error": err}), 400
     return _set_session(jsonify({"user": user}),
                         accounts.new_session(user["id"]))
 
@@ -4406,6 +4590,217 @@ def pay_info_public():
         return jsonify({"error": "အရင် login ဝင်ပါ"}), 401
     return jsonify({"text": _pay_info(),
                     "qr": (ROOT / "payqr.png").exists()})
+
+
+# ---------- build 298: plans + top-ups ----------
+
+def _tg_notify(chat_id, text):
+    """Best-effort Telegram text (top-up submitted / decided).
+    Fire-and-forget on a thread: a slow or unconfigured bot
+    must never stall or fail the web request."""
+    if not chat_id:
+        return
+    def go():
+        try:
+            from pipeline import telegram_send as tg
+            tg.send_message(chat_id, text)
+        except Exception:
+            pass
+    threading.Thread(target=go, daemon=True).start()
+
+
+def _notify_admins_topup(user, package_kyat, credits):
+    chats = set()
+    try:
+        from pipeline import telegram_send as tg
+        chats.add(tg.FIXED_ADMIN_CHAT_ID)
+    except Exception:
+        pass
+    try:
+        for a in accounts.list_admins():
+            if a.get("tg_chat_id"):
+                chats.add(a["tg_chat_id"])
+    except Exception:
+        pass
+    text = (f"💰 Credit ဖြည့် တောင်းဆိုမှု အသစ်\n"
+            f"👤 {user['username']}\n"
+            f"📦 {package_kyat:,} ကျပ် → {credits:,} credits\n"
+            "web app ရဲ့ Admin card မှာ proof စစ်ပြီး "
+            "အတည်ပြုပေးပါ 🙏")
+    for c in chats:
+        _tg_notify(c, text)
+
+
+@app.get("/api/plans")
+def plans():
+    """Build 298 price list. No provider names, no account
+    data — public (the guard exempts it)."""
+    return jsonify({"packages": TOPUP_PACKAGES,
+                    "dub_credits_per_min": DUB_CREDITS_PER_MIN,
+                    "credit_kyat": CREDIT_KYAT})
+
+
+_PROOF_EXTS = {".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+               ".png": "image/png", ".webp": "image/webp",
+               ".gif": "image/gif"}
+_PROOF_MAX_BYTES = 10 * 1024 * 1024
+
+
+def _proof_magic_ok(ext, data):
+    """Loose image sniff (build 298): the stored proof is only
+    ever served back to an admin as an image, so extension +
+    magic bytes is the right weight of check."""
+    if ext in (".jpg", ".jpeg"):
+        return data[:3] == b"\xff\xd8\xff"
+    if ext == ".png":
+        return data[:8] == b"\x89PNG\r\n\x1a\n"
+    if ext == ".gif":
+        return data[:6] in (b"GIF87a", b"GIF89a")
+    if ext == ".webp":
+        return data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+    return False
+
+
+@app.post("/api/topup")
+def topup_create():
+    """Build 298: a customer submits a package + payment-proof
+    screenshot (multipart `proof` file, or JSON proof_base64).
+    The row lands pending; an admin approves it in the Admin
+    card and only then do credits move (decide_topup)."""
+    user = _current_user()
+    if not user:
+        return jsonify({"error": "အရင် login ဝင်ပါ"}), 401
+    import base64 as _b64
+    package_kyat = None
+    proof_data, ext = None, ".jpg"
+    f = request.files.get("proof") if request.files else None
+    if f is not None and (f.filename or "").strip():
+        package_kyat = request.form.get("package_kyat")
+        name = f.filename.strip()
+        ext = ("." + name.rsplit(".", 1)[-1].lower()
+               if "." in name else "")
+        proof_data = f.stream.read(_PROOF_MAX_BYTES + 1)
+    else:
+        data = request.get_json(force=True, silent=True) or {}
+        package_kyat = data.get("package_kyat")
+        raw = data.get("proof_base64") or ""
+        if isinstance(raw, str) and raw.startswith("data:"):
+            head, _, raw = raw.partition(",")
+            mime = head[5:].split(";")[0].strip().lower()
+            ext = {v: k for k, v in _PROOF_EXTS.items()}.get(
+                mime, ".jpg")
+        if raw:
+            try:
+                proof_data = _b64.b64decode(raw, validate=True)
+            except Exception:
+                proof_data = None
+    try:
+        package_kyat = int(package_kyat)
+    except (TypeError, ValueError):
+        package_kyat = None
+    pkg = next((p for p in TOPUP_PACKAGES
+                if p["kyat"] == package_kyat), None)
+    if pkg is None:
+        return jsonify({"error": "package ရွေးပေးပါ"}), 400
+    if not proof_data:
+        return jsonify({"error": "ငွေလွှဲ screenshot (proof) "
+                                 "တင်ပေးပါ"}), 400
+    if len(proof_data) > _PROOF_MAX_BYTES:
+        return jsonify({"error": "ပုံ အရွယ် ကြီးလွန်းပါတယ် — "
+                                 "အများဆုံး 10 MB ပဲ ရပါတယ်"}), 400
+    if ext not in _PROOF_EXTS or not _proof_magic_ok(ext,
+                                                     proof_data):
+        return jsonify({"error": "ဒီ ဖိုင် ပုံ မဟုတ်ပါ — "
+                                 "screenshot ပုံ တင်ပေးပါ"}), 400
+    topup_id = accounts.create_topup(user["id"], pkg["credits"],
+                                     "", pkg["kyat"])
+    fname = f"{topup_id}{ext}"
+    try:
+        (TOPUPS_DIR / fname).write_bytes(proof_data)
+    except Exception:
+        return jsonify({"error": "သိမ်းလို့ မရပါ — "
+                                 "ပြန်စမ်းပါ"}), 500
+    accounts.set_topup_proof(topup_id, fname)
+    _notify_admins_topup(user, pkg["kyat"], pkg["credits"])
+    return jsonify({"ok": True, "id": topup_id,
+                    "status": "pending",
+                    "package_kyat": pkg["kyat"],
+                    "credits": pkg["credits"]})
+
+
+@app.get("/api/topup/mine")
+def topup_mine():
+    user = _current_user()
+    if not user:
+        return jsonify({"error": "အရင် login ဝင်ပါ"}), 401
+    return jsonify({"topups": accounts.topups_for(user["id"])})
+
+
+@app.get("/api/admin/topups")
+def admin_topups():
+    if not _require_admin():
+        return jsonify({"error": "admin ပဲ ရပါတယ်"}), 403
+    out = []
+    for t in accounts.pending_topups():
+        out.append({
+            "id": t["id"], "user_id": t["user_id"],
+            "username": t.get("username"),
+            "package_kyat": t.get("package_kyat"),
+            "credits": t["credits"], "status": t["status"],
+            "created_at": t["created_at"],
+            "proof_url": (f"/api/admin/topups/{t['id']}/proof"
+                          if (t.get("proof") or "").strip()
+                          else None)})
+    return jsonify({"topups": out})
+
+
+@app.get("/api/admin/topups/<int:tid>/proof")
+def admin_topup_proof(tid):
+    """Serve one stored proof screenshot to an admin. The
+    stored value is a bare filename; basename + a parent check
+    keep it inside TOPUPS_DIR whatever the row holds."""
+    if not _require_admin():
+        return jsonify({"error": "admin ပဲ ရပါတယ်"}), 403
+    t = accounts.get_topup(tid)
+    fname = Path((t or {}).get("proof") or "").name
+    if not fname:
+        return jsonify({"error": "proof မရှိပါ"}), 404
+    path = (TOPUPS_DIR / fname).resolve()
+    if path.parent != TOPUPS_DIR.resolve() or not path.exists():
+        return jsonify({"error": "proof မရှိပါ"}), 404
+    ext = path.suffix.lower()
+    return send_file(path, mimetype=_PROOF_EXTS.get(
+        ext, "application/octet-stream"))
+
+
+@app.post("/api/admin/topups/<int:tid>/decide")
+def admin_topup_decide(tid):
+    """Build 298: approve/reject one pending top-up.
+    accounts.decide_topup is exactly-once (status guard) and
+    refuses approval without a proof on file; a second decide
+    lands here as a clean 409, never a double credit."""
+    if not _require_admin():
+        return jsonify({"error": "admin ပဲ ရပါတယ်"}), 403
+    data = request.get_json(force=True, silent=True) or {}
+    if "ok" not in data:
+        return jsonify({"error": "ok ထည့်ပေးပါ"}), 400
+    ok = bool(data["ok"])
+    res = accounts.decide_topup(tid, ok)
+    if res is None:
+        return jsonify({"error": "ဆုံးဖြတ်ပြီးသား ဖြစ်နေပါတယ် "
+                                 "(သို့) proof မရှိလို့ အတည်"
+                                 "ပြုလို့ မရပါ"}), 409
+    if res.get("tg_chat_id"):
+        _tg_notify(
+            res["tg_chat_id"],
+            (f"✅ Credit ဖြည့်ပြီးပါပြီ — {res['credits']:,} "
+             "credits ဝင်လာပါပြီ 🙏" if ok else
+             "❌ Credit ဖြည့် တောင်းဆိုမှု အတည်မပြုပါ — "
+             "ငွေလွှဲ screenshot မှန်မမှန် စစ်ပြီး ပြန်တင်ပေးပါ 🙏"))
+    owner = accounts.get_user(res["user_id"])
+    return jsonify({"ok": True, "approved": ok,
+                    "credits": res["credits"],
+                    "balance": owner["credits"] if owner else None})
 
 
 @app.get("/api/admin/users")
@@ -5158,21 +5553,44 @@ def _new_job(data, user=None):
 
 @app.post("/api/jobs")
 def create_job():
-    if ACCOUNTS_ENFORCED and not _current_user():
+    # Build 298: any logged-in account may create a job. Admin
+    # jobs are unchanged (paste-back park, no charge); customer
+    # jobs auto-translate server-side and charge on success.
+    me = _current_user()
+    if not me:
         return jsonify({"error": "အရင် login ဝင်ပါ"}), 401
     # Build 215 (item 7): a multipart body means the source is an
     # uploaded file; JSON keeps the historical link behaviour.
     data, upload_file = _request_upload()
-    me = _current_user()
     job, err = _new_job(data, user=me)
     if err:
         return jsonify({"error": err}), 400
-    # Build 297: job creation is admin-only. _require_admin
-    # 403s a non-admin (or logged-out) caller before the job
-    # exists.
-    me = _require_admin()
-    if not me:
-        return jsonify({"error": "admin ပဲ ရပါတယ်"}), 403
+    if me["role"] != "admin":
+        gate = _setup_gate_message(me)
+        if gate:
+            return jsonify({"error": gate}), 400
+        # Pre-check only (the real quote needs the duration,
+        # known after transcribe): at least one minute's worth
+        # of credit must be on the account to start.
+        fresh = accounts.get_user(me["id"]) or me
+        have = int(fresh.get("credits") or 0)
+        if have < DUB_CREDITS_PER_MIN:
+            return jsonify({"error":
+                f"credit မလောက်ပါ — လက်ကျန် {have} credits "
+                f"ပဲ ရှိပါတယ် (၁ မိနစ် = {DUB_CREDITS_PER_MIN} "
+                "credits)။ 👤 အကောင့် စာမျက်နှာမှာ credit "
+                "ဖြည့်ပြီး ပြန်စမ်းပါ 🙏"}), 400
+        job["auto_translate"] = True
+        # The customer's step list swaps the admin paste-back
+        # wait for the server translate step.
+        job["steps"] = [
+            {"key": ("translate" if s["key"] == "pasteback"
+                     else s["key"]),
+             "label": STEP_LABELS["translate"
+                                  if s["key"] == "pasteback"
+                                  else s["key"]],
+             "state": "pending"}
+            for s in job["steps"]]
     job["user_id"] = me["id"]
     accounts.mark_has_job(me["id"])
     preview_id = data.get("preview_id")
@@ -5242,7 +5660,10 @@ def _job_view(job, admin=False):
              # listing — the keys below are legacy, carried so old
              # job records still render; new jobs leave them empty.
              "type", "voice_label", "duration", "story_topic",
-             "title_tags")}
+             "title_tags",
+             # Build 298: the owner sees their quote + charge.
+             "auto_translate", "quote_credits",
+             "charged_credits", "charged_minutes")}
     # Build 213: per-stage timings ride the view (owner/admin
     # only ever see them — _owns gates every caller).
     view["timings"] = _timings_of(job)

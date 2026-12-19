@@ -1,142 +1,82 @@
-"""Gemini Flash translator — FIRST choice when a key is configured.
+"""Server-side Myanmar translation for customer jobs (build 298).
 
-Key handling (security): keys come from the shared pool
-(pipeline.gemini_pool, build 229) — the server-side .env's
-GEMINI_API_KEYS list, or the legacy GEMINI_API_KEY as a pool of one.
-The user saves it via the app's own settings endpoint (behind the app
-login; see app.py) — it never travels through chat, is never returned in
-any API payload, and is never written to logs or segment files.
+Build 297 removed every server translation call (admin paste-back
+only). Build 298 restores the customer layer: a non-admin job is
+translated here, automatically, then rendered by the unchanged
+phase-2 pipeline. Engine: Gemini only, model
+"gemini-3.5-flash-lite", key(s) from GEMINI_API_KEYS (comma list)
+or GEMINI_API_KEY — process env first, then the project .env,
+read live on every call like the Groq key (groq_transcribe.py).
+Keys are never logged, never returned, never put in a URL (the
+x-goog-api-key header carries them).
 
-One request translates ALL segments (JSON in/out, ids preserved). The
-prompt carries the owner's UNIVERSAL translation prompt (build 280:
-the full professional rule set he supplied verbatim — accuracy,
-natural language, context understanding, emotions and tone,
-consistency, formatting, no unauthorized changes, quality control —
-superseding build 278's single stripped rule), one plumbing line
-naming the target language, and the JSON format scaffolding. The
-response is strictly validated (same id set, non-empty strings); ANY
-failure raises, and the caller falls back to the free
-Google->Bing->source chain.
+Routing: through the tunnel proxy while it is verified up
+(pipeline.tunnel.requests_proxies()), direct otherwise. The
+direct route from the Hong Kong VPS is location-blocked by the
+provider, so with the tunnel down every call fails — that is an
+expected, handled outcome, not a crash: translate_segments
+raises TranslateUnavailable with a customer-safe Burmese message
+(no provider name in it) and the caller fails the job with NO
+charge. The raw provider error goes to the server log only.
 
-Model order: see _models() — the configured model and the static
-Flash primary first, then preferred names from the key's LIVE
-catalogue, retired names last (build 197).
+Method (the owner's established flow-then-align, build 281/290):
+sub-blocks of at most 24 segments; per sub-block
+  (a) FLOW — the joined source text is translated as flowing
+      plain text (natural spoken Burmese, not line-by-line
+      literal), then
+  (b) ALIGN — a second call distributes ONLY that finished
+      translation's wording back onto the numbered cues,
+      returning numbered lines.
+The align result is validated (exact cue ids present, at most
+20% of the non-empty source cues left empty — the build-281
+rule); on failure the align retries once, then that sub-block
+falls back to a direct numbered-line translation. A sub-block
+that still cannot be validated raises TranslateUnavailable —
+a half-translated video is never rendered or charged for.
 
-Build 281: two sibling entry points join translate_all —
-translate_text (the flow step's plain-text translation over
-the same pool walk) and align_json (the align step's JSON
-distribution, validated by _validated_align_result, which
-allows empty pieces where _validated_result does not). See
-pipeline/translate_segments.py's build-281 section.
-
-CLI test (mocked in verification; live needs a real key + network):
-  python -m pipeline.gemini_translate   # prints whether a key is configured
+Quota: two calls per sub-block (three on an align retry) keeps
+a typical short video to a handful of requests against the
+free daily quota. A 429/quota answer tries the next configured
+key; when every key is exhausted the job fails cleanly.
 """
 import json
 import os
 import re
-import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
-from . import gemini_pool, quota, tunnel
-from .common import PROJECT_ROOT
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+MODEL = "gemini-3.5-flash-lite"
+_API_URL = ("https://generativelanguage.googleapis.com/v1beta/"
+            f"models/{MODEL}:generateContent")
+_SUB_BLOCK = 24
+_TIMEOUT = 120
 
-DEFAULT_MODEL = "gemini-2.0-flash"
-_API_TMPL = "https://generativelanguage.googleapis.com/{ver}/models/{model}:generateContent"
+# Customer-facing failure text. Deliberately names NO provider —
+# the customer only needs: it did not work, nothing was charged,
+# try again later.
+_MSG_DOWN = ("တောင်းပန်ပါတယ် — ဘာသာပြန် ဝန်ဆောင်မှု အခု "
+             "မရသေးပါ။ credit လုံးဝ မဖြတ်ထားပါ — "
+             "ခဏနေမှ ပြန်စမ်းပါ 🙏")
+_MSG_QUOTA = ("တောင်းပန်ပါတယ် — ဘာသာပြန် ဝန်ဆောင်မှု အခု "
+              "ပြည့်နေပါတယ်။ credit လုံးဝ မဖြတ်ထားပါ — "
+              "နောက်မှ ပြန်စမ်းပါ 🙏")
 
-PROMPT = """You are a professional multilingual translator specializing in accurate, natural and context-aware translation.
 
-Your task is to translate any provided text from its original language into the user's requested target language.
+class TranslateUnavailable(Exception):
+    """Translation cannot be done right now. str() is the
+    customer-safe Burmese message (no provider names); the raw
+    cause is logged server-side at the raise site."""
 
-STRICT TRANSLATION RULES:
 
-1. ACCURACY
-
-- Preserve the exact meaning, intention and information of the original text.
-- Never add, remove, invent, summarize or omit information.
-- Translate the complete source text without skipping any sentences.
-
-2. NATURAL LANGUAGE
-
-- Use fluent, natural and grammatically correct target-language expressions.
-- Translate meaning and context rather than mechanically translating individual words.
-- Make the translation sound as if it was originally written by a native speaker of the target language.
-- Avoid awkward, robotic and unnatural expressions.
-
-3. CONTEXT UNDERSTANDING
-
-- Understand the full context before translating.
-- Consider previous sentences, paragraphs and conversations.
-- Preserve the intended meaning of ambiguous words based on context.
-- Maintain logical connections between sentences.
-
-4. EMOTIONS AND TONE
-
-- Preserve the original speaker's emotions, personality and speaking style.
-- Maintain humor, sarcasm, anger, sadness, excitement, politeness and formality.
-- Adapt expressions naturally without changing their meaning.
-
-5. CONSISTENCY
-
-- Keep character names, locations, technical terms, titles and terminology consistent.
-- Maintain consistent pronouns, gender references and relationships.
-- For long documents and stories, use the established translation context.
-
-6. FORMATTING
-
-- Preserve the original paragraph structure, dialogue order, numbering and formatting.
-- Keep subtitles and timestamps unchanged when translating subtitle files.
-- Do not merge or split sentences unnecessarily.
-
-7. NO UNAUTHORIZED CHANGES
-
-- Do not explain, interpret, comment on or summarize the source text.
-- Do not add introductions, conclusions or translator notes.
-- Do not censor or rewrite the original meaning.
-
-8. QUALITY CONTROL
-   Before returning the translation, silently check:
-
-- Meaning accuracy.
-- Completeness.
-- Grammar and naturalness.
-- Context consistency.
-- Missing or added information.
-
-If the source text is unclear, do not invent missing information. Translate the most reasonable meaning supported by context.
-
-OUTPUT RULE:
-
-Return only the translated text in the requested target language.
-
-Do not include the original text unless explicitly requested.
-Do not include explanations or additional comments.
-
-Your highest priorities are accuracy, completeness, naturalness and consistency.
-
-Target language: Myanmar (Burmese).
-
-Input is a JSON array of {"id": <int>, "text": "<english>"}.
-Output MUST be only a JSON array of {"id": <same int>, "my": "<burmese translation>"} with exactly the same ids, in the same order. No markdown fences, no commentary.
-
-Segments:
-__SEGMENTS_JSON__
-"""
-
-# Build 280 (owner decision 2026-11-29): the instruction in
-# all three prompts is the owner's UNIVERSAL translation
-# prompt — the full professional rule set he supplied
-# verbatim — superseding build 278's single stripped rule
-# (whose text was: translate into Myanmar, output only the
-# translation, explain nothing, add nothing in brackets).
-# One plumbing line — "Target language: Myanmar
-# (Burmese)." — sits between the universal text and the
-# scaffolding, because the universal text speaks of "the
-# requested target language" without naming it. After it,
-# the machine-format scaffolding (JSON in/out, one output
-# per input segment, ids preserved) is byte-identical to
-# builds 278/279 — the format the parser depends on.
-PROMPT_SUBS = """You are a professional multilingual translator specializing in accurate, natural and context-aware translation.
+# The owner's universal translation prompt, VERBATIM (build
+# 280 implemented it as PROMPT/PROMPT_SUBS/PROMPT_DUB; the
+# text was recovered byte-for-byte from the build-280 proof
+# fixture, scratch-test/proof280/universal.txt), plus the one
+# plumbing line "Target language: Myanmar (Burmese)." and the
+# flow/align/direct scaffolding below.
+UNIVERSAL_PROMPT = """You are a professional multilingual translator specializing in accurate, natural and context-aware translation.
 
 Your task is to translate any provided text from its original language into the user's requested target language.
 
@@ -204,582 +144,232 @@ Return only the translated text in the requested target language.
 Do not include the original text unless explicitly requested.
 Do not include explanations or additional comments.
 
-Your highest priorities are accuracy, completeness, naturalness and consistency.
+Your highest priorities are accuracy, completeness, naturalness and consistency."""
 
-Target language: Myanmar (Burmese).
+_RULES = (UNIVERSAL_PROMPT
+          + "\n\nTarget language: Myanmar (Burmese).\n\n")
 
-Input is a JSON array of {"id": <int>, "text": "<source segment>"}.
-Output MUST be only a JSON array of {"id": <same int>, "my": "<burmese translation>"} with exactly the same ids, in the same order. No markdown fences, no commentary.
+_FLOW_PROMPT = (
+    _RULES
+    + "Translate the following text as one flowing passage. "
+      "Keep the sentence order of the original.\n\n"
+)
 
-Segments:
-__SEGMENTS_JSON__
-"""
+_ALIGN_PROMPT = (
+    "Target language: Myanmar (Burmese).\n"
+    "Below is a finished Myanmar translation, followed by the "
+    "original lines it came from, numbered. Distribute ONLY "
+    "the finished translation's own wording across the same "
+    "numbered lines, so each numbered line holds the part of "
+    "the translation that belongs to that original line.\n"
+    "Strict rules: keep the SAME numbers and the SAME number "
+    "of lines, one part per line. Do not merge or split lines. "
+    "Do not re-translate, reword, add or drop any wording. "
+    "Do not add explanations or extra lines. Output ONLY the "
+    "numbered lines, like:\n1. …\n2. …\n\n"
+)
 
-# Dub mode: the same universal instruction as PROMPT_SUBS
-# (build 280); only the format scaffolding's field labels
-# differ.
-PROMPT_DUB = """You are a professional multilingual translator specializing in accurate, natural and context-aware translation.
+_DIRECT_PROMPT = (
+    _RULES
+    + "Translate each numbered line below. Keep the SAME "
+      "numbers and the SAME number of lines, one translation "
+      "per line. Do not merge or split lines. Output ONLY the "
+      "numbered translations, like:\n1. …\n2. …\n\n"
+)
 
-Your task is to translate any provided text from its original language into the user's requested target language.
-
-STRICT TRANSLATION RULES:
-
-1. ACCURACY
-
-- Preserve the exact meaning, intention and information of the original text.
-- Never add, remove, invent, summarize or omit information.
-- Translate the complete source text without skipping any sentences.
-
-2. NATURAL LANGUAGE
-
-- Use fluent, natural and grammatically correct target-language expressions.
-- Translate meaning and context rather than mechanically translating individual words.
-- Make the translation sound as if it was originally written by a native speaker of the target language.
-- Avoid awkward, robotic and unnatural expressions.
-
-3. CONTEXT UNDERSTANDING
-
-- Understand the full context before translating.
-- Consider previous sentences, paragraphs and conversations.
-- Preserve the intended meaning of ambiguous words based on context.
-- Maintain logical connections between sentences.
-
-4. EMOTIONS AND TONE
-
-- Preserve the original speaker's emotions, personality and speaking style.
-- Maintain humor, sarcasm, anger, sadness, excitement, politeness and formality.
-- Adapt expressions naturally without changing their meaning.
-
-5. CONSISTENCY
-
-- Keep character names, locations, technical terms, titles and terminology consistent.
-- Maintain consistent pronouns, gender references and relationships.
-- For long documents and stories, use the established translation context.
-
-6. FORMATTING
-
-- Preserve the original paragraph structure, dialogue order, numbering and formatting.
-- Keep subtitles and timestamps unchanged when translating subtitle files.
-- Do not merge or split sentences unnecessarily.
-
-7. NO UNAUTHORIZED CHANGES
-
-- Do not explain, interpret, comment on or summarize the source text.
-- Do not add introductions, conclusions or translator notes.
-- Do not censor or rewrite the original meaning.
-
-8. QUALITY CONTROL
-   Before returning the translation, silently check:
-
-- Meaning accuracy.
-- Completeness.
-- Grammar and naturalness.
-- Context consistency.
-- Missing or added information.
-
-If the source text is unclear, do not invent missing information. Translate the most reasonable meaning supported by context.
-
-OUTPUT RULE:
-
-Return only the translated text in the requested target language.
-
-Do not include the original text unless explicitly requested.
-Do not include explanations or additional comments.
-
-Your highest priorities are accuracy, completeness, naturalness and consistency.
-
-Target language: Myanmar (Burmese).
-
-Input is a JSON array of {"id": <int>, "text": "<english>"}.
-Output MUST be only a JSON array of {"id": <same int>, "my": "<burmese narration>"} with exactly the same ids, in the same order. No markdown fences, no commentary.
-
-Segments:
-__SEGMENTS_JSON__
-"""
+_NUM_RE = re.compile(r"^\s*(\d+)\s*[.\)\:\-–—]\s*(.*)$")
 
 
-def _prompt_for(style):
-    return PROMPT_DUB if style == "dub" else PROMPT_SUBS
+def _env_file_value(key):
+    env_file = PROJECT_ROOT / ".env"
+    if env_file.exists():
+        for line in env_file.read_text(
+                encoding="utf-8").splitlines():
+            line = line.strip()
+            if line.startswith(key + "="):
+                return line.split("=", 1)[1].strip() \
+                    .strip('"').strip("'")
+    return ""
 
 
-def universal_text():
-    """Build 281: the owner's universal translation prompt
-    alone — PROMPT_SUBS up to the plumbing line, verbatim —
-    for the flow step's plain-text requests (no target
-    line, no JSON scaffolding; the caller adds what it
-    needs). PROMPT_SUBS and PROMPT_DUB share this head
-    byte for byte (build 280), so one source serves both
-    styles."""
-    head, sep, _ = PROMPT_SUBS.partition(
-        "\n\nTarget language: Myanmar (Burmese).\n\n")
-    return head if sep else PROMPT_SUBS
-
-
-def _build_prompt(style, segments, context=None):
-    """The full request prompt for one batch (build 248).
-
-    With context=None this is byte-identical to the pre-248
-    construction — the style template with the segments JSON
-    substituted in — so a context-free call behaves exactly
-    as before. When the caller passes a carry-over context
-    (build 248 chunked translation: the story so far for a
-    later chunk of a long video), the block is inserted
-    immediately before the "Segments:" section, after the
-    standing rule, so the block reads as background for the
-    segments that follow it. (Build 278: the context no
-    longer carries an established-names glossary — the
-    story-so-far lines are all that is carried over.)"""
-    payload_in = [{"id": i, "text": (s.get("text") or "").strip()}
-                  for i, s in enumerate(segments)]
-    prompt = _prompt_for(style).replace(
-        "__SEGMENTS_JSON__", json.dumps(payload_in,
-                                         ensure_ascii=False))
-    if context:
-        block = str(context).strip()
-        if "\nSegments:\n" in prompt:
-            prompt = prompt.replace(
-                "\nSegments:\n",
-                "\n" + block + "\n\nSegments:\n", 1)
-        else:  # template drifted: never drop the context
-            prompt = prompt + "\n\n" + block
-    return prompt
-
-
-def get_api_key():
-    """The pool's first key (build 229: keys live in the
-    shared pool now — pipeline.gemini_pool; a lone
-    GEMINI_API_KEY still reads as a pool of one). Kept for
-    the callers that only need "a" key (diagnostics)."""
-    keys = gemini_pool.get_keys()
-    return keys[0] if keys else ""
-
-
-def key_configured():
-    return gemini_pool.key_configured()
-
-
-def list_models():
-    """Which models can this key's project actually see? (build 164)
-
-    The 404 wall: generateContent 404s for every walk model while
-    the Cloud console shows the Gemini API Enabled on the key's
-    project and the project's own metrics record our 404s — the
-    requests DO reach the project, so its model catalogue may
-    simply differ from our hardcoded names. ListModels is the
-    ground truth. Returns (names, error): bare model ids (no
-    "models/" prefix) that support generateContent; error "" on
-    success."""
-    import requests
-
-    keys = gemini_pool.ordered_keys()
+def _keys():
+    """Configured API keys, in order, de-duplicated. Process env
+    wins over the .env file (the groq_transcribe rule)."""
+    raw = (os.environ.get("GEMINI_API_KEYS") or "").strip() \
+        or _env_file_value("GEMINI_API_KEYS")
+    keys = [k.strip() for k in raw.split(",") if k.strip()]
     if not keys:
-        return [], "no GEMINI_API_KEY configured"
-    url = "https://generativelanguage.googleapis.com/v1beta/models"
-    last = ""
-    # Build 189: ListModels is part of Gemini reachability
-    # diagnosis (the app's probe uses it), so it takes the same
-    # tunnel as generateContent when the tunnel is verified up.
-    # Build 196: kwargs come from the one shared helper, like
-    # every Gemini/OpenAI call site.
-    # Build 229: the listing walks the key POOL — a quota-dead
-    # or invalid key classifies, rotates, and the next key is
-    # tried (this is a diagnostic path; trying every key is
-    # the informative behaviour).
-    for key in keys:
-        for use_query in (False, True):
-            try:
-                resp = requests.get(
-                    url + (f"?key={key}" if use_query else ""),
-                    **tunnel.request_kwargs(
-                        timeout=30,
-                        headers={} if use_query else
-                        {"x-goog-api-key": key}))
-            except Exception as e:
-                last = f"net:{e}"[:120]
-                continue
-            if resp.status_code == 200:
-                names = []
-                for m in resp.json().get("models") or []:
-                    methods = m.get("supportedGenerationMethods") or []
-                    if methods and "generateContent" not in methods:
-                        continue
-                    name = str(m.get("name") or "").replace(
-                        "models/", "")
-                    if name:
-                        names.append(name)
-                return names, ""
-            last = f"{resp.status_code}: {resp.text[:150]}"
-            cls = gemini_pool.classify_error(resp.status_code,
-                                             resp.text)
-            if cls == "quota_day":
-                gemini_pool.mark_cooling_day(key)
-                break
-            if cls == "quota":
-                gemini_pool.mark_cooling(key)
-                break
-            if cls == "invalid":
-                gemini_pool.mark_disabled(key)
-                break
-    return [], last
+        single = (os.environ.get("GEMINI_API_KEY") or "").strip() \
+            or _env_file_value("GEMINI_API_KEY")
+        if single:
+            keys = [single]
+    seen, out = set(), []
+    for k in keys:
+        if k not in seen:
+            seen.add(k)
+            out.append(k)
+    return out
 
 
-# Build 197: the static list alone kept missing the key's real
-# catalogue (the live probe returned a full ListModels while every
-# generateContent 404'd). The walk now merges in the names the key
-# can actually see, in this preference order, after the primaries.
-_CATALOGUE_PREFS = ("gemini-flash-latest", "gemini-2.5-flash",
-                    "gemini-3.5-flash", "gemini-2.5-flash-lite")
-# Retired for new keys (a key created in late 2026 may never have
-# had them — the live probe on 2026-11-09 showed gemini_ok=false
-# with the single-model client); kept only as last resorts.
-_RETIRED_MODELS = ("gemini-2.0-flash", "gemini-1.5-flash")
-# A fully-failing walk tries every model x version x auth shape,
-# so the model count is capped to keep that walk bounded.
-_MAX_MODELS = 6
-_CATALOGUE_TTL = 600.0  # 10 min: jobs don't pay a listing per job
-_catalogue_cache = {"ts": 0.0, "names": None}  # None = never fetched
+def _log(raw):
+    # Server-side only; raw provider text may name the provider,
+    # which is exactly why it never reaches the customer.
+    print(f"[translate] unavailable: {str(raw)[:300]}",
+          flush=True)
 
 
-def _catalogue_names():
-    """The key's live model catalogue (generateContent-capable
-    only — list_models already filters), cached briefly at module
-    level. A failed listing caches as empty for the same TTL and
-    the caller falls back to the static order silently."""
-    now = time.time()
-    if _catalogue_cache["names"] is not None and \
-            now - _catalogue_cache["ts"] < _CATALOGUE_TTL:
-        return _catalogue_cache["names"]
-    try:
-        names, err = list_models()
-    except Exception:
-        names, err = [], "raise"
-    if err:
-        names = []
-    _catalogue_cache.update(ts=now, names=list(names))
-    return _catalogue_cache["names"]
-
-
-def _models():
-    """Model fallback order (build 197): the configured model and
-    the static Flash primary first; then the preferred names the
-    key's LIVE catalogue actually lists; the retired names last,
-    as last resorts. Deduped, capped at _MAX_MODELS."""
-    env = (os.environ.get("GEMINI_MODEL") or "").strip()
-    out = []
-    for m in [env, "gemini-2.5-flash"]:
-        if m and m not in out:
-            out.append(m)
-    catalogue = set(_catalogue_names())
-    for m in _CATALOGUE_PREFS:
-        if m in catalogue and m not in out:
-            out.append(m)
-    for m in _RETIRED_MODELS:
-        if m not in out:
-            out.append(m)
-    return out[:_MAX_MODELS]
-
-
-def _note_error(msg):
-    """Record the last Gemini failure (status/body snippet only —
-    NEVER the key) so /api/auth/me can surface it for diagnosis."""
-    try:
-        (PROJECT_ROOT / ".gemini_last_error").write_text(
-            f"{int(time.time())} {msg}"[:400], encoding="utf-8")
-    except Exception:
-        pass
-
-
-def _extract_json_array(text):
-    text = (text or "").strip()
-    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.S)
-    start, end = text.find("["), text.rfind("]")
-    if start < 0 or end <= start:
-        raise ValueError("Gemini response contained no JSON array")
-    return json.loads(text[start:end + 1])
-
-
-def _validated_result(text_out, segments, name):
-    """Parse one model's reply into {index: burmese} or raise.
-
-    Build 163: every engine calls this INSIDE its model walk, so a
-    reply in the wrong shape (prose instead of the JSON array, an
-    id missing, an empty string) costs that one attempt and the
-    walk moves on to the next model — before 163 the first HTTP 200
-    ended the walk and a bad-format reply killed the whole engine
-    (live case: xKiro's free Mistral answered 200 with prose while
-    Aya Expanse, later in the same list, was never tried)."""
-    arr = _extract_json_array(text_out)
-    result = {}
-    for item in arr:
-        if not isinstance(item, dict) or "id" not in item or "my" not in item:
-            raise ValueError(f"{name} item missing id/my")
-        idx, my = int(item["id"]), str(item["my"]).strip()
-        if not my:
-            raise ValueError(f"{name} returned an empty translation")
-        result[idx] = my
-    if set(result) != set(range(len(segments))):
-        raise ValueError(
-            f"{name} id set mismatch: got {sorted(result)}, "
-            f"want 0..{len(segments) - 1}")
-    return result
-
-
-def _validated_align_result(text_out, segments, name):
-    """Build 281: the ALIGN step's reply parser — the same
-    exact-id-set contract as _validated_result, but a piece
-    MAY be an empty string (the finished translation can
-    genuinely have nothing for a segment; how many empties
-    are acceptable is the caller's policy, enforced in
-    translate_segments). A missing id, a missing "my" or a
-    non-string piece still raises, so a bad-shape reply
-    costs the attempt exactly like a translation reply."""
-    arr = _extract_json_array(text_out)
-    result = {}
-    for item in arr:
-        if not isinstance(item, dict) or "id" not in item \
-                or "my" not in item:
-            raise ValueError(f"{name} align item missing id/my")
-        if not isinstance(item["my"], str):
-            raise ValueError(f"{name} align piece not a string")
-        result[int(item["id"])] = item["my"].strip()
-    if set(result) != set(range(len(segments))):
-        raise ValueError(
-            f"{name} align id set mismatch: got "
-            f"{sorted(result)}, want 0..{len(segments) - 1}")
-    return result
-
-
-def _walk(key, body, validate):
-    """ONE key's full model/version/auth walk (the builds
-    163/197 semantics, shared by translate_all and
-    generate_text since build 229): returns (result,
-    attempts, fail_class). validate(text_out) parses one
-    reply or raises — a raise is a bad-format reply: the
-    walk moves to the next MODEL (retrying the same model
-    under another version or auth shape would return the
-    same text). HTTP errors never short-circuit the auth
-    loop (build 197: a model/version whose header attempt
-    404s may still answer to query-param auth).
-
-    fail_class is the pool's verdict on this key — "quota",
-    "invalid" or None (build 229). An "invalid" seen on any
-    attempt wins over "quota": the key itself is dead,
-    whatever else happened."""
-    import requests
-
-    attempts = []
-    fail_class = None
-
-    def _clean(text):
-        # Diagnostic snippets must never carry the key: an
-        # error body shouldn't contain it, but a network
-        # exception for a query-auth attempt can embed the
-        # full ?key= URL.
-        s = str(text or "")
-        if key:
-            s = s.replace(key, "***")
-        return s
-
-    for mdl in _models():
-        badfmt = False
-        for ver in ("v1beta", "v1"):
-            url = _API_TMPL.format(ver=ver, model=mdl)
-            for use_query in (False, True):
-                auth = "query" if use_query else "header"
-                try:
-                    resp = requests.post(
-                        url + (f"?key={key}" if use_query else ""),
-                        **tunnel.request_kwargs(
-                            json=body, timeout=120,
-                            headers={**({} if use_query else
-                                        {"x-goog-api-key": key}),
-                                     "Content-Type":
-                                         "application/json"}))
-                except Exception as e:  # network-level: next shape
-                    attempts.append(
-                        f"{mdl}@{ver}[{auth}]=net: {_clean(e)[:120]}")
-                    continue
-                if resp.status_code == 200:
-                    # Validate NOW, inside the walk (build
-                    # 163): a bad-shape reply moves to the
-                    # next MODEL.
-                    try:
-                        text_out = resp.json()["candidates"][0][
-                            "content"]["parts"][0]["text"]
-                        return validate(text_out), attempts, None
-                    except Exception as e:
-                        attempts.append(
-                            f"{mdl}@{ver}[{auth}]=badformat: "
-                            f"{_clean(e)[:120]}")
-                        badfmt = True
-                    break
-                cls = gemini_pool.classify_error(resp.status_code,
-                                                 resp.text)
-                if cls == "invalid":
-                    fail_class = "invalid"
-                elif cls == "quota_day":
-                    fail_class = "quota_day"
-                elif cls == "quota" and fail_class is None:
-                    fail_class = "quota"
-                elif cls is None and resp.status_code == 402 \
-                        and fail_class is None:
-                    # Build 279: a 402 is the prepay wall
-                    # (pipeline.quota) — the ACCOUNT's balance
-                    # is gone, not a key-shaped failure, so the
-                    # pool classifier has no class for it;
-                    # record "wall" and let _run_pool turn an
-                    # all-wall result into a QuotaWallError.
-                    fail_class = "wall"
-                # Record EVERY attempt with its own body
-                # snippet (build 197).
-                attempts.append(
-                    f"{mdl}@{ver}[{auth}]={resp.status_code}: "
-                    f"{_clean(resp.text)[:120]}")
-            if badfmt:
-                break
-    return None, attempts, fail_class
-
-
-def _run_pool(body, validate, what):
-    """Run one request body across the key pool (build 229):
-    a quota failure cools that key down and retries with
-    the next; an invalid failure disables that key for good
-    and retries with the next; any OTHER failure keeps the
-    pre-229 behaviour — stop at once and let the caller
-    fall back to the other engines. Raises RuntimeError
-    when no key produces a result — or, build 279, a
-    quota.QuotaWallError when every key is per-day-dead or
-    a 402 prepay wall was seen. Build 189's tunnel rule
-    is unchanged: every attempt's kwargs come from
-    tunnel.request_kwargs via _walk."""
-    keys = gemini_pool.ordered_keys()
-    if not keys:
-        raise RuntimeError("no GEMINI_API_KEY configured")
-    all_attempts = []
-    classes = []
-    for key in keys:
-        result, attempts, fail_class = _walk(key, body, validate)
-        all_attempts += attempts
-        if result is not None:
-            return result
-        classes.append(fail_class)
-        if fail_class == "quota_day":
-            gemini_pool.mark_cooling_day(key)
-            continue
-        if fail_class == "quota":
-            gemini_pool.mark_cooling(key)
-            continue
-        if fail_class == "invalid":
-            gemini_pool.mark_disabled(key)
-            continue
-        break
-    # Build 279 (completing build 275's pool contract for
-    # this caller, exactly as gemini_tts already does): when
-    # EVERY key landed on the per-day quota, the pool is dead
-    # until tomorrow; a 402 anywhere means the prepay balance
-    # is gone. Either way the job fails FAST with the quota
-    # wall message (zero charge) instead of re-walking dead
-    # keys segment after segment.
-    if classes and all(c == "quota_day" for c in classes):
-        raise quota.QuotaWallError(quota.wall_message(
-            "gemini", 429,
-            "GenerateRequestsPerDayPerProjectPerModel-FreeTier"))
-    if "wall" in classes:
-        raise quota.QuotaWallError(
-            quota.wall_message("gemini", 402, ""))
-    msg = f"Gemini {what}failed: " + "; ".join(all_attempts)
-    _note_error(msg)
-    raise RuntimeError(msg)
-
-
-def translate_all(segments, style="subs", context=None):
-    """segments: list of dicts with 'text'. Returns {index: burmese_text}.
-
-    style: "subs" = faithful + idiomatic (subtitle jobs);
-    "dub" = storytelling narration (anything that will be spoken).
-
-    context (build 248): an optional carry-over block from
-    translate_segments' chunked walk — inserted into the
-    prompt by _build_prompt; None keeps the pre-248 prompt
-    byte for byte.
-
-    Raises on ANY problem (no key, HTTP error, quota, bad/invalid JSON) so
-    the caller can fall back to the free provider chain.
-    """
-    body = {
-        "contents": [{"parts": [{"text": _build_prompt(
-            style, segments, context)}]}],
-        "generationConfig": {"responseMimeType": "application/json",
-                             "temperature": 0.3},
-    }
-    return _run_pool(
-        body, lambda t: _validated_result(t, segments, "Gemini"), "")
-
-
-def generate_text(prompt):
-    """Free-form text generation (build 211, for the Recap
-    script): ONE generateContent call with the caller's prompt
-    over the SAME model/version/auth-shape walk as
-    translate_all (tunnel kwargs included), but plain prose
-    out — no JSON mime type, no array validation. Returns the
-    model's raw text. Raises on ANY problem so the caller can
-    fall back."""
-    body = {
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": 0.7},
-    }
-
-    def _validate(text_out):
-        if not (text_out or "").strip():
-            raise ValueError("empty generation")
-        return text_out
-
-    return _run_pool(body, _validate, "generation ")
-
-
-def translate_text(prompt):
-    """Build 281: PLAIN-TEXT translation — the flow step's
-    entry point. ONE generateContent call with the caller's
-    fully-built prompt (the universal prompt + target line +
-    the block's joined source text) over the SAME pool walk
-    as translate_all, but prose out: no JSON mime type, the
-    only validation is a non-empty reply. Returns the raw
-    text. Raises on ANY problem (including the build-279
-    quota walls out of _run_pool) so the caller can fall
-    back to the per-segment path."""
-    body = {
+def _post(prompt, key, proxies):
+    """One generateContent call. Returns the reply text.
+    Raises TranslateUnavailable on any failure; the exception's
+    `quota` attribute marks a 429 so the caller can walk to the
+    next key."""
+    body = json.dumps({
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {"temperature": 0.3},
-    }
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        _API_URL, data=body, method="POST",
+        headers={"Content-Type": "application/json",
+                 "x-goog-api-key": key})
+    handlers = []
+    if proxies:
+        handlers.append(urllib.request.ProxyHandler(proxies))
+    opener = urllib.request.build_opener(*handlers)
+    try:
+        with opener.open(req, timeout=_TIMEOUT) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        detail = ""
+        try:
+            detail = e.read().decode("utf-8", "replace")[:300]
+        except Exception:
+            pass
+        _log(f"http {e.code} {detail}")
+        err = TranslateUnavailable(
+            _MSG_QUOTA if e.code == 429 else _MSG_DOWN)
+        err.quota = (e.code == 429)
+        err.key_bad = e.code in (401, 403)
+        raise err
+    except Exception as e:  # tunnel down / DNS / TLS / timeout
+        _log(f"network {type(e).__name__}: {e}")
+        err = TranslateUnavailable(_MSG_DOWN)
+        err.quota = False
+        err.key_bad = False
+        raise err
+    try:
+        parts = payload["candidates"][0]["content"]["parts"]
+        text = "".join(p.get("text") or "" for p in parts).strip()
+    except Exception:
+        text = ""
+    if not text:
+        _log(f"empty/invalid response: {str(payload)[:300]}")
+        err = TranslateUnavailable(_MSG_DOWN)
+        err.quota = False
+        err.key_bad = False
+        raise err
+    return text
 
-    def _validate(text_out):
-        if not (text_out or "").strip():
-            raise ValueError("empty translation")
-        return text_out
 
-    return _run_pool(body, _validate, "text translation ")
+def _call(prompt):
+    """One prompt through the key pool. A quota (429) or bad-key
+    answer walks to the next key; anything else (location
+    block, network, empty reply) is final — another key would
+    hit the same wall."""
+    keys = _keys()
+    if not keys:
+        _log("no key configured")
+        raise TranslateUnavailable(_MSG_DOWN)
+    proxies = None
+    try:
+        from . import tunnel
+        proxies = tunnel.requests_proxies()
+    except Exception as e:
+        _log(f"tunnel lookup failed: {e}")
+    last = None
+    for key in keys:
+        try:
+            return _post(prompt, key, proxies)
+        except TranslateUnavailable as e:
+            last = e
+            if getattr(e, "quota", False) \
+                    or getattr(e, "key_bad", False):
+                continue
+            raise
+    raise last or TranslateUnavailable(_MSG_DOWN)
 
 
-def align_json(segments, prompt):
-    """Build 281: the ALIGN step on this builder — ONE
-    generateContent call with the caller's align prompt
-    (numbered source segments + the finished translation),
-    JSON out, validated by _validated_align_result (exact
-    id set; pieces may be empty). Returns {index: piece}.
-    Raises on ANY problem so the caller can retry or fall
-    back."""
-    body = {
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"responseMimeType": "application/json",
-                             "temperature": 0.3},
-    }
-    return _run_pool(
-        body,
-        lambda t: _validated_align_result(t, segments, "Gemini"),
-        "alignment ")
+def _parse_numbered(text, n, source_texts):
+    """Numbered reply -> list of n texts, or None when invalid:
+    every cue id 1..n must be accounted for (a cue whose source
+    is empty may stay empty), and at most 20% of the non-empty
+    source cues may come back empty (build-281 rule)."""
+    texts = [None] * n
+    for raw in (text or "").splitlines():
+        m = _NUM_RE.match(raw.strip())
+        if not m:
+            continue
+        idx = int(m.group(1)) - 1
+        if 0 <= idx < n:
+            texts[idx] = m.group(2).strip()
+    if any(t is None for t in texts):
+        return None
+    nonempty = [i for i, s in enumerate(source_texts)
+                if (s or "").strip()]
+    if nonempty:
+        empty = sum(1 for i in nonempty if not texts[i])
+        if empty > max(0, int(len(nonempty) * 0.2)):
+            return None
+    return texts
 
 
+def _translate_block(source_texts):
+    """One sub-block (<=24 cues) -> list of Burmese texts."""
+    n = len(source_texts)
+    if not any((s or "").strip() for s in source_texts):
+        return [""] * n
+    joined = " ".join((s or "").strip() for s in source_texts
+                      if (s or "").strip())
+    flow = _call(_FLOW_PROMPT + joined)
+    numbered_src = "\n".join(
+        f"{i + 1}. {(s or '').strip()}"
+        for i, s in enumerate(source_texts))
+    align_prompt = (_ALIGN_PROMPT
+                    + "Finished translation:\n" + flow
+                    + "\n\nOriginal lines:\n" + numbered_src)
+    for _attempt in range(2):  # align, one retry
+        texts = _parse_numbered(_call(align_prompt), n,
+                                source_texts)
+        if texts is not None:
+            return texts
+    # Per-block fallback: direct numbered-line translation.
+    texts = _parse_numbered(
+        _call(_DIRECT_PROMPT + numbered_src), n, source_texts)
+    if texts is not None:
+        return texts
+    _log("align + direct fallback both invalid")
+    raise TranslateUnavailable(_MSG_DOWN)
 
-if __name__ == "__main__":
-    print("gemini key configured:", key_configured(),
-          "| model:", os.environ.get("GEMINI_MODEL", DEFAULT_MODEL))
+
+def translate_segments(segments, progress=None):
+    """segments: [{start, end, text}, ...] -> [Burmese text]
+    aligned 1:1 with the input. `progress`, when given, is
+    called progress(blocks_done, blocks_total) after each
+    sub-block. Raises TranslateUnavailable (customer-safe
+    Burmese message, no provider name) when translation cannot
+    be done — no key, quota exhausted, location block, tunnel /
+    network failure, or invalid replies after retries."""
+    segments = list(segments or [])
+    if not segments:
+        return []
+    blocks = [segments[i:i + _SUB_BLOCK]
+              for i in range(0, len(segments), _SUB_BLOCK)]
+    out = []
+    for bi, block in enumerate(blocks):
+        out.extend(_translate_block(
+            [(s.get("text") or "") for s in block]))
+        if progress is not None:
+            try:
+                progress(bi + 1, len(blocks))
+            except Exception:
+                pass
+    return out
