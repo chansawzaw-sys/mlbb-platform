@@ -92,24 +92,41 @@
     font-weight: 600; }
   video { width: 100%; border-radius: 10px; margin-top: 12px; background: #000; }
   /* ---------- editor ---------- */
+  /* Mobile scroll fix: the stage fills most of a phone
+     viewport (a 9:16 frame is ~640px tall at 390px wide), so
+     touch-action:none here swallowed every vertical swipe
+     that started on the picture and the page would not
+     scroll. pan-y hands vertical drags back to the browser
+     (page scroll); horizontal drags still reach the pointer
+     handlers. The exceptions are the steps where a drag on
+     the picture IS the editing gesture: step 3 (drag empty
+     stage = draw a blur box, drag a box = move it) and
+     step 5 (drag the logo). wizShow() stamps the step on
+     the stage as data-step, and only there do the stage /
+     boxes / logo claim every touch. On every other step
+     they are pan-y like the rest of the page, so a swipe
+     starting on the picture — or on a leftover blur box —
+     scrolls. */
   #stage { position: relative; width: 100%; margin-top: 10px; border-radius: 10px;
-    overflow: hidden; background: #000; touch-action: none; user-select: none;
+    overflow: hidden; background: #000; touch-action: pan-y; user-select: none;
     -webkit-user-select: none; }
+  #stage[data-step="3"], #stage[data-step="3"] .blurBox,
+  #stage[data-step="5"] #logoEl { touch-action: none; }
   /* blur picker stage (build 226: Recap / Commentary /
      Captions review) — the wizard #stage's twin, class-based
      so each product view can own one; .blurBox is shared. */
   .bp-stage { position: relative; width: 100%; margin-top: 10px; border-radius: 10px;
-    overflow: hidden; background: #000; touch-action: none; user-select: none;
+    overflow: hidden; background: #000; touch-action: pan-y; user-select: none;
     -webkit-user-select: none; }
   .bp-stage img { width: 100%; display: block; pointer-events: none; }
   #frameImg { width: 100%; display: block; pointer-events: none; }
-  #logoEl { position: absolute; display: none; cursor: grab; touch-action: none;
+  #logoEl { position: absolute; display: none; cursor: grab; touch-action: pan-y;
     filter: drop-shadow(0 1px 2px rgba(0,0,0,.5)); }
   /* blur boxes (build 209: up to 5 regions, numbered; the
      selected one gets a solid orange border) */
   .blurBox { position: absolute; border: 2px dashed #ffd34d;
     background: rgba(255,211,77,.15); backdrop-filter: blur(7px);
-    -webkit-backdrop-filter: blur(7px); cursor: move; touch-action: none; }
+    -webkit-backdrop-filter: blur(7px); cursor: move; touch-action: pan-y; }
   .blurBox.sel { border-style: solid; border-color: #ff9f1a; }
   .blurBox .bnum { position: absolute; top: 0; left: 0; pointer-events: none;
     background: #ffd34d; color: #33302a; font-size: 11px; font-weight: 700;
@@ -263,12 +280,13 @@
     padding: 0; flex: 0 0 auto; background: #2b5cff; color: #fff;
     font-size: 16px; font-weight: 700; border: 0; }
   #sbScrim { position: fixed; inset: 0; background: rgba(0,0,0,.55);
-    z-index: 59; display: none; }
+    z-index: 59; display: none; touch-action: none; }
   #sidebar { position: fixed; top: 0; left: 0; bottom: 0; z-index: 60;
     width: 272px; max-width: 84vw; background: var(--sheet);
     border-right: 1px solid var(--pill); padding: 16px 12px;
     transform: translateX(-105%); transition: transform .22s ease;
-    display: flex; flex-direction: column; gap: 4px; overflow-y: auto; }
+    display: flex; flex-direction: column; gap: 4px; overflow-y: auto;
+    overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
   #sidebar.open { transform: translateX(0); }
   .sb-head { font-size: 16px; font-weight: 700; padding: 2px 8px 14px; }
   /* Build 285: LegendDub brand marks. The wide gold wordmark
@@ -330,11 +348,13 @@
   #ttsHistBtn { width: auto; margin: 0; padding: 9px 14px; font-size: 17px;
     background: var(--field); border: 1px solid var(--border); border-radius: 12px; }
   #ttsHist { margin-top: 10px; }
-  #ttsSheetScrim { position: fixed; inset: 0; background: rgba(0,0,0,.55); z-index: 69; }
+  #ttsSheetScrim { position: fixed; inset: 0; background: rgba(0,0,0,.55);
+    z-index: 69; touch-action: none; }
   #ttsSheet { position: fixed; left: 0; right: 0; bottom: 0; z-index: 70;
     background: var(--sheet); border-top: 1px solid var(--cborder);
     border-radius: 16px 16px 0 0; padding: 8px 14px 18px;
-    max-height: 80vh; overflow-y: auto; }
+    max-height: 80vh; max-height: 80dvh; overflow-y: auto;
+    overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
   #ttsSheetBody { margin: 0; }
   #ttsAudio { width: 100%; margin-top: 12px; }
   .tts-poor { color: var(--err2); font-size: 13px; margin-top: 6px; }
@@ -1569,8 +1589,14 @@ function voiceChips(vs) {
 }
 /* Build 297: the picker runs off the built-in standard list
    only (Thiha / Nilar + pitch) — no server catalogue fetch,
-   so no premium / Gemini / clone voice can ever appear. */
-voiceChips(VOICE_STYLES_FALLBACK);
+   so no premium / Gemini / clone voice can ever appear.
+   The first render happens next to the first wizShow()
+   below, NOT here: voiceRow reads W.voice and W is a const
+   declared with the wizard controller further down, so
+   rendering at this point threw a TDZ ReferenceError that
+   killed the rest of this script — sidebar, wizard and
+   stage handlers never registered and the page sat frozen
+   (the owner's "cannot scroll" report). */
 
 /* ---------------- app shell (build 210) ----------------
    Burma-Voice-style shell: top bar (☰ + title + account
@@ -1602,7 +1628,7 @@ function showView(name) {
 }
 $("menuBtn").onclick = () => {
   $("sidebar").classList.add("open");
-  $("sbScrim").style.display = "";
+  $("sbScrim").style.display = "block";
 };
 $("sbScrim").onclick = closeSidebar;
 $("avatarBtn").onclick = () => showView("account");
@@ -2567,6 +2593,11 @@ function wizShow() {
     + " — " + T(WIZ_NAMES[W.step]);
   $("stageWrap").style.display =
     (previewId && W.step >= 2 && W.step <= 5) ? "" : "none";
+  // Stamp the step on the stage: CSS lets the stage claim
+  // every touch only on the draw step (3) and lets the logo
+  // claim touches only on its step (5); everywhere else a
+  // vertical swipe on the picture scrolls the page.
+  stage.dataset.step = W.step;
   // Build 226 (audit F-04): a file preview is a single frame
   // (nothing to scrub), and with NO frame at all the blur /
   // logo steps place blind — say so on those steps instead
@@ -2685,6 +2716,8 @@ function wizSummaryRender() {
       + " — ပြီးမှပဲ ဖြတ်ပါတယ်");
   $("wizSummary").textContent = lines.join("\n");
 }
+voiceChips(VOICE_STYLES_FALLBACK);  // first render; see the
+// build-297 note above voiceChips for why it lives here.
 wizShow();
 
 /* ---------- fresh start when a new link is put in ----------

@@ -6217,6 +6217,12 @@ def _pasteback_job_or_404(jid):
 
 @app.post("/api/admin/pasteback")
 def create_pasteback():
+    # Build 298: explicit admin gate — _accounts_guard trusts
+    # loopback callers and the Caddy proxy chain makes every
+    # request look loopback, so the guard alone does not hold
+    # now that public registration is open.
+    if not _require_admin():
+        return jsonify({"error": "admin ပဲ ရပါတယ်"}), 403
     # Admin gate: _accounts_guard 403s any non-admin on
     # /api/admin/* before this runs. Voice is fixed to Thiha
     # (the local version's dub voice) — the admin picks no
@@ -6267,6 +6273,12 @@ def create_pasteback():
 
 @app.get("/api/admin/pasteback/<jid>")
 def get_pasteback(jid):
+    # Build 298: explicit admin gate — _accounts_guard trusts
+    # loopback callers and the Caddy proxy chain makes every
+    # request look loopback, so the guard alone does not hold
+    # now that public registration is open.
+    if not _require_admin():
+        return jsonify({"error": "admin ပဲ ရပါတယ်"}), 403
     job = _pasteback_job_or_404(jid)
     if not job:
         return jsonify({"error": "job မတွေ့ပါ"}), 404
@@ -6275,6 +6287,12 @@ def get_pasteback(jid):
 
 @app.get("/api/admin/pasteback/<jid>/segments-en")
 def pasteback_segments_en(jid):
+    # Build 298: explicit admin gate — _accounts_guard trusts
+    # loopback callers and the Caddy proxy chain makes every
+    # request look loopback, so the guard alone does not hold
+    # now that public registration is open.
+    if not _require_admin():
+        return jsonify({"error": "admin ပဲ ရပါတယ်"}), 403
     """Numbered English segments for the paste-back panel —
     the source side the admin translates from."""
     job = _pasteback_job_or_404(jid)
@@ -6299,6 +6317,12 @@ def pasteback_segments_en(jid):
 
 @app.get("/api/admin/pasteback/<jid>/prompt.txt")
 def pasteback_prompt_txt(jid):
+    # Build 298: explicit admin gate — _accounts_guard trusts
+    # loopback callers and the Caddy proxy chain makes every
+    # request look loopback, so the guard alone does not hold
+    # now that public registration is open.
+    if not _require_admin():
+        return jsonify({"error": "admin ပဲ ရပါတယ်"}), 403
     job = _pasteback_job_or_404(jid)
     if not job:
         return jsonify({"error": "job မတွေ့ပါ"}), 404
@@ -6311,6 +6335,12 @@ def pasteback_prompt_txt(jid):
 
 @app.post("/api/admin/pasteback/<jid>/paste")
 def pasteback_paste(jid):
+    # Build 298: explicit admin gate — _accounts_guard trusts
+    # loopback callers and the Caddy proxy chain makes every
+    # request look loopback, so the guard alone does not hold
+    # now that public registration is open.
+    if not _require_admin():
+        return jsonify({"error": "admin ပဲ ရပါတယ်"}), 403
     """The paste-back itself: pasted Burmese text (JSON
     {"text"}) or an uploaded .srt file (multipart "srtfile",
     mapped by time overlap). Writes segments_my.json + the
@@ -6421,6 +6451,12 @@ def _srtdub_job_or_404(jid):
 
 @app.post("/api/admin/srtdub")
 def create_srtdub():
+    # Build 298: explicit admin gate — _accounts_guard trusts
+    # loopback callers and the Caddy proxy chain makes every
+    # request look loopback, so the guard alone does not hold
+    # now that public registration is open.
+    if not _require_admin():
+        return jsonify({"error": "admin ပဲ ရပါတယ်"}), 403
     # Admin gate: _accounts_guard 403s any non-admin on
     # /api/admin/* before this runs. Voice is fixed to Thiha
     # — the admin picks no translation engine because there
@@ -6503,6 +6539,12 @@ def create_srtdub():
 
 @app.get("/api/admin/srtdub/<jid>")
 def get_srtdub(jid):
+    # Build 298: explicit admin gate — _accounts_guard trusts
+    # loopback callers and the Caddy proxy chain makes every
+    # request look loopback, so the guard alone does not hold
+    # now that public registration is open.
+    if not _require_admin():
+        return jsonify({"error": "admin ပဲ ရပါတယ်"}), 403
     job = _srtdub_job_or_404(jid)
     if not job:
         return jsonify({"error": "job မတွေ့ပါ"}), 404
