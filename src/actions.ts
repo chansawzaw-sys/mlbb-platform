@@ -1317,6 +1317,15 @@ async function lobbyBlockReason(
 ): Promise<"OWN_LOBBY" | "IN_MATCH" | null> {
   const own = await ownOpenChallenge(db, playerId);
   if (own) return "OWN_LOBBY";
+  // Batch 54: an active Hook Duel lobby/game also binds the account —
+  // one account, one place, across MLBB and Hook Duel.
+  const hookRows = await db.select({ id: schema.hookGames.id }).from(schema.hookGames).where(
+    and(
+      inArray(schema.hookGames.status, ["open", "full", "live"]),
+      or(eq(schema.hookGames.hostId, playerId), eq(schema.hookGames.guestId, playerId)),
+    ),
+  ).limit(1);
+  if (hookRows.length > 0) return "IN_MATCH";
   const BLOCKING = ["ready_check", "live", "result_pending"];
   const allMatches = await db.select().from(schema.matches);
   const blocking = allMatches.filter(
@@ -6901,6 +6910,277 @@ function consumeGoogleRedirectState(
   if (!entry || entry.exp <= now || nonce !== entry.nonce) return { ok: false };
   return { ok: true, context: entry.context };
 }
+
+/* ================= Batch 54: Hook Duel (in-app hook game) =================
+ * Stake PvP only here; free practice vs AI is client-only (no coins).
+ * Server-authoritative: clients send move Y / throw angle+power / tug
+ * taps ONLY. Hit, score, winner and coin settlement are decided here.
+ * Lobby rules (owner 2026-12-24): one account = one active place
+ * (partial unique indexes + lobbyBlockReason cross-check), anyone may
+ * join the EXACT lobby clicked (atomic guest-slot claim — a race has
+ * exactly one winner, the rest get "full"), host may kick the guest
+ * before start, guest may leave / host may cancel before start with
+ * full refunds, first to 3 wins, pot - 5% fee to the winner.
+ * Load/bot guards: capped lobby list, per-player rate limits, move /
+ * tap minimum intervals enforced server-side, stale lobby/live sweeps
+ * refund locked coins, forfeit claim after 60s opponent inactivity. */
+type HookRow = typeof schema.hookGames.$inferSelect;
+type HookSide = "host" | "guest";
+interface HookState {
+  phase: string; round: number;
+  hostY: number; guestY: number; hostSeen: number; guestSeen: number;
+  hookBy: string; hookX: number; hookY: number; hookTx: number; hookTy: number;
+  hookAt: number; resolveAt: number;
+  tugBy: string; tugMeter: number; tugEndsAt: number;
+  cdHost: number; cdGuest: number;
+  lastTapHost: number; lastTapGuest: number;
+  lastMoveHost: number; lastMoveGuest: number;
+  phaseEndsAt: number; msg: string; seq: number;
+}
+const HOOK_WIN_SCORE = 3;
+const HOOK_HOST_X = 0.18;
+const HOOK_GUEST_X = 0.82;
+function hookDefaultState(now: number): HookState {
+  return {
+    phase: "aim", round: 1, hostY: 0.5, guestY: 0.5,
+    hostSeen: now, guestSeen: now,
+    hookBy: "", hookX: 0, hookY: 0, hookTx: 0, hookTy: 0, hookAt: 0, resolveAt: 0,
+    tugBy: "", tugMeter: 0, tugEndsAt: 0, cdHost: 0, cdGuest: 0,
+    lastTapHost: 0, lastTapGuest: 0, lastMoveHost: 0, lastMoveGuest: 0,
+    phaseEndsAt: 0, msg: "", seq: 0,
+  };
+}
+function hookParseState(raw: string): HookState {
+  const base = hookDefaultState(Date.now());
+  try {
+    const o = JSON.parse(raw || "{}") as Partial<HookState>;
+    return { ...base, ...o };
+  } catch { return base; }
+}
+function hookSideOf(row: HookRow, playerId: number): HookSide | null {
+  if (row.hostId === playerId) return "host";
+  if (row.guestId === playerId) return "guest";
+  return null;
+}
+async function hookActiveFor(db: Db, playerId: number): Promise<HookRow | null> {
+  const rows = await db.select().from(schema.hookGames).where(
+    and(
+      inArray(schema.hookGames.status, ["open", "full", "live"]),
+      or(eq(schema.hookGames.hostId, playerId), eq(schema.hookGames.guestId, playerId)),
+    ),
+  ).limit(1);
+  return rows[0] ?? null;
+}
+async function hookRowById(db: Db, id: number): Promise<HookRow | null> {
+  const rows = await db.select().from(schema.hookGames)
+    .where(eq(schema.hookGames.id, id)).limit(1);
+  return rows[0] ?? null;
+}
+function hookOut(row: HookRow, hostName: string, guestName: string) {
+  return {
+    id: row.id, host_id: row.hostId, guest_id: row.guestId ?? 0,
+    host_name: hostName, guest_name: guestName,
+    stake: row.stake, status: row.status,
+    host_score: row.hostScore, guest_score: row.guestScore,
+    winner_id: row.winnerId ?? 0, fee_amount: row.feeAmount,
+    finish_reason: row.finishReason, state_json: row.state,
+    version: row.version,
+    created_at: iso(row.createdAt) ?? "",
+  };
+}
+const hookGameShape = z.object({
+  id: z.number(), host_id: z.number(), guest_id: z.number(),
+  host_name: z.string(), guest_name: z.string(),
+  stake: z.number(), status: z.string(),
+  host_score: z.number(), guest_score: z.number(),
+  winner_id: z.number(), fee_amount: z.number(),
+  finish_reason: z.string(), state_json: z.string(),
+  version: z.number(), created_at: z.string(),
+});
+async function hookOutFull(db: Db, row: HookRow) {
+  const host = await getPlayer(db, row.hostId);
+  const guest = row.guestId ? await getPlayer(db, row.guestId) : null;
+  return hookOut(row, host?.name ?? "Player", guest?.name ?? "");
+}
+/** Guarded atomic stake lock: balance -> locked only while balance
+ *  still covers it. Returns new balance, or null (nothing moved). */
+async function hookLockStake(db: Db, playerId: number, stake: number): Promise<number | null> {
+  const r = await db.update(schema.players).set({
+    balance: sql`${schema.players.balance} - ${stake}`,
+    lockedCoins: sql`${schema.players.lockedCoins} + ${stake}`,
+  }).where(and(eq(schema.players.id, playerId), gte(schema.players.balance, stake)))
+    .returning({ balance: schema.players.balance });
+  return r[0]?.balance ?? null;
+}
+/** Guarded atomic refund of a locked stake + ledger row. Only fires
+ *  while locked still covers it, so a stake can never refund twice. */
+async function hookRefundStake(db: Db, playerId: number, stake: number, _gameId: number, note: string): Promise<boolean> {
+  const r = await db.update(schema.players).set({
+    balance: sql`${schema.players.balance} + ${stake}`,
+    lockedCoins: sql`${schema.players.lockedCoins} - ${stake}`,
+  }).where(and(eq(schema.players.id, playerId), gte(schema.players.lockedCoins, stake)))
+    .returning({ balance: schema.players.balance });
+  if (!r[0]) return false;
+  await addTxn(db, { playerId, type: "hook_refund", amount: stake, balanceAfter: r[0].balance, note, matchId: null });
+  return true;
+}
+/** Claim-first cancel: exactly one caller flips open/full -> cancelled
+ *  and refunds whoever is locked in. Live games never cancel here. */
+async function hookCancelLobby(db: Db, row: HookRow, reason: string): Promise<boolean> {
+  const claimed = await db.update(schema.hookGames).set({
+    status: "cancelled", finishReason: reason, completedAt: new Date(), updatedAt: new Date(),
+    version: sql`${schema.hookGames.version} + 1`,
+  }).where(and(eq(schema.hookGames.id, row.id), inArray(schema.hookGames.status, ["open", "full"])))
+    .returning({ id: schema.hookGames.id });
+  if (claimed.length === 0) return false;
+  await hookRefundStake(db, row.hostId, row.stake, row.id, `Hook Duel lobby #${row.id} refund (${reason})`);
+  if (row.guestId) await hookRefundStake(db, row.guestId, row.stake, row.id, `Hook Duel lobby #${row.id} refund (${reason})`);
+  return true;
+}
+/** Settle a live game exactly once (claim-first money core): winner
+ *  receives pot - fee, both locked stakes are released, fee + win/loss
+ *  ledger rows and W/L counters commit atomically with the claim. */
+async function hookSettle(db: Db, row: HookRow, winnerId: number, reason: string): Promise<boolean> {
+  if (!row.guestId) return false;
+  const s = await getSettingsMap(db);
+  const pot = row.stake * 2;
+  const { fee } = feeFor(s, "hook", pot);
+  const loserId = winnerId === row.hostId ? row.guestId : row.hostId;
+  const res = await runMoneyCore(db, function* (): MoneyGen<MoneyCoreResult> {
+    const claimed: any[] = yield (h: any) => h.update(schema.hookGames).set({
+      status: "completed", winnerId, feeAmount: fee, finishReason: reason,
+      completedAt: new Date(), updatedAt: new Date(),
+      version: sql`${schema.hookGames.version} + 1`,
+    }).where(and(eq(schema.hookGames.id, row.id), eq(schema.hookGames.status, "live")))
+      .returning({ id: schema.hookGames.id });
+    if (claimed.length === 0) return { kind: "lost" };
+    const winUpd: any[] = yield (h: any) => h.update(schema.players).set({
+      balance: sql`${schema.players.balance} + ${pot - fee}`,
+      lockedCoins: sql`${schema.players.lockedCoins} - ${row.stake}`,
+      wins: sql`${schema.players.wins} + 1`,
+    }).where(and(eq(schema.players.id, winnerId), gte(schema.players.lockedCoins, row.stake)))
+      .returning({ balance: schema.players.balance });
+    if (winUpd.length === 0) return { kind: "abort", abort: "winner locked stake missing" };
+    const loseUpd: any[] = yield (h: any) => h.update(schema.players).set({
+      lockedCoins: sql`${schema.players.lockedCoins} - ${row.stake}`,
+      losses: sql`${schema.players.losses} + 1`,
+    }).where(and(eq(schema.players.id, loserId), gte(schema.players.lockedCoins, row.stake)))
+      .returning({ balance: schema.players.balance });
+    if (loseUpd.length === 0) return { kind: "abort", abort: "loser locked stake missing" };
+    yield* yieldTxn({ playerId: winnerId, type: "hook_win", amount: pot - fee - row.stake, balanceAfter: winUpd[0].balance as number, note: `Hook Duel #${row.id} won (pot ${pot}, fee ${fee})`, matchId: null });
+    yield* yieldTxn({ playerId: loserId, type: "hook_loss", amount: -row.stake, balanceAfter: loseUpd[0].balance as number, note: `Hook Duel #${row.id} lost`, matchId: null });
+    yield* yieldTxn({ playerId: null, type: "platform_fee", amount: fee, note: `Platform fee from Hook Duel #${row.id}`, matchId: null });
+    return { kind: "done", nb: null };
+  });
+  if (res.kind !== "done") return false;
+  await notify(db, { playerId: winnerId, type: "hook", title: "🪝 Hook Duel နိုင်ပါတယ်!", body: `Coin ${pot - fee} ရရှိပါတယ် (fee ${fee} နှုတ်ပြီး)`, matchId: null });
+  await notify(db, { playerId: loserId, type: "hook", title: "🪝 Hook Duel ရှုံးပါတယ်", body: `Stake ${row.stake} coins ဆုံးရှုံးပါတယ်`, matchId: null });
+  return true;
+}
+/** Refund both sides of an abandoned live game (both inactive). */
+async function hookRefundLive(db: Db, row: HookRow, reason: string): Promise<boolean> {
+  const claimed = await db.update(schema.hookGames).set({
+    status: "cancelled", finishReason: reason, completedAt: new Date(), updatedAt: new Date(),
+    version: sql`${schema.hookGames.version} + 1`,
+  }).where(and(eq(schema.hookGames.id, row.id), eq(schema.hookGames.status, "live")))
+    .returning({ id: schema.hookGames.id });
+  if (claimed.length === 0) return false;
+  await hookRefundStake(db, row.hostId, row.stake, row.id, `Hook Duel #${row.id} refund (${reason})`);
+  if (row.guestId) await hookRefundStake(db, row.guestId, row.stake, row.id, `Hook Duel #${row.id} refund (${reason})`);
+  return true;
+}
+/** Lazy time-based resolution, run on every read/action of a live
+ *  game: hook arrival (hit test vs CURRENT opponent position), tug
+ *  timeout, round-end reset, both-inactive refund. Returns the fresh
+ *  row. Score changes persist here; match end settles via hookSettle. */
+async function hookResolve(db: Db, rowIn: HookRow): Promise<HookRow> {
+  let row = rowIn;
+  if (row.status !== "live" || !row.guestId) return row;
+  const now = Date.now();
+  const st = hookParseState(row.state);
+  // Both players gone for 10 minutes: refund both, never trap coins.
+  if (now - Math.max(st.hostSeen, st.guestSeen) > 10 * 60 * 1000) {
+    await hookRefundLive(db, row, "abandoned");
+    return (await hookRowById(db, row.id)) ?? row;
+  }
+  let dirty = false;
+  let hostScore = row.hostScore;
+  let guestScore = row.guestScore;
+  const scoreRound = (side: HookSide, msg: string) => {
+    if (side === "host") hostScore += 1; else guestScore += 1;
+    st.phase = "round_end"; st.phaseEndsAt = now + 2200; st.msg = msg;
+    st.hookBy = ""; st.tugBy = ""; st.tugMeter = 0; dirty = true;
+  };
+  if (st.phase === "hook_flying" && now >= st.resolveAt) {
+    const victimSide: HookSide = st.hookBy === "host" ? "guest" : "host";
+    const vx = victimSide === "host" ? HOOK_HOST_X : HOOK_GUEST_X;
+    const vy = victimSide === "host" ? st.hostY : st.guestY;
+    const dist = Math.hypot(st.hookTx - vx, (st.hookTy - vy) * 0.62);
+    if (dist <= 0.085) {
+      st.phase = "tug"; st.tugBy = st.hookBy; st.tugMeter = 0;
+      st.tugEndsAt = now + 6000; st.msg = "ချိတ်မိပြီ! ဆွဲပါ / လွတ်အောင် နှိပ်ပါ";
+    } else {
+      st.phase = "aim"; st.msg = "လွဲသွားပြီ";
+      if (st.hookBy === "host") st.cdHost = now + 2000; else st.cdGuest = now + 2000;
+      st.hookBy = "";
+    }
+    dirty = true;
+  }
+  if (st.phase === "tug" && now >= st.tugEndsAt) {
+    const thrower = st.tugBy as HookSide;
+    if (st.tugMeter > 0) scoreRound(thrower, "မြစ်ထဲ ဆွဲချလိုက်ပြီ! 💦");
+    else { st.phase = "aim"; st.msg = "လွတ်သွားပြီ!"; st.hookBy = ""; st.tugBy = ""; st.tugMeter = 0; dirty = true; }
+  }
+  if (st.phase === "round_end" && now >= st.phaseEndsAt) {
+    if (hostScore >= HOOK_WIN_SCORE || guestScore >= HOOK_WIN_SCORE) {
+      // Persist final score first, then settle (claim-first inside).
+      const upd = await db.update(schema.hookGames).set({
+        hostScore, guestScore, state: JSON.stringify({ ...st, phase: "finished", seq: st.seq + 1 }),
+        updatedAt: new Date(), version: sql`${schema.hookGames.version} + 1`,
+      }).where(and(eq(schema.hookGames.id, row.id), eq(schema.hookGames.status, "live"), eq(schema.hookGames.version, row.version)))
+        .returning({ id: schema.hookGames.id });
+      const fresh = (await hookRowById(db, row.id)) ?? row;
+      // Conflict: a concurrent action won — do NOT settle from stale
+      // local score; the next poll re-evaluates fresh state.
+      if (upd.length === 0) return fresh;
+      await hookSettle(db, fresh, hostScore >= HOOK_WIN_SCORE ? row.hostId : row.guestId, "score");
+      return (await hookRowById(db, row.id)) ?? fresh;
+    }
+    st.phase = "aim"; st.round += 1; st.hostY = 0.5; st.guestY = 0.5;
+    st.cdHost = 0; st.cdGuest = 0; st.msg = ""; dirty = true;
+  }
+  if (dirty) {
+    st.seq += 1;
+    const upd = await db.update(schema.hookGames).set({
+      hostScore, guestScore, state: JSON.stringify(st),
+      updatedAt: new Date(), version: sql`${schema.hookGames.version} + 1`,
+    }).where(and(eq(schema.hookGames.id, row.id), eq(schema.hookGames.status, "live"), eq(schema.hookGames.version, row.version)))
+      .returning({ id: schema.hookGames.id });
+    // Conflict: concurrent action won; return fresh row, next poll
+    // re-resolves from current state (nothing silently advanced).
+    void upd;
+    row = (await hookRowById(db, row.id)) ?? row;
+  }
+  return row;
+}
+/** Sweep stale open/full lobbies (30 min) with refunds. Bounded. */
+async function hookSweepStale(db: Db): Promise<void> {
+  const cutoff = new Date(Date.now() - 30 * 60 * 1000);
+  const stale = await db.select().from(schema.hookGames).where(
+    and(inArray(schema.hookGames.status, ["open", "full"]), lt(schema.hookGames.createdAt, cutoff)),
+  ).limit(20);
+  for (const r of stale) await hookCancelLobby(db, r, "expired");
+}
+async function hookActor(db: Db, playerId: number, token: string) {
+  const p = await playerBySession(db, playerId, token);
+  if (!p) return { p: null as PlayerRow | null, error: AUTH_ERR };
+  const ob = ownerPlayerBlock(p);
+  if (ob) return { p: null as PlayerRow | null, error: ob };
+  if (p.status === "perm_banned" || p.status === "temp_banned")
+    return { p: null as PlayerRow | null, error: "Account ban ခံထားရပါတယ်" };
+  return { p, error: "" };
+}
+
 
 export const Actions = {
   getBootstrap: defineAction({
@@ -16839,5 +17119,406 @@ session_token: z.string().default(""),
     },
   }),
 
+  /* ---------- Batch 54: Hook Duel actions ---------- */
+  hookList: defineAction({
+    description: "Hook Duel: open stake lobbies + my active game (signed-in only).",
+    request: z.object({
+      player_id: z.number(),
+      session_token: z.string().default(""),
+    }),
+    response: z.object({
+      ok: z.boolean(), error: z.string(),
+      lobbies: z.array(hookGameShape),
+      mine: hookGameShape.nullable(),
+      min_stake: z.number(), fee_percent: z.number(), fee_fixed: z.number(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const { p, error } = await hookActor(db, args.player_id, args.session_token);
+      if (!p) return { ok: false, error, lobbies: [], mine: null, min_stake: 0, fee_percent: 5, fee_fixed: -1 };
+      await hookSweepStale(db);
+      const s = await getSettingsMap(db);
+      const minStake = numSetting(s, "challenge_min_stake_coins", 100);
+      const open = await db.select().from(schema.hookGames)
+        .where(eq(schema.hookGames.status, "open"))
+        .orderBy(desc(schema.hookGames.createdAt)).limit(30);
+      const lobbies = [];
+      for (const r of open) lobbies.push(await hookOutFull(db, r));
+      let mineRow = await hookActiveFor(db, p.id);
+      if (mineRow) mineRow = await hookResolve(db, mineRow);
+      return {
+        ok: true, error: "", lobbies,
+        mine: mineRow && ["open", "full", "live"].includes(mineRow.status)
+          ? await hookOutFull(db, mineRow) : null,
+        min_stake: minStake,
+        fee_percent: (s["fee_hook_type"] ?? "percent") === "fixed" ? 0 : (Number(s["fee_hook_value"] ?? "5") || 0),
+        fee_fixed: (s["fee_hook_type"] ?? "percent") === "fixed" ? Math.max(0, Number(s["fee_hook_value"] ?? "0") || 0) : -1,
+      };
+    },
+  }),
+
+  hookCreate: defineAction({
+    description: "Hook Duel: create a stake lobby, locking the host stake.",
+    request: z.object({
+      player_id: z.number(),
+      session_token: z.string().default(""),
+      stake: z.number().int().min(1).max(1000000),
+    }),
+    response: z.object({ ok: z.boolean(), error: z.string(), game: hookGameShape.nullable() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const s = await getSettingsMap(db);
+      if (s["emergency"] === "1" || s["maintenance"] === "1")
+        return { ok: false, error: "ယာယီ ပိတ်ထားပါတယ်", game: null };
+      const { p, error } = await hookActor(db, args.player_id, args.session_token);
+      if (!p) return { ok: false, error, game: null };
+      const rl = await rateLimit(db, `hook-create:${p.id}`, 20, 60 * 60 * 1000);
+      if (rl) return { ok: false, error: rl, game: null };
+      const minStake = numSetting(s, "challenge_min_stake_coins", 100);
+      if (args.stake < minStake)
+        return { ok: false, error: `ကြေး အနည်းဆုံး ${minStake.toLocaleString()} coins ဖြစ်ရပါမယ်`, game: null };
+      // One account, one place — across MLBB lobbies/matches AND hook.
+      const block = await lobbyBlockReason(db, p.id);
+      if (block) return { ok: false, error: UNFINISHED_MATCH_ERR, game: null };
+      if (await hookActiveFor(db, p.id))
+        return { ok: false, error: "သင့်မှာ Hook Duel lobby/ပွဲ ရှိနေပြီးသားပါ — တစ်နေရာပဲ ယူလို့ရပါတယ်", game: null };
+      const nb = await hookLockStake(db, p.id, args.stake);
+      if (nb === null) return { ok: false, error: "Coin မလုံလောက်ပါ — Wallet မှာ အရင်ဝယ်ပါ", game: null };
+      try {
+        const ins = await db.insert(schema.hookGames).values({
+          hostId: p.id, stake: args.stake, status: "open",
+          state: JSON.stringify(hookDefaultState(Date.now())),
+        }).returning({ id: schema.hookGames.id });
+        const row = await hookRowById(db, ins[0]!.id);
+        await addTxn(db, { playerId: p.id, type: "hook_lock", amount: -args.stake, balanceAfter: nb, note: `Hook Duel lobby #${ins[0]!.id} stake locked`, matchId: null });
+        ctx.invalidateQueries();
+        return { ok: true, error: "", game: row ? await hookOutFull(db, row) : null };
+      } catch {
+        // Unique-index race (second active place): give the stake back.
+        await hookRefundStake(db, p.id, args.stake, 0, "Hook Duel create failed — stake returned");
+        return { ok: false, error: "သင့်မှာ Hook Duel lobby/ပွဲ ရှိနေပြီးသားပါ — တစ်နေရာပဲ ယူလို့ရပါတယ်", game: null };
+      }
+    },
+  }),
+
+  hookJoin: defineAction({
+    description: "Hook Duel: join the EXACT lobby clicked (atomic guest-slot claim), locking the guest stake.",
+    request: z.object({
+      player_id: z.number(),
+      session_token: z.string().default(""),
+      game_id: z.number().int().min(1),
+    }),
+    response: z.object({ ok: z.boolean(), error: z.string(), game: hookGameShape.nullable() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const s = await getSettingsMap(db);
+      if (s["emergency"] === "1" || s["maintenance"] === "1")
+        return { ok: false, error: "ယာယီ ပိတ်ထားပါတယ်", game: null };
+      const { p, error } = await hookActor(db, args.player_id, args.session_token);
+      if (!p) return { ok: false, error, game: null };
+      const rl = await rateLimit(db, `hook-join:${p.id}`, 60, 60 * 60 * 1000);
+      if (rl) return { ok: false, error: rl, game: null };
+      const row = await hookRowById(db, args.game_id);
+      if (!row || row.status !== "open" || row.guestId)
+        return { ok: false, error: "ဒီ lobby ပြည့်သွားပြီ / မရှိတော့ပါ — တခြား lobby ရွေးပါ", game: null };
+      if (row.hostId === p.id)
+        return { ok: false, error: "ကိုယ့် lobby ကို ကိုယ် ဝင်လို့ မရပါ", game: null };
+      const block = await lobbyBlockReason(db, p.id);
+      if (block) return { ok: false, error: UNFINISHED_MATCH_ERR, game: null };
+      if (await hookActiveFor(db, p.id))
+        return { ok: false, error: "သင့်မှာ Hook Duel lobby/ပွဲ ရှိနေပြီးသားပါ — တစ်နေရာပဲ ယူလို့ရပါတယ်", game: null };
+      const nb = await hookLockStake(db, p.id, row.stake);
+      if (nb === null) return { ok: false, error: "Coin မလုံလောက်ပါ — Wallet မှာ အရင်ဝယ်ပါ", game: null };
+      // Atomic claim of THIS lobby's guest slot: exactly one racer wins.
+      let claimed: { id: number }[] = [];
+      try {
+        claimed = await db.update(schema.hookGames).set({
+          guestId: p.id, status: "full", updatedAt: new Date(),
+          version: sql`${schema.hookGames.version} + 1`,
+        }).where(and(
+          eq(schema.hookGames.id, row.id),
+          eq(schema.hookGames.status, "open"),
+          isNull(schema.hookGames.guestId),
+        )).returning({ id: schema.hookGames.id });
+      } catch { claimed = []; }
+      if (claimed.length === 0) {
+        await hookRefundStake(db, p.id, row.stake, row.id, "Hook Duel join lost the slot — stake returned");
+        return { ok: false, error: "ဒီ lobby ပြည့်သွားပြီ — တခြားသူ အရင် ဝင်သွားပါတယ်", game: null };
+      }
+      await addTxn(db, { playerId: p.id, type: "hook_lock", amount: -row.stake, balanceAfter: nb, note: `Hook Duel lobby #${row.id} stake locked`, matchId: null });
+      await notify(db, { playerId: row.hostId, type: "hook", title: "🪝 Hook Duel — ပြိုင်ဘက် ဝင်လာပြီ", body: `${p.name} ဝင်လာပါတယ်။ စတင်ရန် နှိပ်ပါ။`, matchId: null });
+      ctx.invalidateQueries();
+      const fresh = await hookRowById(db, row.id);
+      return { ok: true, error: "", game: fresh ? await hookOutFull(db, fresh) : null };
+    },
+  }),
+
+  hookLeave: defineAction({
+    description: "Hook Duel: guest leaves / host cancels a not-started lobby (full refunds); host kicks guest before start.",
+    request: z.object({
+      player_id: z.number(),
+      session_token: z.string().default(""),
+      game_id: z.number().int().min(1),
+      mode: z.enum(["leave", "cancel", "kick"]).default("leave"),
+    }),
+    response: z.object({ ok: z.boolean(), error: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const { p, error } = await hookActor(db, args.player_id, args.session_token);
+      if (!p) return { ok: false, error };
+      const row = await hookRowById(db, args.game_id);
+      if (!row) return { ok: false, error: "Lobby မတွေ့ပါ" };
+      if (row.status === "live") return { ok: false, error: "ပွဲ စပြီးသားမို့ ထွက်လို့ မရပါ — ဆက်ဆော့ပါ / ပြိုင်ဘက် မရှိရင် forfeit တောင်းပါ" };
+      if (row.status !== "open" && row.status !== "full")
+        return { ok: false, error: "ဒီ lobby ပြီးသွားပါပြီ" };
+      if (args.mode === "kick") {
+        if (row.hostId !== p.id) return { ok: false, error: "Host ပဲ kick လုပ်နိုင်ပါတယ်" };
+        if (!row.guestId) return { ok: false, error: "Kick ရမယ့်သူ မရှိပါ" };
+        const guestId = row.guestId;
+        const claimed = await db.update(schema.hookGames).set({
+          guestId: null, status: "open", updatedAt: new Date(),
+          version: sql`${schema.hookGames.version} + 1`,
+        }).where(and(eq(schema.hookGames.id, row.id), eq(schema.hookGames.status, "full"), eq(schema.hookGames.guestId, guestId)))
+          .returning({ id: schema.hookGames.id });
+        if (claimed.length === 0) return { ok: false, error: "Kick မရပါ — အခြေအနေ ပြောင်းသွားပါပြီ" };
+        await hookRefundStake(db, guestId, row.stake, row.id, `Hook Duel lobby #${row.id} kicked — stake refunded`);
+        await notify(db, { playerId: guestId, type: "hook", title: "🪝 Hook Duel lobby မှ ထုတ်ခံရပါတယ်", body: `Stake ${row.stake} coins ပြန်ရပါပြီ။`, matchId: null });
+        ctx.invalidateQueries();
+        return { ok: true, error: "" };
+      }
+      if (args.mode === "cancel") {
+        if (row.hostId !== p.id) return { ok: false, error: "Host ပဲ lobby ဖျက်နိုင်ပါတယ်" };
+        const done = await hookCancelLobby(db, row, "host_cancel");
+        ctx.invalidateQueries();
+        return done ? { ok: true, error: "" } : { ok: false, error: "ဖျက်မရပါ — အခြေအနေ ပြောင်းသွားပါပြီ" };
+      }
+      // leave: guest only (host uses cancel).
+      if (row.guestId !== p.id) return { ok: false, error: "ဒီ lobby မှာ သင် မပါဝင်ပါ" };
+      const claimed = await db.update(schema.hookGames).set({
+        guestId: null, status: "open", updatedAt: new Date(),
+        version: sql`${schema.hookGames.version} + 1`,
+      }).where(and(eq(schema.hookGames.id, row.id), eq(schema.hookGames.status, "full"), eq(schema.hookGames.guestId, p.id)))
+        .returning({ id: schema.hookGames.id });
+      if (claimed.length === 0) return { ok: false, error: "ထွက်မရပါ — အခြေအနေ ပြောင်းသွားပါပြီ" };
+      await hookRefundStake(db, p.id, row.stake, row.id, `Hook Duel lobby #${row.id} left — stake refunded`);
+      ctx.invalidateQueries();
+      return { ok: true, error: "" };
+    },
+  }),
+
+  hookStart: defineAction({
+    description: "Hook Duel: host starts a full lobby.",
+    request: z.object({
+      player_id: z.number(),
+      session_token: z.string().default(""),
+      game_id: z.number().int().min(1),
+    }),
+    response: z.object({ ok: z.boolean(), error: z.string(), game: hookGameShape.nullable() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const { p, error } = await hookActor(db, args.player_id, args.session_token);
+      if (!p) return { ok: false, error, game: null };
+      const row = await hookRowById(db, args.game_id);
+      if (!row) return { ok: false, error: "Lobby မတွေ့ပါ", game: null };
+      if (row.hostId !== p.id) return { ok: false, error: "Host ပဲ စတင်နိုင်ပါတယ်", game: null };
+      if (row.status !== "full" || !row.guestId)
+        return { ok: false, error: "ပြိုင်ဘက် မဝင်သေးပါ", game: null };
+      const now = Date.now();
+      const claimed = await db.update(schema.hookGames).set({
+        status: "live", startedAt: new Date(now), updatedAt: new Date(now),
+        state: JSON.stringify(hookDefaultState(now)),
+        version: sql`${schema.hookGames.version} + 1`,
+      }).where(and(eq(schema.hookGames.id, row.id), eq(schema.hookGames.status, "full")))
+        .returning({ id: schema.hookGames.id });
+      if (claimed.length === 0) return { ok: false, error: "စတင်မရပါ — အခြေအနေ ပြောင်းသွားပါပြီ", game: null };
+      ctx.invalidateQueries();
+      const fresh = await hookRowById(db, row.id);
+      return { ok: true, error: "", game: fresh ? await hookOutFull(db, fresh) : null };
+    },
+  }),
+
+  hookGet: defineAction({
+    description: "Hook Duel: poll my game state (participants only); resolves timed phases.",
+    request: z.object({
+      player_id: z.number(),
+      session_token: z.string().default(""),
+      game_id: z.number().int().min(1),
+    }),
+    response: z.object({ ok: z.boolean(), error: z.string(), game: hookGameShape.nullable(), server_now: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const { p, error } = await hookActor(db, args.player_id, args.session_token);
+      if (!p) return { ok: false, error, game: null, server_now: Date.now() };
+      let row = await hookRowById(db, args.game_id);
+      if (!row) return { ok: false, error: "ပွဲ မတွေ့ပါ", game: null, server_now: Date.now() };
+      if (!hookSideOf(row, p.id)) return { ok: false, error: "ဒီပွဲမှာ သင် မပါဝင်ပါ", game: null, server_now: Date.now() };
+      row = await hookResolve(db, row);
+      return { ok: true, error: "", game: await hookOutFull(db, row), server_now: Date.now() };
+    },
+  }),
+
+  hookMove: defineAction({
+    description: "Hook Duel: report my bank position Y (0..1), throttled server-side.",
+    request: z.object({
+      player_id: z.number(),
+      session_token: z.string().default(""),
+      game_id: z.number().int().min(1),
+      y: z.number().min(0).max(1),
+    }),
+    response: z.object({ ok: z.boolean(), error: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const { p, error } = await hookActor(db, args.player_id, args.session_token);
+      if (!p) return { ok: false, error };
+      let row = await hookRowById(db, args.game_id);
+      if (!row || row.status !== "live") return { ok: false, error: "ပွဲ မစသေးပါ" };
+      const side = hookSideOf(row, p.id);
+      if (!side) return { ok: false, error: "ဒီပွဲမှာ သင် မပါဝင်ပါ" };
+      row = await hookResolve(db, row);
+      if (row.status !== "live") return { ok: false, error: "ပွဲ ပြီးသွားပါပြီ" };
+      const now = Date.now();
+      const st = hookParseState(row.state);
+      const lastMove = side === "host" ? st.lastMoveHost : st.lastMoveGuest;
+      if (now - lastMove < 120) return { ok: true, error: "" }; // throttle, not an error
+      const y = Math.min(0.88, Math.max(0.12, args.y));
+      if (side === "host") { st.hostY = y; st.hostSeen = now; st.lastMoveHost = now; }
+      else { st.guestY = y; st.guestSeen = now; st.lastMoveGuest = now; }
+      st.seq += 1;
+      await db.update(schema.hookGames).set({
+        state: JSON.stringify(st), updatedAt: new Date(now),
+        version: sql`${schema.hookGames.version} + 1`,
+      }).where(and(eq(schema.hookGames.id, row.id), eq(schema.hookGames.status, "live"), eq(schema.hookGames.version, row.version)));
+      return { ok: true, error: "" };
+    },
+  }),
+
+  hookThrow: defineAction({
+    description: "Hook Duel: throw hook with angle+power; server computes target and hit.",
+    request: z.object({
+      player_id: z.number(),
+      session_token: z.string().default(""),
+      game_id: z.number().int().min(1),
+      angle: z.number().min(-3.2).max(3.2),
+      power: z.number().min(0).max(1),
+    }),
+    response: z.object({ ok: z.boolean(), error: z.string(), game: hookGameShape.nullable() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const { p, error } = await hookActor(db, args.player_id, args.session_token);
+      if (!p) return { ok: false, error, game: null };
+      let row = await hookRowById(db, args.game_id);
+      if (!row || row.status !== "live") return { ok: false, error: "ပွဲ မစသေးပါ", game: null };
+      const side = hookSideOf(row, p.id);
+      if (!side) return { ok: false, error: "ဒီပွဲမှာ သင် မပါဝင်ပါ", game: null };
+      row = await hookResolve(db, row);
+      if (row.status !== "live") return { ok: false, error: "ပွဲ ပြီးသွားပါပြီ", game: await hookOutFull(db, row) };
+      const now = Date.now();
+      const st = hookParseState(row.state);
+      if (st.phase !== "aim") return { ok: false, error: "အခု ပစ်လို့ မရသေးပါ", game: await hookOutFull(db, row) };
+      const cd = side === "host" ? st.cdHost : st.cdGuest;
+      if (now < cd) return { ok: false, error: "Cooldown စောင့်ပါ", game: await hookOutFull(db, row) };
+      // Direction must point across the river toward the other bank.
+      const dirX = Math.cos(args.angle);
+      if (side === "host" && dirX < 0.25) return { ok: false, error: "မြစ်ဘက်ကို ချိန်ပစ်ပါ", game: null };
+      if (side === "guest" && dirX > -0.25) return { ok: false, error: "မြစ်ဘက်ကို ချိန်ပစ်ပါ", game: null };
+      const fromX = side === "host" ? HOOK_HOST_X : HOOK_GUEST_X;
+      const fromY = side === "host" ? st.hostY : st.guestY;
+      const range = 0.35 + args.power * 0.55;
+      st.phase = "hook_flying"; st.hookBy = side;
+      st.hookX = fromX; st.hookY = fromY;
+      st.hookTx = fromX + dirX * range;
+      st.hookTy = Math.min(0.95, Math.max(0.05, fromY + Math.sin(args.angle) * range * 1.6));
+      st.hookAt = now;
+      st.resolveAt = now + Math.round(450 + range * 700);
+      if (side === "host") st.hostSeen = now; else st.guestSeen = now;
+      st.msg = ""; st.seq += 1;
+      const upd = await db.update(schema.hookGames).set({
+        state: JSON.stringify(st), updatedAt: new Date(now),
+        version: sql`${schema.hookGames.version} + 1`,
+      }).where(and(eq(schema.hookGames.id, row.id), eq(schema.hookGames.status, "live"), eq(schema.hookGames.version, row.version)))
+        .returning({ id: schema.hookGames.id });
+      const fresh = await hookRowById(db, row.id);
+      if (upd.length === 0)
+        return { ok: false, error: "အခြေအနေ ပြောင်းသွားလို့ ပစ်တာ မဝင်ပါ — ပြန်ပစ်ပါ", game: fresh ? await hookOutFull(db, fresh) : null };
+      return { ok: true, error: "", game: fresh ? await hookOutFull(db, fresh) : null };
+    },
+  }),
+
+  hookTap: defineAction({
+    description: "Hook Duel: tug-of-war tap (pull / escape), interval-limited server-side.",
+    request: z.object({
+      player_id: z.number(),
+      session_token: z.string().default(""),
+      game_id: z.number().int().min(1),
+    }),
+    response: z.object({ ok: z.boolean(), error: z.string(), game: hookGameShape.nullable() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const { p, error } = await hookActor(db, args.player_id, args.session_token);
+      if (!p) return { ok: false, error, game: null };
+      let row = await hookRowById(db, args.game_id);
+      if (!row || row.status !== "live") return { ok: false, error: "ပွဲ မစသေးပါ", game: null };
+      const side = hookSideOf(row, p.id);
+      if (!side) return { ok: false, error: "ဒီပွဲမှာ သင် မပါဝင်ပါ", game: null };
+      row = await hookResolve(db, row);
+      if (row.status !== "live") return { ok: false, error: "ပွဲ ပြီးသွားပါပြီ", game: await hookOutFull(db, row) };
+      const now = Date.now();
+      const st = hookParseState(row.state);
+      if (st.phase !== "tug") return { ok: true, error: "", game: await hookOutFull(db, row) };
+      const lastTap = side === "host" ? st.lastTapHost : st.lastTapGuest;
+      if (now - lastTap < 90) return { ok: true, error: "", game: await hookOutFull(db, row) };
+      if (side === "host") { st.lastTapHost = now; st.hostSeen = now; }
+      else { st.lastTapGuest = now; st.guestSeen = now; }
+      st.tugMeter += side === st.tugBy ? 1 : -1;
+      st.seq += 1;
+      let hostScore = row.hostScore;
+      let guestScore = row.guestScore;
+      if (st.tugMeter >= 12 || st.tugMeter <= -12) {
+        if (st.tugMeter >= 12) {
+          if (st.tugBy === "host") hostScore += 1; else guestScore += 1;
+          st.msg = "မြစ်ထဲ ဆွဲချလိုက်ပြီ! 💦";
+        } else st.msg = "လွတ်သွားပြီ!";
+        st.phase = "round_end"; st.phaseEndsAt = now + 2200;
+        st.hookBy = ""; st.tugBy = ""; st.tugMeter = 0;
+      }
+      const upd = await db.update(schema.hookGames).set({
+        hostScore, guestScore, state: JSON.stringify(st), updatedAt: new Date(now),
+        version: sql`${schema.hookGames.version} + 1`,
+      }).where(and(eq(schema.hookGames.id, row.id), eq(schema.hookGames.status, "live"), eq(schema.hookGames.version, row.version)))
+        .returning({ id: schema.hookGames.id });
+      const fresh = await hookRowById(db, row.id);
+      if (upd.length === 0)
+        return { ok: false, error: "နှိပ်တာ မဝင်ပါ — ဆက်နှိပ်ပါ", game: fresh ? await hookOutFull(db, fresh) : null };
+      return { ok: true, error: "", game: fresh ? await hookOutFull(db, fresh) : null };
+    },
+  }),
+
+  hookForfeit: defineAction({
+    description: "Hook Duel: claim win when opponent inactive 60s+ in a live game.",
+    request: z.object({
+      player_id: z.number(),
+      session_token: z.string().default(""),
+      game_id: z.number().int().min(1),
+    }),
+    response: z.object({ ok: z.boolean(), error: z.string(), game: hookGameShape.nullable() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const { p, error } = await hookActor(db, args.player_id, args.session_token);
+      if (!p) return { ok: false, error, game: null };
+      const row = await hookRowById(db, args.game_id);
+      if (!row || row.status !== "live" || !row.guestId)
+        return { ok: false, error: "ပွဲ မစသေးပါ", game: null };
+      const side = hookSideOf(row, p.id);
+      if (!side) return { ok: false, error: "ဒီပွဲမှာ သင် မပါဝင်ပါ", game: null };
+      const st = hookParseState(row.state);
+      const oppSeen = side === "host" ? st.guestSeen : st.hostSeen;
+      if (Date.now() - oppSeen < 60 * 1000)
+        return { ok: false, error: "ပြိုင်ဘက် မရှိတာ 60 စက္ကန့် မပြည့်သေးပါ", game: await hookOutFull(db, row) };
+      const done = await hookSettle(db, row, p.id, "forfeit_inactive");
+      const fresh = await hookRowById(db, row.id);
+      ctx.invalidateQueries();
+      return { ok: done, error: done ? "" : "အခြေအနေ ပြောင်းသွားပါပြီ", game: fresh ? await hookOutFull(db, fresh) : null };
+    },
+  }),
 
 } satisfies ActionsModule;

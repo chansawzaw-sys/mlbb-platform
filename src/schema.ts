@@ -693,3 +693,35 @@ export const deletedAccounts = sqliteTable("deleted_accounts", {
   deletedBy: text("deleted_by").notNull().default(""),
   deletedAt: ts("deleted_at"),
 });
+
+/** Batch 54 (2026-12-24): Hook Duel — in-app 1v1 hook game.
+ *  Stake mode ONLY in this table (free practice vs AI is client-only,
+ *  no coins, no rows). One row = one lobby/match: host creates (stake
+ *  locked), ONE guest joins the exact lobby clicked (stake locked,
+ *  atomic claim), host starts, server resolves throws/tug/score and
+ *  settles first-to-3 (pot - fee to winner). Partial unique indexes
+ *  (migration 0037) enforce one active hook place per account. */
+export const hookGames = sqliteTable("hook_games", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  hostId: integer("host_id").notNull(),
+  guestId: integer("guest_id"),
+  stake: integer("stake").notNull(),
+  status: text("status", {
+    enum: ["open", "full", "live", "completed", "cancelled"],
+  })
+    .notNull()
+    .default("open"),
+  hostScore: integer("host_score").notNull().default(0),
+  guestScore: integer("guest_score").notNull().default(0),
+  winnerId: integer("winner_id"),
+  feeAmount: integer("fee_amount").notNull().default(0),
+  finishReason: text("finish_reason").notNull().default(""),
+  /** Server-authoritative game state JSON (positions, phase, hook,
+   *  tug meter, cooldowns, last-seen). Client never writes scores. */
+  state: text("state").notNull().default("{}"),
+  version: integer("version").notNull().default(0),
+  createdAt: ts("created_at"),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+  startedAt: integer("started_at", { mode: "timestamp_ms" }),
+  completedAt: integer("completed_at", { mode: "timestamp_ms" }),
+});
