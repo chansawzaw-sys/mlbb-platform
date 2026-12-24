@@ -1,4 +1,5 @@
 import { Component, createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
 import { api, storeSession, clearSession, currentSession, SESSION_EXPIRED_EVENT, type ApiResponse } from "./api";
@@ -10418,7 +10419,7 @@ function hookDrawArena(
     ctx.fillStyle = "#fff"; ctx.textAlign = "center";
     ctx.fillText(text, cx, 35 * s);
   };
-  plate(Math.max(hostX, W * 0.25), `🔵 ${hostName}`, "#4da3ff"); // clear of pause/mute/⛶ row
+  plate(Math.max(hostX, W * 0.30), `🔵 ${hostName}`, "#4da3ff"); // clear of pause/mute/⛶ row
   plate(guestX, `${guestName} 🟠`, "#ff9500");
   ctx.font = `bold ${Math.max(15, H * 0.052)}px sans-serif`;
   const mid = `${hostScore}  —  ${guestScore}`;
@@ -10527,6 +10528,18 @@ function HookArena({
   // guest whose match went live without them tapping). Unmount always
   // unlocks + exits so the rest of FFL is never stuck landscape.
   useEffect(() => {
+    // Batch 57: truly fullscreen in-app, not just browser fullscreen.
+    // The arena portals to <body> (below) because it used to mount
+    // inside the shell's .view-enter wrapper — that wrapper's retained
+    // animation transform made it the containing block for the arena's
+    // position:fixed, so the arena filled only the content column and
+    // the app header + bottom nav stayed visible around it even in
+    // browser fullscreen (owner screenshot 2026-12-24). The body class
+    // additionally hides the shell <main> (header included) and the
+    // bottom nav and locks scroll for as long as the arena is mounted;
+    // cleanup restores everything on every exit path (match end,
+    // leave, pause-menu exit, tab switch, unmount).
+    document.body.classList.add("hook-arena-open");
     void hookEnterFullscreen();
     const onFsChange = () => setIsFs(hookIsFullscreen());
     document.addEventListener("fullscreenchange", onFsChange);
@@ -10534,6 +10547,7 @@ function HookArena({
     return () => {
       document.removeEventListener("fullscreenchange", onFsChange);
       document.removeEventListener("webkitfullscreenchange", onFsChange);
+      document.body.classList.remove("hook-arena-open");
       hookExitFullscreen();
     };
   }, []);
@@ -10648,9 +10662,12 @@ function HookArena({
     touchAction: "none" as const,
     bottom: "calc(1rem + env(safe-area-inset-bottom))",
   };
-  return (
+  // Batch 57: portal to <body> so no transformed/clipped ancestor in
+  // the app shell can shrink the fixed arena — it covers the whole
+  // viewport edge-to-edge, above header and bottom nav (z-200).
+  return createPortal(
     <div ref={rootRef}
-      className="hook-arena-root fixed inset-0 z-[80] select-none overflow-hidden"
+      className="hook-arena-root fixed inset-0 z-[200] select-none overflow-hidden"
       style={{ touchAction: "none" }}
       onContextMenu={(e) => e.preventDefault()}
       onPointerDown={() => {
@@ -10668,18 +10685,18 @@ function HookArena({
           left: "calc(0.75rem + env(safe-area-inset-left))",
         }}>
         <button type="button" aria-label={L(lang, "ခဏရပ်ရန်", "Pause")} onClick={() => setPaused(true)}
-          className="flex h-11 w-11 items-center justify-center rounded-full border-2 border-white/60 bg-[#081932]/70 text-lg text-white">
+          className="flex h-10 w-10 items-center justify-center rounded-full border-2 border-white/60 bg-[#081932]/70 text-lg text-white">
           ⏸️
         </button>
         <button type="button" aria-label={muted ? L(lang, "အသံဖွင့်ရန်", "Unmute") : L(lang, "အသံပိတ်ရန်", "Mute")} onClick={toggleMute}
-          className="flex h-11 w-11 items-center justify-center rounded-full border-2 border-white/60 bg-[#081932]/70 text-lg text-white">
+          className="flex h-10 w-10 items-center justify-center rounded-full border-2 border-white/60 bg-[#081932]/70 text-lg text-white">
           {muted ? "🔇" : "🔊"}
         </button>
         <button type="button"
           aria-label={isFs ? L(lang, "အပြည့်မျက်နှာပြင် ထွက်ရန်", "Exit fullscreen") : L(lang, "အပြည့်မျက်နှာပြင် ဝင်ရန်", "Enter fullscreen")}
           onPointerDown={(e) => e.stopPropagation()}
           onClick={toggleFullscreen}
-          className="flex h-11 w-11 items-center justify-center rounded-full border-2 border-white/60 bg-[#081932]/70 text-lg text-white">
+          className="flex h-10 w-10 items-center justify-center rounded-full border-2 border-white/60 bg-[#081932]/70 text-lg text-white">
           ⛶
         </button>
       </div>
@@ -10839,7 +10856,8 @@ function HookArena({
           )}
         </div>
       )}
-    </div>
+    </div>,
+    document.body,
   );
 }
 
