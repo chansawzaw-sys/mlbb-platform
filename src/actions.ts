@@ -6940,6 +6940,59 @@ interface HookState {
 const HOOK_WIN_SCORE = 3;
 const HOOK_HOST_X = 0.18;
 const HOOK_GUEST_X = 0.82;
+/* Batch 56 latch geometry — IDENTICAL helper in client App.tsx
+ * (practice mirror). The hook latches whenever its swept flight
+ * segment, or the live rope segment, comes within the character hit
+ * radius of the victim centre: crossing through the character,
+ * grazing/touching the hit circle, landing on them, or the victim
+ * running into the rope mid-flight all count. Same y*0.62 metric and
+ * same 0.085 radius as the old endpoint-only test — balance unchanged.
+ * Server remains authoritative for stake hits. */
+const HOOK_HIT_RADIUS = 0.085;
+const HOOK_Y_SCALE = 0.62;
+function hookSegmentDistance(
+  ax: number, ay: number, bx: number, by: number, px: number, py: number,
+): number {
+  const ay2 = ay * HOOK_Y_SCALE, by2 = by * HOOK_Y_SCALE, py2 = py * HOOK_Y_SCALE;
+  const dx = bx - ax, dy = by2 - ay2;
+  const len2 = dx * dx + dy * dy;
+  const t = len2 === 0 ? 0
+    : Math.min(1, Math.max(0, ((px - ax) * dx + (py2 - ay2) * dy) / len2));
+  return Math.hypot(px - (ax + t * dx), py2 - (ay2 + t * dy));
+}
+function hookSegmentTouches(
+  ax: number, ay: number, bx: number, by: number, px: number, py: number,
+): boolean {
+  // +1e-9 so a path grazing EXACTLY at the radius edge latches despite
+  // floating-point rounding in the y-scaled metric.
+  return hookSegmentDistance(ax, ay, bx, by, px, py) <= HOOK_HIT_RADIUS + 1e-9;
+}
+/** Live rope check: while hook_flying, does the rope segment —
+ *  thrower position (current) to the interpolated hook head right
+ *  now — touch the victim centre? Latches the victim running into
+ *  the rope, and the head/rope reaching them before resolveAt. The
+ *  thrower touching their OWN rope never latches: the tested point
+ *  is always the victim centre. */
+function hookRopeTouchesVictim(st: HookState, now: number): boolean {
+  if (st.phase !== "hook_flying" || !st.hookBy) return false;
+  const throwerIsHost = st.hookBy === "host";
+  const tx = throwerIsHost ? HOOK_HOST_X : HOOK_GUEST_X;
+  const ty = throwerIsHost ? st.hostY : st.guestY;
+  const vx = throwerIsHost ? HOOK_GUEST_X : HOOK_HOST_X;
+  const vy = throwerIsHost ? st.guestY : st.hostY;
+  const t = Math.min(1, Math.max(0,
+    (now - st.hookAt) / Math.max(1, st.resolveAt - st.hookAt)));
+  const headX = st.hookX + (st.hookTx - st.hookX) * t;
+  const headY = st.hookY + (st.hookTy - st.hookY) * t;
+  return hookSegmentTouches(tx, ty, headX, headY, vx, vy);
+}
+/** Transition hook_flying -> tug exactly as a normal hit always did
+ *  (same message, same 6s tug timer). Callers guard phase/version so
+ *  a latch can never double-fire or fire after resolution. */
+function hookLatchNow(st: HookState, now: number): void {
+  st.phase = "tug"; st.tugBy = st.hookBy; st.tugMeter = 0;
+  st.tugEndsAt = now + 6000; st.msg = "ချိတ်မိပြီ! ဆွဲပါ / လွတ်အောင် နှိပ်ပါ";
+}
 function hookDefaultState(now: number): HookState {
   return {
     phase: "aim", round: 1, hostY: 0.5, guestY: 0.5,
@@ -7115,15 +7168,22 @@ async function hookResolve(db: Db, rowIn: HookRow): Promise<HookRow> {
     const victimSide: HookSide = st.hookBy === "host" ? "guest" : "host";
     const vx = victimSide === "host" ? HOOK_HOST_X : HOOK_GUEST_X;
     const vy = victimSide === "host" ? st.hostY : st.guestY;
-    const dist = Math.hypot(st.hookTx - vx, (st.hookTy - vy) * 0.62);
-    if (dist <= 0.085) {
-      st.phase = "tug"; st.tugBy = st.hookBy; st.tugMeter = 0;
-      st.tugEndsAt = now + 6000; st.msg = "ချိတ်မိပြီ! ဆွဲပါ / လွတ်အောင် နှိပ်ပါ";
+    // Batch 56 swept path: whole flight segment origin -> target (not
+    // just the landing point), plus the live rope segment — crossing
+    // through, grazing, or landing on the victim all latch.
+    if (hookRopeTouchesVictim(st, now)
+      || hookSegmentTouches(st.hookX, st.hookY, st.hookTx, st.hookTy, vx, vy)) {
+      hookLatchNow(st, now);
     } else {
       st.phase = "aim"; st.msg = "လွဲသွားပြီ";
       if (st.hookBy === "host") st.cdHost = now + 2000; else st.cdGuest = now + 2000;
       st.hookBy = "";
     }
+    dirty = true;
+  } else if (st.phase === "hook_flying" && hookRopeTouchesVictim(st, now)) {
+    // Batch 56: rope/head touched the victim mid-flight (poll/read
+    // path) — latch now instead of waiting for resolveAt.
+    hookLatchNow(st, now);
     dirty = true;
   }
   if (st.phase === "tug" && now >= st.tugEndsAt) {
@@ -17383,6 +17443,13 @@ session_token: z.string().default(""),
       const y = Math.min(0.88, Math.max(0.12, args.y));
       if (side === "host") { st.hostY = y; st.hostSeen = now; st.lastMoveHost = now; }
       else { st.guestY = y; st.guestSeen = now; st.lastMoveGuest = now; }
+      // Batch 56: the VICTIM moving into the flying hook's rope
+      // latches immediately (same version-guarded write below). The
+      // thrower moving near their own rope never latches.
+      if (st.phase === "hook_flying" && st.hookBy && side !== st.hookBy
+        && hookRopeTouchesVictim(st, now)) {
+        hookLatchNow(st, now);
+      }
       st.seq += 1;
       await db.update(schema.hookGames).set({
         state: JSON.stringify(st), updatedAt: new Date(now),
